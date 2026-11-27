@@ -4,13 +4,18 @@
 
 settledown is a Django REST API that turns a photo of a receipt into a settled group expense. It processes receipt images, extracts itemized costs via multimodal LLM analysis (with Japanese-to-English translation), and automatically creates transaction records in [Settle Up](https://settleup.io/). It handles group-based expense splitting with support for shared items, per-person itemization, and all-or-nothing tax computation, caching Settle Up group and member data in Redis to minimize Firebase API calls.
 
+A receipt can also be scanned in the background: the app uploads the photo, a Celery worker reads it even if the app is closed, and the result waits in Redis until the app picks it up, with a push notification when it is ready.
+
 ## License
 
-This project does not currently include a LICENSE file. As such, it is **UNLICENSED** — no usage, distribution, or modification rights are granted by default. Add a standard license (MIT, Apache 2.0, etc.) if you intend to make it reusable.
+This project does not currently include a LICENSE file.
+As such, it is **UNLICENSED**: no usage, distribution, or modification rights are granted by default.
+Add a standard license (MIT, Apache 2.0, etc.) if you intend to make it reusable.
 
 ## Features
 
 - OCR receipt image processing with bilingual (Japanese/English) text extraction
+- Background receipt scans on a Celery worker, durable in Redis (AOF, `WAITAOF`), with an Expo push notification for each result
 - AI-powered line-item transcription; per-item, subset, coupon and points discounts are allocated to items in pure code and reconciled against the printed totals
 - Two-tier expense allocation: per-member itemization plus shared item splitting
 - Tax computation with floating-point equality verification against the declared total
@@ -21,7 +26,10 @@ This project does not currently include a LICENSE file. As such, it is **UNLICEN
 
 ## Architecture
 
-settledown exposes a [Django Ninja](https://django-ninja.dev/) API under the `/api` prefix, composed of two routers: a receipts router (OCR extraction) and a settle-up router (groups, users, and transactions). The API delegates to external services for AI, translation, image hosting, group/member metadata, and caching. There is no application database — all state lives in Firebase (Settle Up), Redis, or the client.
+settledown exposes a [Django Ninja](https://django-ninja.dev/) API under the `/api` prefix, composed of two routers: a receipts router (OCR extraction and background scans) and a settle-up router (groups, users, and transactions).
+The API delegates to external services for AI, translation, image hosting, group/member metadata, caching and push notifications.
+A Celery worker, run from the same image, reads the photos of background scans.
+There is no application database: all state lives in Firebase (Settle Up), Redis, or the client.
 
 ```
                          +-----------------------------+
@@ -40,17 +48,17 @@ settledown exposes a [Django Ninja](https://django-ninja.dev/) API under the `/a
           v                       v         v         v                    v
    +-------------+      +-----------------+  |   +-----------+      +--------------+
    | OpenRouter  |      | Google Translate|  |   |  Redis    |      | Firebase /   |
-   | (Gemini)    |      | (googletrans)   |  |   |  cache    |      | Settle Up    |
-   | Pydantic AI |      +-----------------+  |   +-----------+      | (REST)       |
-   +-------------+                           |                      +--------------+
-                                             v
+   | (Gemini)    |      | (googletrans)   |  |   |  cache,   |      | Settle Up    |
+   | Pydantic AI |      +-----------------+  |   |  scans,   |      | (REST)       |
+   +-------------+                           |   |  broker   |      +--------------+
+                                             v   +-----------+
                                  +-----------------------+
                                  | Cloudinary (primary)  |
                                  | catbox.moe (fallback) |
                                  +-----------------------+
 ```
 
-### Flow 1 — OCR Receipt Processing
+### Flow 1 - OCR Receipt Processing
 
 1. The client uploads a receipt image to `POST /api/v1/receipts/receipt-items/`.
 2. The endpoint initializes a Pydantic AI agent backed by the OpenRouter provider (default `google/gemini-3-flash-preview`, via `get_openrouter_receipt_agent`). An alternate OpenAI/LLM7 factory (`get_receipt_agent`) remains available.
@@ -60,11 +68,14 @@ settledown exposes a [Django Ninja](https://django-ninja.dev/) API under the `/a
 5. `receipts/allocation.py` does the money math in integer minor units.
    It resolves which items each line applies to from the printed numbers (a printed base amount or percentage), applies the lines in printed order by largest remainder, and reconciles the result against the printed amount due and tax lines.
 6. The output validator asks the model to read again only when a transcription cannot be read as money, and at most once more when it does not add up; the run returns the best attempt, not the last.
-7. The receipt image is uploaded to Cloudinary; on failure, it is uploaded to catbox.moe. The upload runs in the request's worker thread, so it never blocks the event loop.
+7. The receipt image is uploaded to Cloudinary; on failure, it is uploaded to catbox.moe.
+   The upload runs in a worker thread, so it never blocks the event loop.
 8. The API returns the items with `cost` set to what each line cost after every discount, plus shop names, tax %, the total paid, date, and image URL.
    A scan that does not reconcile allocates nothing (every `cost` is 0), so the app cannot file a guessed split; the review fields say why.
 
-### Flow 2 — Transaction Creation
+Steps 2 to 8 are one pipeline, `receipts.services.scan_receipt`, which background scans (Flow 3) run too, so both return the same result.
+
+### Flow 2 - Transaction Creation
 
 1. The client `POST`s the OCR results and member allocations to `POST /api/v1/settle-up/transactions/`.
 2. `SettleUpClient` signs in through the Firebase Auth REST API (`settle_up/firebase_auth.py`); the token is cached ~58 min in Redis.
@@ -75,6 +86,32 @@ settledown exposes a [Django Ninja](https://django-ninja.dev/) API under the `/a
 7. A single-item transaction is `POST`ed to Settle Up. `whoPaid` contains the full `total_amount` as the payer's weight, while `forWhom` contains the GCD-reduced per-member weights; `currencyCode` is the group's own currency, with an identity `exchangeRates` entry.
 8. Settle Up returns the transaction ID.
 
+### Flow 3 - Background receipt scans
+
+1. The app generates a scan ID (a UUID) and uploads the photo with `PUT /api/v1/receipts/scans/{scan_id}`, naming its installation in `X-Installation-Id`.
+2. One Lua script stores the photo and a `queued` scan in Redis, under a global cap on the bytes of photos not yet read.
+   The web service then publishes a Celery message, stamps the scan on the same connection, and answers `202` only after `WAITAOF` confirms both writes are on the local AOF on disk.
+   Anything short of that is a `503` with `Retry-After`, and the app uploads the same photo again, which is a replay rather than a second scan.
+3. A worker claims the scan (`queued` to `processing`, with a fresh fence token and a deadline), runs the same pipeline as Flow 1, and commits `ready`, `needs_review`, `unreadable` or `failed`.
+   The commit only applies while the fence still matches and the scan was not deleted, and it drops the photo.
+4. A separate task sends the push notification to the installation's Expo push token, if it registered one.
+5. The app picks the result up with `GET /api/v1/receipts/scans/{scan_id}`, saves it, and deletes the scan; unclaimed results expire after 7 days.
+
+```
+  App --PUT photo--> API --accept, publish, WAITAOF--> Redis: scan + photo (DB 1), message (DB 2)
+                                                                  |
+                                    Celery worker <---------------+
+                                      | claim (fence) -> scan pipeline: OpenRouter, Cloudinary / catbox
+                                      | commit (fence) -> Redis
+                                      +-> push task -> Expo push API -> the phone
+  App --GET--> API --> Redis (re-queues a stuck scan)       App --DELETE--> API --> tombstone
+```
+
+The scan state in Redis is the source of truth, and a Celery message is only a hint to look at it.
+A worker that dies leaves its message to be redelivered, and the redelivered message takes the scan back.
+A temporary failure (model provider, network, image hosting, the soft time limit) is retried twice, 15 and 60 seconds later; a scan gets at most three claims, then ends `failed`.
+There are no periodic jobs: a status check or an upload replay queues a stuck scan again (one `queued` for 10 minutes, or `processing` past its deadline).
+
 ## Tech Stack
 
 | Component | Purpose |
@@ -84,6 +121,8 @@ settledown exposes a [Django Ninja](https://django-ninja.dev/) API under the `/a
 | Pydantic | Data validation and serialization for OCR output and API schemas |
 | Pydantic AI (`pydantic-ai-slim`) | Agent framework wrapping OpenAI-compatible providers (OpenRouter, OpenAI/LLM7) for structured LLM output |
 | django-redis | Redis cache backend for tokens and metadata |
+| redis-py | The background scan store: Lua scripts and `WAITAOF` on the cache's Redis |
+| Celery | The background scan worker and its Redis broker |
 | requests | HTTP client for Firebase Auth, the Settle Up REST API and image uploads |
 | cloudinary | Cloudinary Python SDK for image uploads |
 | googletrans | Google Translate wrapper for Japanese-to-English translation |
@@ -92,7 +131,7 @@ settledown exposes a [Django Ninja](https://django-ninja.dev/) API under the `/a
 
 - **Python 3.14**, pinned in `.python-version`; `uv sync` downloads it if it is missing
 - **[uv](https://docs.astral.sh/uv/)** package manager
-- **Redis** (the cache backend is required for token and metadata caching)
+- **Redis** (the cache backend is required for token and metadata caching); background scans need Redis 7.2 or later with AOF on (`appendonly yes`), as `docker-compose.yml` runs it
 - Credentials for the external services used by the app: an LLM API key, Cloudinary credentials, and Settle Up / Firebase credentials (see [Environment variables](#environment-variables))
 
 ## Getting Started
@@ -135,7 +174,13 @@ All variables are optional and default to an empty value unless noted otherwise.
 | `SETTLE_UP_PASSWORD` | No | Password for Settle Up API authentication | _(empty)_ |
 | `UPSTREAM_HTTP_TIMEOUT` | No | Seconds any single upstream HTTP call (Firebase, Settle Up, image hosts) may take | `30` |
 | `RECEIPT_IMAGE_MAX_BYTES` | No | Largest receipt photo the scan reads, in bytes; a larger one is refused with `413` | `20971520` (20 MiB) |
-| `REDIS_URL` | No | Connection string for the Redis cache backend (django_redis) | `redis://localhost:6379/1` |
+| `REDIS_URL` | No | Connection string for the Redis cache backend (django_redis), which also holds the background scans | `redis://localhost:6379/1` |
+| `CELERY_BROKER_URL` | No | Broker of the background scan worker; set it when `REDIS_URL` is not a `redis://` or `rediss://` URL | `REDIS_URL` with database `2` |
+| `SCAN_PENDING_BYTES_MAX` | No | Bytes of accepted photos not yet read that Redis may hold; past it, an upload is a `503` with `Retry-After` | `209715200` (200 MiB) |
+| `SCAN_RESULT_TTL` | No | Seconds a finished scan's result, and a deleted scan's tombstone, are kept | `604800` (7 days) |
+| `SCAN_REQUEUE_AFTER` | No | Seconds after which a status check or upload replay queues a `queued` scan again | `600` |
+| `SCAN_WAITAOF_TIMEOUT_MS` | No | Milliseconds an upload waits for Redis to confirm its writes are on disk | `2000` |
+| `EXPO_ACCESS_TOKEN` | No | Sent as a bearer token to Expo's push API, when Expo push security is enabled | _(unset)_ |
 | `APP_AUTH` | No | Bearer token clients must send; when unset, every request is rejected | _(empty)_ |
 | `DJANGO_SECRET_KEY` | Yes, in production | Django `SECRET_KEY`; the fallback is an insecure key meant only for local development | _(insecure dev key)_ |
 
@@ -147,18 +192,27 @@ uv run python manage.py runserver 0.0.0.0:8000
 
 # Production-style ASGI server with Hypercorn
 uv run hypercorn --bind 0.0.0.0:8000 settledown.asgi:application
+
+# The background scan worker, in a second terminal
+uv run celery -A settledown worker --pool prefork --concurrency 2 --loglevel INFO
 ```
 
 The API listens on port **8000**.
+Background scans need the worker running and a Redis with AOF on: `docker compose up redis` starts one.
+A Redis container created before AOF was added to `docker-compose.yml` keeps running without it, and every scan upload is then a `503`; recreate it with `docker compose up -d --force-recreate redis`.
+On macOS, Celery's prefork pool spawns its children instead of forking them; on Linux, as in production, it forks.
 
 ### Running with Docker
 
-The simplest way to run the app together with Redis is Docker Compose:
+The simplest way to run the app together with Redis and the background scan worker is Docker Compose:
 
 ```bash
-# Build and start the app together with Redis
+# Build and start the app, the worker and Redis
 docker compose up --build
 ```
+
+Redis runs with `--appendonly yes --appendfsync everysec --maxmemory-policy noeviction` and keeps its data in the `redis-data` volume, as background scans need.
+The `worker` service runs `celery -A settledown worker --pool prefork --concurrency 2` from the same image, with the same environment as the app.
 
 The image holds no secrets: `.env` is excluded from the build, and Compose passes it to the app at run time when there is one, so `APP_AUTH` and the upstream credentials come from it.
 Compose parses `.env` itself and expands `$` in unquoted and double-quoted values, so single-quote a value that contains `$`; `load_dotenv` reads single quotes the same way.
@@ -172,8 +226,11 @@ To build and run the image manually (without Compose), you must create a network
 docker build -t settledown .
 
 docker network create settledown
-docker run -d --name redis --network settledown redis:8
+docker run -d --name redis --network settledown -v settledown-redis:/data redis:8 \
+  redis-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
 docker run -p 8000:8000 --network settledown --env-file .env -e REDIS_URL=redis://redis:6379/1 settledown
+docker run -d --network settledown --env-file .env -e REDIS_URL=redis://redis:6379/1 settledown \
+  uv run --no-sync celery -A settledown worker --pool prefork --concurrency 2
 ```
 
 `docker run --env-file` keeps quotes as part of a value, so this recipe needs `.env` values written without quotes.
@@ -289,6 +346,147 @@ Send them back as the scan returned them; leaving them out skips that check.
 
 **Response** (`200`): `receipt_items` (each with `item_order`, `list_price`, `cost`, `discount`), `adjustments`, `reconciliation`, `tax_percentage` and `total_amount`, with the same meaning as in the scan response.
 A choice that cannot be applied, such as an unknown item or a discount larger than what its items cost, is a `422` with a `detail` message.
+
+### Background scans
+
+The scan and push-token routes keep the bearer token and also require an `X-Installation-Id: <uuid>` header: the app installation that owns the scans and the push token.
+A scan another installation owns is answered as if it did not exist.
+A missing or malformed `X-Installation-Id`, `scan_id` or body is a `422`.
+Errors carry a `detail` message, and every `503` carries `Retry-After` (seconds).
+
+Every scan answer is a `ScanOut`:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `scan_id` | `uuid` | The scan's ID, generated by the app |
+| `status` | `str` | `queued`, `processing`, `ready`, `needs_review`, `unreadable` or `failed` |
+| `captured_at` | `str` | When the photo was taken, exactly as the app sent it |
+| `receipt` | `object \| null` | For `ready` (it reconciled) and `needs_review` (`reconciliation.status` is `needs_review` or `mismatch`), exactly what `POST /receipt-items/` returns; otherwise `null` |
+
+`unreadable` means the model run ended without a usable transcription: retake the photo.
+`failed` means a temporary problem (model provider, network, image hosting) outlasted the retries, or something unexpected went wrong: upload the photo again under a new scan ID.
+
+#### `PUT /api/v1/receipts/scans/{scan_id}`
+
+Upload a receipt photo to be scanned in the background (`multipart/form-data`).
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `file` | File | The photo, at most `RECEIPT_IMAGE_MAX_BYTES` |
+| `captured_at` | `str` | When the photo was taken: ISO 8601 with the phone's UTC offset, such as `2026-11-28T19:05:42.123+09:00` (at most 64 characters) |
+
+- `202`: accepted, and safely on disk; the scan finishes even if the app closes.
+- `200`: this photo was already uploaded under this ID (same SHA-256), so this is a replay and the body is the scan's current state.
+- `409`: a different photo was uploaded under this ID.
+- `410`: the scan was deleted.
+- `413`: the photo is larger than `RECEIPT_IMAGE_MAX_BYTES`; it is refused before it is stored.
+- `503`: try again after `Retry-After`: the pending photos fill `SCAN_PENDING_BYTES_MAX` (`Retry-After: 30`), or Redis or the broker cannot be reached, or Redis did not confirm the writes on disk (`Retry-After: 5`).
+  Retry with the same photo and scan ID.
+
+```bash
+curl -X PUT "http://localhost:8000/api/v1/receipts/scans/0f8fad5b-d9cb-469f-a165-70867728950e" \
+  -H "Authorization: Bearer <APP_AUTH_TOKEN>" \
+  -H "X-Installation-Id: 8d1f2b8e-5f6a-4c47-9a39-0d6a3f0b7c11" \
+  -F "file=@receipt.jpg" \
+  -F "captured_at=2026-11-28T19:05:42.123+09:00"
+```
+
+```json
+{
+  "scan_id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+  "status": "queued",
+  "captured_at": "2026-11-28T19:05:42.123+09:00",
+  "receipt": null
+}
+```
+
+#### `GET /api/v1/receipts/scans/{scan_id}`
+
+The scan's state: `200` with `ScanOut`, `404` when it is unknown or expired, `410` when it was deleted, and `503` with `Retry-After` when Redis cannot be reached.
+A scan that is stuck (`queued` for `SCAN_REQUEUE_AFTER`, or `processing` past its deadline) is queued again first, so it may come back `queued`.
+
+```json
+{
+  "scan_id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+  "status": "ready",
+  "captured_at": "2026-11-28T19:05:42.123+09:00",
+  "receipt": {
+    "receipt_items": [
+      {
+        "english_name": "Onigiri",
+        "japanese_name": "おにぎり",
+        "item_order": 1,
+        "cost": 300.0,
+        "quantity": 2,
+        "discount": 0.0,
+        "list_price": 300.0
+      }
+    ],
+    "en_shop_name": "Sample Mart",
+    "jp_shop_name": "サンプルマート",
+    "tax_percentage": 10.0,
+    "total_amount": 330.0,
+    "receipt_date": "2026-11-28T19:04:00",
+    "receipt_image_url": "https://res.cloudinary.com/example/image/upload/receipt.jpg",
+    "decimal_places": 0,
+    "adjustments": [],
+    "tax_lines": [{ "rate": 10.0, "taxable_amount": null, "tax_amount": 30.0 }],
+    "reconciliation": { "status": "reconciled", "difference": 0.0 }
+  }
+}
+```
+
+A scan still going, or one that ended without a receipt, has `"receipt": null`, for example `{"scan_id": "...", "status": "unreadable", "captured_at": "...", "receipt": null}`.
+
+#### `DELETE /api/v1/receipts/scans/{scan_id}`
+
+Always `204` (or `503` with `Retry-After`).
+It drops the photo and the result, suppresses the push, and leaves a tombstone for `SCAN_RESULT_TTL`, so the ID is refused with `410` from then on, even if the scan was unknown.
+A worker still reading the scan discards what it finds.
+
+#### `PUT /api/v1/receipts/push-token`
+
+Store the installation's Expo push token for 90 days, refreshed on every call: `204`, or `503` with `Retry-After`.
+A token that is not `ExponentPushToken[...]` or `ExpoPushToken[...]` (at most 255 characters) is a `422`.
+
+```json
+{ "expo_push_token": "ExponentPushToken[xxxxxxxxxxxxxxxxxxxxxx]" }
+```
+
+#### `DELETE /api/v1/receipts/push-token`
+
+Forget the installation's push token: `204`, or `503` with `Retry-After`.
+
+#### The push notification
+
+When a scan finishes, a separate task posts one message to `https://exp.host/--/api/v2/push/send`, with `Authorization: Bearer <EXPO_ACCESS_TOKEN>` when that is set.
+It is sent only if the scan still exists, has finished and was not deleted, so a scan the app already picked up gets no push.
+A `DeviceNotRegistered` ticket forgets the token; network errors, `429`, `5xx` and `MessageRateExceeded` are retried up to 3 times (after 30, 120 and 300 seconds).
+
+```json
+[
+  {
+    "to": "ExponentPushToken[xxxxxxxxxxxxxxxxxxxxxx]",
+    "title": "Receipt ready",
+    "body": "Your Sample Mart receipt is ready to split.",
+    "data": {
+      "type": "scan-result",
+      "scanId": "0f8fad5b-d9cb-469f-a165-70867728950e",
+      "status": "ready"
+    },
+    "sound": "default"
+  }
+]
+```
+
+| Outcome | Title | Body with a shop name | Body without one |
+| --- | --- | --- | --- |
+| `ready` | Receipt ready | Your {merchant} receipt is ready to split. | Your receipt from {HH:MM} is ready to split. |
+| `needs_review` | Check the discounts | Check the discounts on your {merchant} receipt before splitting. | Check the discounts on your receipt from {HH:MM} before splitting. |
+| `unreadable` | Couldn’t read receipt | Couldn’t read your receipt from {HH:MM}. Tap to retake the photo. | (the same) |
+| `failed` | Couldn’t finish scanning | Couldn’t finish your receipt from {HH:MM}. Tap to try again. | (the same) |
+
+`{merchant}` is `en_shop_name`, then `jp_shop_name`, and `{HH:MM}` is `captured_at` in its own UTC offset.
 
 ### `GET /api/v1/settle-up/groups/`
 
@@ -417,7 +615,8 @@ curl -X POST "http://localhost:8000/api/v1/settle-up/transactions/" \
 
 ## Testing
 
-Tests mock every external boundary (Firebase Auth, the Settle Up REST API via `requests`, the cache, the OCR agent and the image hosts), so **no live Redis or network access is required**.
+Tests mock every external boundary (Firebase Auth, the Settle Up REST API via `requests`, the cache, the OCR agent, the image hosts, Expo's push API and the Celery broker), so **no live Redis or network access is required**.
+The tests marked `redis` are the exception: they run the scan store's Lua scripts, fencing, the pending-bytes cap and `WAITAOF` against a real Redis, and skip with the reason when none answers.
 The shared test fixture group has exactly two members: **Member 1** and **Member 2**.
 
 ```bash
@@ -429,6 +628,12 @@ uv run pytest --cov
 
 # Run a single test module
 uv run pytest settle_up/tests/test_transaction.py
+
+# A throwaway Redis with AOF for the tests marked redis (REDIS_TEST_URL defaults to
+# redis://127.0.0.1:6380/15); they flush that one database before and after each test
+docker run -d --rm --name settledown-test-redis -p 127.0.0.1:6380:6379 redis:8 redis-server --appendonly yes
+uv run pytest -m redis
+REQUIRE_REDIS=1 uv run pytest --cov   # as CI runs it: a missing Redis fails instead of skipping
 ```
 
 The suite is strict on purpose:
@@ -436,6 +641,8 @@ The suite is strict on purpose:
 - **Warnings are errors** (`filterwarnings = ["error"]`), so a deprecation fails the PR that introduces it instead of the upgrade that removes the API.
 - **HTTP tests go through the real stack**: each app's `tests/test_api.py` (and `settledown/tests/test_auth.py`) uses Django's test `Client`, so requests traverse the URL conf, middleware and bearer auth.
 - **Live tests are opt-in.** Tests marked `live` call paid APIs and are deselected by default; run them with `uv run pytest -m live` (see `test_ocr_agent_live.py` for the keys and receipt image they need).
+- **Redis tests use their own database.** Tests marked `redis` use `REDIS_TEST_URL` (default `redis://127.0.0.1:6380/15`, a port the app never uses) and refuse database 0 and the app's own cache and broker databases.
+  Coverage reaches 100% without them, so a run without Redis still passes the gate.
 
 ### API contract snapshot
 
@@ -483,11 +690,26 @@ Every job gets read-only repository access unless it needs more.
 
 | Workflow | Trigger | Jobs |
 | --- | --- | --- |
-| `ci.yml` | Every PR and push to `main` | **Lint** (ruff, actionlint), **Type check** (mypy), **Test** (pytest with the 100% coverage gate), **Django checks** (`check`, `makemigrations --check`), and **CI passed**, which aggregates them all |
+| `ci.yml` | Every PR and push to `main` | **Lint** (ruff, actionlint), **Type check** (mypy), **Test** (pytest with the 100% coverage gate, with a `redis:8` service container and `REQUIRE_REDIS=1`), **Django checks** (`check`, `makemigrations --check`), and **CI passed**, which aggregates them all |
 | `security.yml` | Every PR, push to `main`, and weekly | **pip-audit** over the hash-locked dependency set |
 | `nightly.yml` | Daily | **Latest-dependencies canary**: `uv lock --upgrade`, then the tests and mypy |
 
 Make **CI passed** the required status check for `main` in the branch protection settings: it is green only when every CI job passed.
+
+A service container cannot take a command, so the test job turns AOF on with `docker exec` and `redis-cli CONFIG SET appendonly yes` on the service (`job.services.redis.id`) and waits for the AOF rewrite before the tests run.
+
+## Deployment
+
+Production runs on Railway, from the one image this repository builds:
+
+- **Web service:** the image's default command, Hypercorn.
+- **Worker service:** the same image, started with `uv run --no-sync celery -A settledown worker --pool prefork --concurrency 2`, with the same variables as the web service.
+  Each prefork child runs one long-lived event loop for its scans.
+- **Redis:** 7.2 or later (`WAITAOF`), with `appendonly yes`, `appendfsync everysec`, `maxmemory-policy noeviction` and a volume, so an accepted scan survives a restart and a full Redis refuses uploads (`503`) instead of evicting scans.
+  The broker uses database 2 of the same Redis unless `CELERY_BROKER_URL` says otherwise.
+- **Optional:** `EXPO_ACCESS_TOKEN`, when Expo push security is enabled.
+
+The broker's visibility timeout (900 s) sits above the hard time limit (300 s) and every retry countdown, so a message is redelivered only when its worker is gone.
 
 ## Project Structure
 
@@ -502,21 +724,27 @@ settledown/
 ├── .github/workflows/           # ci.yml, security.yml, nightly.yml
 ├── settledown/                 # Django project: wiring only
 │   ├── api.py                  # NinjaAPI, GlobalAuth, mounts each app's router
-│   ├── settings.py             # Settings (env vars, Redis cache, APP_AUTH)
+│   ├── settings.py             # Settings (env vars, Redis cache, APP_AUTH, Celery, scans)
+│   ├── celery.py               # The Celery app the scan worker runs (`celery -A settledown`)
 │   ├── urls.py                 # /api/ -> NinjaAPI
 │   ├── asgi.py                 # ASGI entrypoint (settledown.asgi:application)
 │   └── tests/                  # Bearer auth, OpenAPI snapshot, entrypoints
 ├── receipts/                   # App: /api/v1/receipts/
-│   ├── api.py                  # Router (routes only): POST /receipt-items/, POST /allocations/
+│   ├── api.py                  # Router (routes only): /receipt-items/, /allocations/, /scans/{scan_id}, /push-token
 │   ├── schemas.py              # Request/response schemas
-│   ├── services.py             # recalculate_receipt and the response helpers both routes share
+│   ├── scan_jobs.py            # Background scans from the web side: upload, status, discard
+│   ├── tasks.py                # Celery tasks: process_scan, notify_scan
+│   ├── services.py             # scan_receipt (the one scan pipeline), recalculate_receipt, response helpers
+│   ├── scan_store.py           # Background scans and push tokens in Redis (Lua scripts, fencing, WAITAOF)
+│   ├── expo_push.py            # Sending a push through Expo's push API
+│   ├── notifications.py        # Pure push copy for a finished scan
 │   ├── ocr.py                  # Pydantic AI receipt agents (OpenRouter, OpenAI/LLM7), read_receipt
 │   ├── image_hosting.py        # Photo hosting: Cloudinary, falling back to catbox.moe
 │   ├── allocation.py           # Pure receipt money math: discount scope, allocation, reconciliation
 │   ├── transcription.py        # ReceiptScan: what the OCR model transcribes
 │   ├── llm7.py                 # LLM7ChatModel - LLM response parsing workaround
 │   ├── models.py               # Empty - no application ORM models
-│   └── tests/                  # Golden vectors, agent loop, routes over HTTP
+│   └── tests/                  # Golden vectors, agent loop, routes over HTTP, scans on a real Redis
 └── settle_up/                  # App: /api/v1/settle-up/
     ├── api.py                  # Router (routes only): groups, users, transactions
     ├── schemas.py              # Request/response schemas
@@ -543,6 +771,8 @@ settledown/
 - **Shared items are split evenly** across all active members; there are no per-member overrides.
 - **A receipt image is required for a transaction** (the URL field is optional, but the OCR flow always provides it).
 - **LLM errors raise `ModelRetry`;** a failed translation is logged and the model translates the text itself, so a blocked translator never fails a scan.
+- **Background scans need a durable Redis:** without AOF every upload is a `503`, and `appendfsync everysec` adds up to a second to each upload while `WAITAOF` waits for the fsync.
+- **Push receipts are not checked**, since there are no periodic jobs: a push Expo accepted but could not deliver goes unnoticed, and the app still picks the result up on launch and foreground.
 
 ---
 
