@@ -157,7 +157,7 @@ class TestReceiptEndpoint:
             patch(
                 "receipts.image_hosting.cloudinary_upload_file",
                 return_value="https://res.cloudinary.com/r.jpg",
-            ),
+            ) as cloudinary,
             patch("receipts.image_hosting.catbox_upload_file") as catbox,
         ):
             response = client.post(RECEIPT_URL, {"file": _upload()}, **AUTH)
@@ -165,6 +165,7 @@ class TestReceiptEndpoint:
         assert response.status_code == 200
         data = response.json()
         assert data["receipt_image_url"] == "https://res.cloudinary.com/r.jpg"
+        cloudinary.assert_called_once_with(b"jpeg-bytes", "receipt.jpg")
         assert data["en_shop_name"] == "Sample Mart"
         assert data["total_amount"] == 330
         assert [item["english_name"] for item in data["receipt_items"]] == ["Onigiri"]
@@ -221,7 +222,7 @@ class TestReceiptEndpoint:
             threads["read"] = threading.get_ident()
             return SimpleNamespace(output=RECEIPT)
 
-        def upload_in_a_worker(file_obj):
+        def upload_in_a_worker(data, filename):
             threads["upload"] = threading.get_ident()
             return "https://res.cloudinary.com/r.jpg"
 
@@ -366,7 +367,7 @@ class TestDiscountedReceipts:
         now = datetime(2026, 11, 23, 6, 16, tzinfo=UTC)
         undated = scans.scan(scans.vector("sugi"), receipt_date=None)
 
-        with patch("receipts.api.timezone.now", return_value=now):
+        with patch("receipts.services.timezone.now", return_value=now):
             body = _scan_response(client, ocr_agent, undated)
 
         assert body["receipt_date"] == "2026-11-23T06:16:00Z"

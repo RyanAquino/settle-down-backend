@@ -1,31 +1,61 @@
-"""Recalculating corrected receipts, and the response helpers both routes share.
+"""The scan pipeline, recalculating corrected receipts, and their responses.
 
 A transcription, or a person's corrections, runs through the pure allocation in
 ``receipts.allocation``, and these helpers map the result onto the public
 schemas: ``cost`` is what each line cost after every adjustment. A receipt that
 does not reconcile allocates nothing: every cost is 0 and the review step reads
 ``list_price``.
+
+``scan_receipt`` is the one scan pipeline: the synchronous route and the
+background worker both call it, so their results cannot drift.
 """
+
+from asgiref.sync import sync_to_async
+from django.utils import timezone
 
 from receipts.allocation import (
     Allocation,
     PrintedReceipt,
     allocate,
+    allocate_scan,
     corrected_receipt,
     from_minor_units,
 )
+from receipts.image_hosting import upload_receipt_image
+from receipts.ocr import read_receipt
 from receipts.schemas import (
+    OCRReceiptItemOut,
+    OCRReceiptPostOut,
     ReceiptAdjustmentOut,
     ReceiptAllocationItemOut,
     ReceiptAllocationOut,
     ReceiptAllocationShareOut,
     ReceiptCorrectionIn,
+    ReceiptTaxLineOut,
     ReconciliationOut,
 )
+from receipts.transcription import ReceiptScan
 
 
 class ReceiptCorrectionError(Exception):
     """A person's choice of items cannot be applied to the receipt."""
+
+
+async def scan_receipt(photo: bytes, filename: str) -> OCRReceiptPostOut:
+    """Read a receipt photo, host it, and say what each line cost.
+
+    The photo is hosted only after a usable read, so a failed scan uploads
+    nothing. The hosts' SDK and ``requests`` are blocking, so the upload runs
+    in a worker thread, off the event loop; once started it cannot be
+    cancelled, which is the other reason it waits for the read.
+
+    Raises what ``read_receipt`` raises when no read was usable, and what
+    ``upload_receipt_image`` raises when neither host took the photo.
+    """
+    scan = await read_receipt(photo)
+    image_url = await sync_to_async(upload_receipt_image)(photo, filename)
+    receipt, allocation = allocate_scan(scan)
+    return _scan_response(scan, receipt, allocation, image_url)
 
 
 def recalculate_receipt(payload: ReceiptCorrectionIn) -> ReceiptAllocationOut:
@@ -169,4 +199,55 @@ def _allocation_response(
         reconciliation=reconciliation_out(receipt, allocation),
         tax_percentage=float(allocation.tax_rate or 0),
         total_amount=from_minor_units(allocation.total, receipt.decimal_places),
+    )
+
+
+def _scan_response(
+    scan: ReceiptScan,
+    receipt: PrintedReceipt,
+    allocation: Allocation,
+    image_url: str,
+) -> OCRReceiptPostOut:
+    """Map an allocated scan onto the public scan response."""
+    places = receipt.decimal_places
+    return OCRReceiptPostOut(
+        receipt_items=[
+            OCRReceiptItemOut(
+                english_name=printed.english_name,
+                japanese_name=printed.japanese_name,
+                item_order=item.item_order,
+                cost=cost,
+                quantity=printed.quantity,
+                discount=discount,
+                list_price=from_minor_units(item.price, places),
+            )
+            for item, printed, (cost, discount) in zip(
+                receipt.items, scan.items, item_costs(receipt, allocation), strict=True
+            )
+        ],
+        en_shop_name=scan.en_shop_name,
+        jp_shop_name=scan.jp_shop_name,
+        tax_percentage=float(allocation.tax_rate or 0),
+        total_amount=from_minor_units(allocation.total, places),
+        receipt_date=scan.receipt_date or timezone.now(),
+        receipt_image_url=image_url,
+        decimal_places=places,
+        adjustments=adjustments_out(receipt, allocation),
+        tax_lines=[
+            ReceiptTaxLineOut(
+                rate=None if line.rate is None else float(line.rate),
+                taxable_amount=(
+                    None
+                    if line.taxable_amount is None
+                    else from_minor_units(line.taxable_amount, places)
+                ),
+                tax_amount=(
+                    None
+                    if line.tax_amount is None
+                    else from_minor_units(line.tax_amount, places)
+                ),
+            )
+            for line in receipt.tax_lines
+        ],
+        reconciliation=reconciliation_out(receipt, allocation),
     )
