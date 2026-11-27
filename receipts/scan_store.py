@@ -1,0 +1,555 @@
+"""Background scans and push tokens in Redis, the source of truth for both.
+
+A scan is the hash ``scan:{owner}:{scan_id}`` and, until it ends, its photo at
+``scan:{owner}:{scan_id}:photo``. Every key names its owner, so another owner's
+scan is never found: it is answered as unknown. A Celery message is only a
+hint to look at a scan; what happens to it is decided here.
+
+Every change is one Lua script, so it is atomic, and every timestamp comes
+from Redis's own clock (``TIME``), so the web service and the worker never
+compare clocks.
+
+- ``accept`` stores the photo and a ``queued`` scan, unless the photos not yet
+  read would pass ``SCAN_PENDING_BYTES_MAX``. A known ID is a replay when the
+  photo digest matches and a conflict when it does not; a deleted one stays
+  deleted.
+- ``claim`` moves a scan from ``queued`` to ``processing`` with a fresh fence
+  token and a deadline (the hard time limit plus a minute), so a duplicate
+  message finds it taken. It also takes back a scan whose deadline has passed,
+  or whose message Celery redelivered after the worker running it died (the
+  same task ID). Every claim counts.
+- ``commit`` records the outcome only while the fence still matches and the
+  scan was not deleted, and drops the photo and its pending bytes.
+- ``release`` gives a claimed scan back to the queue for a retry.
+- ``delete`` leaves a tombstone for ``SCAN_RESULT_TTL``, whether or not the
+  scan existed, so a late upload of a discarded scan stays refused.
+- ``lookup`` says whether a scan is stuck: ``queued`` with no enqueue for
+  ``SCAN_REQUEUE_AFTER``, or ``processing`` past its deadline. ``confirm``
+  records a new enqueue after its message was published.
+
+The pending bytes are a counter with each photo's size and expiry beside it.
+Every script that ends a photo releases its bytes, and ``accept`` first
+releases those of photos that expired, so the counter cannot drift.
+
+A scan upload is only accepted once its writes are on disk: ``pinned`` holds
+one connection for ``accept``, ``confirm`` and ``wait_for_disk``, because
+``WAITAOF`` waits for the writes of the connection that sends it.
+"""
+
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Literal, cast
+
+import redis
+from django.conf import settings
+from django_redis import get_redis_connection
+
+ScanStatus = Literal[
+    "queued", "processing", "ready", "needs_review", "unreadable", "failed"
+]
+SCAN_STATUSES: tuple[ScanStatus, ...] = (
+    "queued",
+    "processing",
+    "ready",
+    "needs_review",
+    "unreadable",
+    "failed",
+)
+FinishedStatus = Literal["ready", "needs_review", "unreadable", "failed"]
+
+PUSH_TOKEN_TTL_SECONDS = 90 * 24 * 60 * 60
+# How long a claim holds a scan: the hard time limit, plus a minute for the
+# worker to notice and record what happened.
+CLAIM_GRACE_SECONDS = 60
+# Expired photos whose bytes one accept releases, so the work stays bounded.
+_PRUNE_LIMIT = 1000
+
+_PENDING_TOTAL = "scan:pending:bytes"
+_PENDING_SIZES = "scan:pending:sizes"
+_PENDING_EXPIRY = "scan:pending:expiry"
+_PENDING_KEYS = (_PENDING_TOTAL, _PENDING_SIZES, _PENDING_EXPIRY)
+
+
+class ScanDeletedError(Exception):
+    """The scan was deleted: its ID stays refused until the tombstone expires."""
+
+
+class ScanConflictError(Exception):
+    """A different photo was already uploaded under this scan ID."""
+
+
+class ScanStoreFullError(Exception):
+    """The photos not yet read already take up the pending-bytes cap."""
+
+
+@dataclass(frozen=True)
+class ScanRecord:
+    status: ScanStatus
+    captured_at: str
+    # The receipt as JSON, once the scan is ready or needs review.
+    receipt_json: str | None
+
+
+@dataclass(frozen=True)
+class Accepted:
+    record: ScanRecord
+    # False when this photo was already uploaded under this ID (a replay).
+    created: bool
+    # True when the scan needs a new message: new, or stuck (see ``lookup``).
+    needs_message: bool
+
+
+@dataclass(frozen=True)
+class Claim:
+    fence: str
+    # How many times the scan was claimed, this claim included.
+    attempts: int
+    photo: bytes | None
+    filename: str
+    captured_at: str
+
+
+# Shared by the scripts below. ``now()`` is Redis's clock in milliseconds.
+_LUA_HELPERS = """
+local function now()
+  local t = redis.call('TIME')
+  return tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+end
+
+local function release_pending(total, sizes, expiry, member)
+  local size = redis.call('HGET', sizes, member)
+  if size then
+    redis.call('HDEL', sizes, member)
+    redis.call('ZREM', expiry, member)
+    if redis.call('DECRBY', total, size) < 0 then
+      redis.call('SET', total, 0)
+    end
+  end
+end
+
+local function record(key)
+  return redis.call('HMGET', key, 'status', 'captured_at', 'result')
+end
+
+local function stuck(key, at, requeue_after)
+  local f = redis.call('HMGET', key, 'status', 'enqueued_ms', 'deadline_ms')
+  if f[1] == 'queued' then
+    return (not f[2]) or at - tonumber(f[2]) >= requeue_after
+  end
+  if f[1] == 'processing' then
+    return (not f[3]) or at >= tonumber(f[3])
+  end
+  return false
+end
+"""
+
+# KEYS: state, photo, pending total, pending sizes, pending expiry.
+# ARGV: member, digest, size, filename, captured_at, cap, ttl_ms,
+#       requeue_after_ms, photo, prune_limit.
+# Returns {outcome, needs_message, status, captured_at, result}.
+_ACCEPT = "#!lua\n" + _LUA_HELPERS + """
+local at = now()
+local status = redis.call('HGET', KEYS[1], 'status')
+if status == 'deleted' then
+  return {'deleted'}
+end
+if status then
+  if redis.call('HGET', KEYS[1], 'digest') ~= ARGV[2] then
+    return {'conflict'}
+  end
+  local again = stuck(KEYS[1], at, tonumber(ARGV[8])) and 1 or 0
+  local r = record(KEYS[1])
+  return {'replay', again, r[1], r[2], r[3]}
+end
+
+local expired = redis.call(
+  'ZRANGE', KEYS[5], '-inf', at, 'BYSCORE', 'LIMIT', 0, tonumber(ARGV[10]))
+for _, member in ipairs(expired) do
+  release_pending(KEYS[3], KEYS[4], KEYS[5], member)
+end
+local size = tonumber(ARGV[3])
+if tonumber(redis.call('GET', KEYS[3]) or '0') + size > tonumber(ARGV[6]) then
+  return {'full'}
+end
+
+local expires_at = at + tonumber(ARGV[7])
+redis.call('SET', KEYS[2], ARGV[9], 'PXAT', expires_at)
+redis.call('HSET', KEYS[1],
+  'status', 'queued', 'digest', ARGV[2], 'size', size, 'filename', ARGV[4],
+  'captured_at', ARGV[5], 'attempts', 0, 'created_ms', at)
+redis.call('PEXPIREAT', KEYS[1], expires_at)
+redis.call('INCRBY', KEYS[3], size)
+redis.call('HSET', KEYS[4], ARGV[1], size)
+redis.call('ZADD', KEYS[5], expires_at, ARGV[1])
+local r = record(KEYS[1])
+return {'accepted', 1, r[1], r[2], r[3]}
+"""
+
+# KEYS: state. ARGV: requeue_after_ms.
+# Returns {status, captured_at, result, needs_message}.
+_LOOKUP = "#!lua flags=no-writes\n" + _LUA_HELPERS + """
+local r = record(KEYS[1])
+local again = stuck(KEYS[1], now(), tonumber(ARGV[1])) and 1 or 0
+return {r[1], r[2], r[3], again}
+"""
+
+# KEYS: state. ARGV: '1' when a message for the scan was just published.
+# Returns {status, captured_at, result}.
+_CONFIRM = "#!lua\n" + _LUA_HELPERS + """
+local status = redis.call('HGET', KEYS[1], 'status')
+if not status or status == 'deleted' then
+  return {status, false, false}
+end
+local at = now()
+if ARGV[1] == '1' then
+  if status == 'processing' then
+    local deadline = redis.call('HGET', KEYS[1], 'deadline_ms')
+    if not deadline or at >= tonumber(deadline) then
+      redis.call('HSET', KEYS[1], 'status', 'queued')
+      redis.call('HDEL', KEYS[1], 'fence', 'deadline_ms', 'task_id')
+      status = 'queued'
+    end
+  end
+  if status == 'queued' then
+    redis.call('HSET', KEYS[1], 'enqueued_ms', at)
+  end
+end
+-- Always a write: WAITAOF on this connection then covers it and every write
+-- before it, the published message included.
+redis.call('HSET', KEYS[1], 'confirmed_ms', at)
+return record(KEYS[1])
+"""
+
+# KEYS: state, photo. ARGV: task_id, fence, hold_ms.
+# Returns {0, status} when the scan is not waiting to be read, else
+# {1, attempts, photo, filename, captured_at}.
+_CLAIM = "#!lua\n" + _LUA_HELPERS + """
+local f = redis.call('HMGET', KEYS[1], 'status', 'deadline_ms', 'task_id')
+local at = now()
+local free = f[1] == 'queued' or (f[1] == 'processing' and (
+  f[3] == ARGV[1] or not f[2] or at >= tonumber(f[2])))
+if not free then
+  return {0, f[1]}
+end
+local attempts = redis.call('HINCRBY', KEYS[1], 'attempts', 1)
+redis.call('HSET', KEYS[1], 'status', 'processing', 'fence', ARGV[2],
+  'task_id', ARGV[1], 'deadline_ms', at + tonumber(ARGV[3]), 'started_ms', at)
+local photo = redis.call('GET', KEYS[2])
+local meta = redis.call('HMGET', KEYS[1], 'filename', 'captured_at')
+return {1, attempts, photo, meta[1], meta[2]}
+"""
+
+# KEYS: state. ARGV: fence. Returns 1 when the scan went back to the queue.
+_RELEASE = "#!lua\n" + _LUA_HELPERS + """
+local f = redis.call('HMGET', KEYS[1], 'status', 'fence')
+if f[1] ~= 'processing' or f[2] ~= ARGV[1] then
+  return 0
+end
+redis.call('HSET', KEYS[1], 'status', 'queued', 'enqueued_ms', now())
+redis.call('HDEL', KEYS[1], 'fence', 'deadline_ms', 'task_id')
+return 1
+"""
+
+# KEYS: state, photo, pending total, pending sizes, pending expiry.
+# ARGV: member, fence, status, result ('' for none), ttl_ms.
+# Returns 1 when the outcome was recorded.
+_COMMIT = "#!lua\n" + _LUA_HELPERS + """
+local f = redis.call('HMGET', KEYS[1], 'status', 'fence')
+if f[1] ~= 'processing' or f[2] ~= ARGV[2] then
+  return 0
+end
+redis.call('HSET', KEYS[1], 'status', ARGV[3], 'finished_ms', now())
+if ARGV[4] ~= '' then
+  redis.call('HSET', KEYS[1], 'result', ARGV[4])
+end
+redis.call('HDEL', KEYS[1], 'fence', 'deadline_ms', 'task_id')
+redis.call('DEL', KEYS[2])
+release_pending(KEYS[3], KEYS[4], KEYS[5], ARGV[1])
+redis.call('PEXPIRE', KEYS[1], ARGV[5])
+return 1
+"""
+
+# KEYS: state, photo, pending total, pending sizes, pending expiry.
+# ARGV: member, ttl_ms.
+_DELETE = "#!lua\n" + _LUA_HELPERS + """
+redis.call('DEL', KEYS[1], KEYS[2])
+release_pending(KEYS[3], KEYS[4], KEYS[5], ARGV[1])
+redis.call('HSET', KEYS[1], 'status', 'deleted', 'deleted_ms', now())
+redis.call('PEXPIRE', KEYS[1], ARGV[2])
+return 1
+"""
+
+# KEYS: push token. ARGV: token. Deletes the token only if it is still this one.
+_DELETE_IF_UNCHANGED = """#!lua
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+
+def _connection() -> redis.Redis:
+    return cast(redis.Redis, get_redis_connection("default"))
+
+
+@contextmanager
+def pinned() -> Iterator[redis.Redis]:
+    """One connection of the cache's pool, held until the block ends."""
+    client = redis.Redis(
+        connection_pool=_connection().connection_pool, single_connection_client=True
+    )
+    try:
+        yield client
+    finally:
+        client.close()
+
+
+def _state_key(owner: str, scan_id: str) -> str:
+    return f"scan:{owner}:{scan_id}"
+
+
+def _photo_key(owner: str, scan_id: str) -> str:
+    return f"scan:{owner}:{scan_id}:photo"
+
+
+def _member(owner: str, scan_id: str) -> str:
+    return f"{owner}:{scan_id}"
+
+
+def _push_token_key(owner: str) -> str:
+    return f"push-token:{owner}"
+
+
+def _run(
+    client: redis.Redis,
+    script: str,
+    keys: Sequence[str],
+    args: Sequence[str | int | bytes],
+) -> object:
+    return client.register_script(script)(keys=list(keys), args=list(args))
+
+
+def _text(value: object) -> str:
+    return value.decode() if isinstance(value, bytes) else str(value)
+
+
+def _record(status: object, captured_at: object, result: object) -> ScanRecord:
+    """A scan as the scripts return it; ``ScanDeletedError`` for a tombstone."""
+    text = _text(status)
+    if text == "deleted":
+        raise ScanDeletedError
+    if text not in SCAN_STATUSES:
+        raise ValueError(f"Unknown scan status {text!r}")
+    return ScanRecord(
+        status=text,
+        captured_at=_text(captured_at),
+        receipt_json=None if result is None else _text(result),
+    )
+
+
+def _reply(value: object) -> list[object]:
+    return list(cast(list[object], value))
+
+
+def accept(
+    client: redis.Redis,
+    owner: str,
+    scan_id: str,
+    *,
+    photo: bytes,
+    digest: str,
+    filename: str,
+    captured_at: str,
+) -> Accepted:
+    """Store a new scan, or recognise a replay of one.
+
+    Raises ``ScanDeletedError``, ``ScanConflictError`` (another photo under
+    this ID) or ``ScanStoreFullError`` (the pending-bytes cap is reached).
+    """
+    reply = _reply(
+        _run(
+            client,
+            _ACCEPT,
+            (_state_key(owner, scan_id), _photo_key(owner, scan_id), *_PENDING_KEYS),
+            (
+                _member(owner, scan_id),
+                digest,
+                len(photo),
+                filename,
+                captured_at,
+                settings.SCAN_PENDING_BYTES_MAX,
+                settings.SCAN_RESULT_TTL * 1000,
+                settings.SCAN_REQUEUE_AFTER * 1000,
+                photo,
+                _PRUNE_LIMIT,
+            ),
+        )
+    )
+    outcome = _text(reply[0])
+    if outcome == "deleted":
+        raise ScanDeletedError
+    if outcome == "conflict":
+        raise ScanConflictError
+    if outcome == "full":
+        raise ScanStoreFullError
+    return Accepted(
+        record=_record(*reply[2:5]),
+        created=outcome == "accepted",
+        needs_message=reply[1] == 1,
+    )
+
+
+def lookup(client: redis.Redis, owner: str, scan_id: str) -> tuple[ScanRecord, bool]:
+    """A scan and whether it needs a new message, because it is stuck.
+
+    Raises ``KeyError`` for an unknown or expired scan and ``ScanDeletedError``
+    for a deleted one.
+    """
+    status, captured_at, result, stuck = _reply(
+        _run(
+            client,
+            _LOOKUP,
+            (_state_key(owner, scan_id),),
+            (settings.SCAN_REQUEUE_AFTER * 1000,),
+        )
+    )
+    if status is None:
+        raise KeyError(scan_id)
+    return _record(status, captured_at, result), stuck == 1
+
+
+def confirm(
+    client: redis.Redis, owner: str, scan_id: str, *, published: bool
+) -> ScanRecord:
+    """Record that a message was published, and write once for ``wait_for_disk``.
+
+    A stuck ``processing`` scan goes back to ``queued`` for the new message.
+    Raises ``KeyError`` for an unknown or expired scan and ``ScanDeletedError``
+    for a deleted one.
+    """
+    reply = _reply(
+        _run(
+            client,
+            _CONFIRM,
+            (_state_key(owner, scan_id),),
+            ("1" if published else "0",),
+        )
+    )
+    status, captured_at, result = reply
+    if status is None:
+        raise KeyError(scan_id)
+    return _record(status, captured_at, result)
+
+
+def wait_for_disk(client: redis.Redis) -> bool:
+    """Whether this connection's writes reached the local AOF on disk in time.
+
+    Raises ``redis.ResponseError`` when Redis runs without AOF.
+    """
+    local, _replicas = client.waitaof(1, 0, settings.SCAN_WAITAOF_TIMEOUT_MS)
+    return bool(local >= 1)
+
+
+def claim(owner: str, scan_id: str, *, task_id: str, fence: str) -> Claim | None:
+    """Take a scan for reading, or None when it is not waiting to be read."""
+    hold_ms = (settings.CELERY_TASK_TIME_LIMIT + CLAIM_GRACE_SECONDS) * 1000
+    reply = _reply(
+        _run(
+            _connection(),
+            _CLAIM,
+            (_state_key(owner, scan_id), _photo_key(owner, scan_id)),
+            (task_id, fence, hold_ms),
+        )
+    )
+    if reply[0] != 1:
+        return None
+    _, attempts, photo, filename, captured_at = reply
+    return Claim(
+        fence=fence,
+        attempts=cast(int, attempts),
+        photo=cast(bytes | None, photo),
+        filename=_text(filename),
+        captured_at=_text(captured_at),
+    )
+
+
+def release(owner: str, scan_id: str, *, fence: str) -> bool:
+    """Put a claimed scan back in the queue; False when the claim was lost."""
+    return _run(_connection(), _RELEASE, (_state_key(owner, scan_id),), (fence,)) == 1
+
+
+def commit(
+    owner: str,
+    scan_id: str,
+    *,
+    fence: str,
+    status: FinishedStatus,
+    receipt_json: str | None,
+) -> bool:
+    """Record a scan's outcome; False when the claim was lost or it was deleted."""
+    return (
+        _run(
+            _connection(),
+            _COMMIT,
+            (_state_key(owner, scan_id), _photo_key(owner, scan_id), *_PENDING_KEYS),
+            (
+                _member(owner, scan_id),
+                fence,
+                status,
+                receipt_json or "",
+                settings.SCAN_RESULT_TTL * 1000,
+            ),
+        )
+        == 1
+    )
+
+
+def delete(owner: str, scan_id: str) -> None:
+    """Leave a tombstone in place of the scan, and drop its photo and result."""
+    _run(
+        _connection(),
+        _DELETE,
+        (_state_key(owner, scan_id), _photo_key(owner, scan_id), *_PENDING_KEYS),
+        (_member(owner, scan_id), settings.SCAN_RESULT_TTL * 1000),
+    )
+
+
+@dataclass(frozen=True)
+class FinishedScan:
+    status: FinishedStatus
+    captured_at: str
+    receipt_json: str | None
+
+
+def finished_scan(owner: str, scan_id: str) -> FinishedScan | None:
+    """The scan if it has finished, else None (unknown, deleted or still going)."""
+    try:
+        record, _ = lookup(_connection(), owner, scan_id)
+    except KeyError, ScanDeletedError:
+        return None
+    status = record.status
+    if status == "queued" or status == "processing":
+        return None
+    return FinishedScan(
+        status=status,
+        captured_at=record.captured_at,
+        receipt_json=record.receipt_json,
+    )
+
+
+def set_push_token(owner: str, token: str) -> None:
+    _connection().set(_push_token_key(owner), token, ex=PUSH_TOKEN_TTL_SECONDS)
+
+
+def push_token(owner: str) -> str | None:
+    token = _connection().get(_push_token_key(owner))
+    return None if token is None else _text(token)
+
+
+def forget_push_token(owner: str, token: str | None = None) -> None:
+    """Forget the owner's push token; with ``token``, only while it is that one."""
+    if token is None:
+        _connection().delete(_push_token_key(owner))
+    else:
+        _run(_connection(), _DELETE_IF_UNCHANGED, (_push_token_key(owner),), (token,))

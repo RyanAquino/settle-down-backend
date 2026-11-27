@@ -1,8 +1,9 @@
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
+from uuid import UUID
 
 from ninja import Schema
-from pydantic import Field, FiniteFloat
+from pydantic import AfterValidator, Field, FiniteFloat
 
 AdjustmentKind = Literal["discount", "points", "surcharge"]
 
@@ -167,3 +168,59 @@ class ReceiptAllocationOut(Schema):
     reconciliation: ReconciliationOut
     tax_percentage: float
     total_amount: float
+
+
+# Background scans: the phone uploads a photo under an ID it generates, then
+# picks the result up from GET, or a push tells it the scan finished.
+
+ScanStatus = Literal[
+    "queued", "processing", "ready", "needs_review", "unreadable", "failed"
+]
+
+
+def _require_utc_offset(value: str) -> str:
+    """Accept an ISO 8601 timestamp that carries a UTC offset, unchanged."""
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError as error:
+        raise ValueError("must be an ISO 8601 timestamp") from error
+    if moment.utcoffset() is None:
+        raise ValueError("must carry a UTC offset, such as +09:00")
+    return value
+
+
+# When the photo was taken. Kept exactly as the phone sent it; parsed only to
+# word the push.
+CapturedAt = Annotated[str, Field(max_length=64), AfterValidator(_require_utc_offset)]
+
+
+class ScanOut(Schema):
+    scan_id: UUID
+    status: ScanStatus = Field(
+        description=(
+            "queued and processing: still going. ready: the receipt reconciled. "
+            "needs_review: a person must check it (reconciliation is needs_review "
+            "or mismatch). unreadable: the model could not read the photo; retake "
+            "it. failed: a temporary problem outlasted the retries; upload again "
+            "under a new scan ID"
+        )
+    )
+    captured_at: str = Field(description="As the phone sent it")
+    receipt: OCRReceiptPostOut | None = Field(
+        description=(
+            "The scan result, exactly as POST /receipt-items/ returns it, when the "
+            "status is ready or needs_review; otherwise null"
+        )
+    )
+
+
+class ErrorOut(Schema):
+    detail: str
+
+
+class PushTokenIn(Schema):
+    expo_push_token: str = Field(
+        max_length=255,
+        pattern=r"^Expo(nent)?PushToken\[[^\]\s]+\]$",
+        description="The installation's Expo push token, e.g. ExponentPushToken[xxxx]",
+    )

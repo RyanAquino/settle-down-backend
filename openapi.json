@@ -93,6 +93,362 @@
         ]
       }
     },
+    "/api/v1/receipts/scans/{scan_id}": {
+      "put": {
+        "operationId": "receipts_api_put_scan",
+        "summary": "Put Scan",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scan_id",
+            "schema": {
+              "format": "uuid",
+              "title": "Scan Id",
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "in": "header",
+            "name": "X-Installation-Id",
+            "schema": {
+              "description": "The app installation that owns the scans and push token",
+              "format": "uuid",
+              "title": "X-Installation-Id",
+              "type": "string"
+            },
+            "required": true,
+            "description": "The app installation that owns the scans and push token"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScanOut"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScanOut"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Gone",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Content Too Large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            }
+          }
+        },
+        "description": "Upload a receipt photo to be scanned in the background.\n\n202: accepted; the scan finishes even if the app closes. 200: this photo\nwas already uploaded under this ID, so this is its current state. 409: a\ndifferent photo was uploaded under this ID. 410: the scan was deleted.\n413: the photo is larger than ``RECEIPT_IMAGE_MAX_BYTES``. 503: try again\nafter ``Retry-After`` seconds.",
+        "tags": [
+          "receipts"
+        ],
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "properties": {
+                  "file": {
+                    "format": "binary",
+                    "title": "File",
+                    "type": "string"
+                  },
+                  "captured_at": {
+                    "description": "When the photo was taken: ISO 8601 with the phone's UTC offset, e.g. 2026-11-28T12:34:56.789+09:00",
+                    "maxLength": 64,
+                    "title": "Captured At",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "file",
+                  "captured_at"
+                ],
+                "title": "MultiPartBodyParams",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "GlobalAuth": []
+          }
+        ]
+      },
+      "get": {
+        "operationId": "receipts_api_get_scan",
+        "summary": "Get Scan",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scan_id",
+            "schema": {
+              "format": "uuid",
+              "title": "Scan Id",
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "in": "header",
+            "name": "X-Installation-Id",
+            "schema": {
+              "description": "The app installation that owns the scans and push token",
+              "format": "uuid",
+              "title": "X-Installation-Id",
+              "type": "string"
+            },
+            "required": true,
+            "description": "The app installation that owns the scans and push token"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScanOut"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Gone",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            }
+          }
+        },
+        "description": "A background scan's status, and its receipt once ready or needing review.\n\n404: no such scan, or it expired. 410: the scan was deleted. 503: try again\nafter ``Retry-After`` seconds.",
+        "tags": [
+          "receipts"
+        ],
+        "security": [
+          {
+            "GlobalAuth": []
+          }
+        ]
+      },
+      "delete": {
+        "operationId": "receipts_api_delete_scan",
+        "summary": "Delete Scan",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scan_id",
+            "schema": {
+              "format": "uuid",
+              "title": "Scan Id",
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "in": "header",
+            "name": "X-Installation-Id",
+            "schema": {
+              "description": "The app installation that owns the scans and push token",
+              "format": "uuid",
+              "title": "X-Installation-Id",
+              "type": "string"
+            },
+            "required": true,
+            "description": "The app installation that owns the scans and push token"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            }
+          }
+        },
+        "description": "Delete a scan, its photo and its result, and suppress its push.\n\nAlways 204, even for an unknown scan: the ID is refused from then on. A\nworker still reading the scan discards what it finds.",
+        "tags": [
+          "receipts"
+        ],
+        "security": [
+          {
+            "GlobalAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/receipts/push-token": {
+      "put": {
+        "operationId": "receipts_api_put_push_token",
+        "summary": "Put Push Token",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Installation-Id",
+            "schema": {
+              "description": "The app installation that owns the scans and push token",
+              "format": "uuid",
+              "title": "X-Installation-Id",
+              "type": "string"
+            },
+            "required": true,
+            "description": "The app installation that owns the scans and push token"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            }
+          }
+        },
+        "description": "Store the installation's Expo push token for 90 days, refreshed on every call.",
+        "tags": [
+          "receipts"
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PushTokenIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "GlobalAuth": []
+          }
+        ]
+      },
+      "delete": {
+        "operationId": "receipts_api_delete_push_token",
+        "summary": "Delete Push Token",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Installation-Id",
+            "schema": {
+              "description": "The app installation that owns the scans and push token",
+              "format": "uuid",
+              "title": "X-Installation-Id",
+              "type": "string"
+            },
+            "required": true,
+            "description": "The app installation that owns the scans and push token"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            }
+          }
+        },
+        "description": "Forget the installation's push token.",
+        "tags": [
+          "receipts"
+        ],
+        "security": [
+          {
+            "GlobalAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/settle-up/groups/": {
       "get": {
         "operationId": "settle_up_api_get_settle_up_groups",
@@ -772,6 +1128,81 @@
           }
         },
         "title": "ReceiptCorrectionTaxLineIn",
+        "type": "object"
+      },
+      "ScanOut": {
+        "properties": {
+          "scan_id": {
+            "format": "uuid",
+            "title": "Scan Id",
+            "type": "string"
+          },
+          "status": {
+            "description": "queued and processing: still going. ready: the receipt reconciled. needs_review: a person must check it (reconciliation is needs_review or mismatch). unreadable: the model could not read the photo; retake it. failed: a temporary problem outlasted the retries; upload again under a new scan ID",
+            "enum": [
+              "queued",
+              "processing",
+              "ready",
+              "needs_review",
+              "unreadable",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "captured_at": {
+            "description": "As the phone sent it",
+            "title": "Captured At",
+            "type": "string"
+          },
+          "receipt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OCRReceiptPostOut"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The scan result, exactly as POST /receipt-items/ returns it, when the status is ready or needs_review; otherwise null"
+          }
+        },
+        "required": [
+          "scan_id",
+          "status",
+          "captured_at",
+          "receipt"
+        ],
+        "title": "ScanOut",
+        "type": "object"
+      },
+      "ErrorOut": {
+        "properties": {
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "ErrorOut",
+        "type": "object"
+      },
+      "PushTokenIn": {
+        "properties": {
+          "expo_push_token": {
+            "description": "The installation's Expo push token, e.g. ExponentPushToken[xxxx]",
+            "maxLength": 255,
+            "pattern": "^Expo(nent)?PushToken\\[[^\\]\\s]+\\]$",
+            "title": "Expo Push Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expo_push_token"
+        ],
+        "title": "PushTokenIn",
         "type": "object"
       },
       "Input": {

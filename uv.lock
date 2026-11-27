@@ -1643,6 +1643,7 @@ dependencies = [
     { name = "pydantic" },
     { name = "pydantic-ai-slim", extra = ["openai", "openrouter"] },
     { name = "python-dotenv" },
+    { name = "redis" },
     { name = "requests" },
 ]
 
@@ -1680,6 +1681,7 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.11" },
     { name = "pydantic-ai-slim", extras = ["openai", "openrouter"], specifier = ">=1.107.10,<2" },
     { name = "python-dotenv", specifier = ">=1.2.2" },
+    { name = "redis", specifier = ">=8.1.0" },
     { name = "requests", specifier = ">=2.33.0" },
 ]
 
