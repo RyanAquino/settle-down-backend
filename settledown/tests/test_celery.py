@@ -1,0 +1,64 @@
+"""The Celery app the background scan worker runs, and where its broker lives."""
+
+import pytest
+from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
+
+from settledown import celery_app
+from settledown.settings import redis_url_with_db
+
+
+class TestBrokerUrl:
+    @pytest.mark.parametrize(
+        ("url", "broker"),
+        [
+            ("redis://localhost:6379/1", "redis://localhost:6379/2"),
+            ("redis://localhost:6379", "redis://localhost:6379/2"),
+            ("redis://localhost:6379/", "redis://localhost:6379/2"),
+            (
+                "redis://default:p%40ss@redis.railway.internal:6379",
+                "redis://default:p%40ss@redis.railway.internal:6379/2",
+            ),
+            (
+                "rediss://user:secret@[::1]:6380/0?ssl_cert_reqs=required",
+                "rediss://user:secret@[::1]:6380/2?ssl_cert_reqs=required",
+            ),
+            (
+                "redis://localhost:6379?db=1&health_check_interval=10",
+                "redis://localhost:6379/2?health_check_interval=10",
+            ),
+        ],
+    )
+    def test_keeps_the_server_and_options_and_replaces_the_database(self, url, broker):
+        assert redis_url_with_db(url, 2) == broker
+
+    def test_a_url_it_cannot_rewrite_asks_for_an_explicit_broker(self):
+        with pytest.raises(ImproperlyConfigured, match="CELERY_BROKER_URL"):
+            redis_url_with_db("unix:///run/redis.sock?db=1", 2)
+
+
+class TestWorkerConfiguration:
+    def test_reads_django_settings_under_the_celery_namespace(self):
+        assert celery_app.conf.broker_url == settings.CELERY_BROKER_URL
+
+    def test_a_scan_survives_a_worker_that_dies(self):
+        conf = celery_app.conf
+        assert conf.task_acks_late is True
+        assert conf.task_reject_on_worker_lost is True
+        # A child the hard limit kills leaves its message to be redelivered.
+        assert conf.task_acks_on_timeout is False
+        assert conf.worker_prefetch_multiplier == 1
+
+    def test_the_visibility_timeout_outlasts_the_hard_limit_and_every_countdown(
+        self,
+    ):
+        conf = celery_app.conf
+        assert conf.task_soft_time_limit == 240
+        assert conf.task_time_limit == 300
+        assert conf.broker_transport_options["visibility_timeout"] == 900
+
+    def test_messages_are_json_only_and_results_are_not_kept(self):
+        conf = celery_app.conf
+        assert conf.task_serializer == "json"
+        assert list(conf.accept_content) == ["json"]
+        assert conf.task_ignore_result is True

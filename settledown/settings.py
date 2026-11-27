@@ -12,7 +12,9 @@ https://docs.djangoproject.com/en/5.2/ref/settings/
 
 import os
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -54,6 +56,9 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    # Django parses multipart bodies only on POST; this lets the scan upload
+    # (PUT /api/v1/receipts/scans/{scan_id}) take a file too.
+    "ninja.compatibility.files.fix_request_files_middleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     # django-cors-headers must sit above any middleware that can return a
     # response (CommonMiddleware's APPEND_SLASH redirects), or those responses
@@ -152,12 +157,70 @@ RECEIPT_IMAGE_MAX_BYTES = int(os.getenv("RECEIPT_IMAGE_MAX_BYTES", str(20 * 2**2
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/1")
 APP_AUTH = os.getenv("APP_AUTH")
 
+# The cache's Redis also holds the background scans (``scan:`` keys), so a
+# Redis that cannot be reached answers a scan upload quickly with a 503.
 CACHES = {
     "default": {
         "BACKEND": "django_redis.cache.RedisCache",
         "LOCATION": REDIS_URL,
         "OPTIONS": {
             "CLIENT_CLASS": "django_redis.client.DefaultClient",
+            "SOCKET_CONNECT_TIMEOUT": 5,
         },
     }
 }
+
+
+def redis_url_with_db(url: str, db: int) -> str:
+    """The same Redis server as ``url``, on database ``db``.
+
+    Keeps the scheme, credentials, host, port and options, and replaces the
+    database, whether it was given in the path or as a ``db`` option.
+    """
+    parts = urlsplit(url)
+    if parts.scheme not in {"redis", "rediss"}:
+        raise ImproperlyConfigured(
+            f"Cannot derive the Celery broker from a {parts.scheme!r} REDIS_URL; "
+            "set CELERY_BROKER_URL."
+        )
+    query = [(key, value) for key, value in parse_qsl(parts.query) if key != "db"]
+    return urlunsplit(parts._replace(path=f"/{db}", query=urlencode(query)))
+
+
+# Background scans: a Celery worker reads the photos the web service accepted.
+# The broker is the same Redis on its own database, so it never shares keys
+# with the cache and scan state on REDIS_URL.
+CELERY_BROKER_URL = os.getenv("CELERY_BROKER_URL") or redis_url_with_db(REDIS_URL, 2)
+CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
+# The scan state in Redis is the source of truth and a message only a hint to
+# look at it, so a message is acknowledged after its task ran, and a worker
+# that dies (or a child the hard time limit kills) leaves it to be redelivered.
+CELERY_TASK_ACKS_LATE = True
+CELERY_TASK_REJECT_ON_WORKER_LOST = True
+CELERY_TASK_ACKS_ON_TIMEOUT = False
+CELERY_WORKER_CANCEL_LONG_RUNNING_TASKS_ON_CONNECTION_LOSS = True
+# One scan at a time per child: a prefetched scan would wait behind a slow one.
+CELERY_WORKER_PREFETCH_MULTIPLIER = 1
+CELERY_TASK_SERIALIZER = "json"
+CELERY_RESULT_SERIALIZER = "json"
+CELERY_ACCEPT_CONTENT = ["json"]
+CELERY_TASK_IGNORE_RESULT = True
+# A scan's deadline. The soft limit interrupts the scan, which then retries;
+# the hard limit kills the child.
+CELERY_TASK_SOFT_TIME_LIMIT = 240
+CELERY_TASK_TIME_LIMIT = 300
+# An unacknowledged message comes back after this many seconds, so it sits
+# above the hard time limit and every retry countdown.
+CELERY_BROKER_TRANSPORT_OPTIONS = {"visibility_timeout": 900}
+
+# Photos accepted but not yet read are kept in Redis; past this many bytes in
+# total, an upload is refused with 503 and Retry-After.
+SCAN_PENDING_BYTES_MAX = int(os.getenv("SCAN_PENDING_BYTES_MAX", str(200 * 2**20)))
+# Seconds a finished scan's result, and a deleted scan's tombstone, are kept.
+SCAN_RESULT_TTL = int(os.getenv("SCAN_RESULT_TTL", str(7 * 24 * 60 * 60)))
+# Seconds after which a status check or upload replay queues a queued scan again.
+SCAN_REQUEUE_AFTER = int(os.getenv("SCAN_REQUEUE_AFTER", "600"))
+# Milliseconds an upload waits for Redis to confirm its writes are on disk.
+SCAN_WAITAOF_TIMEOUT_MS = int(os.getenv("SCAN_WAITAOF_TIMEOUT_MS", "2000"))
+# Optional: sent as a bearer token when Expo push security is enabled.
+EXPO_ACCESS_TOKEN = os.getenv("EXPO_ACCESS_TOKEN") or None
