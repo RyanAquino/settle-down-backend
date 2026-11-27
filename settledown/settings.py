@@ -12,6 +12,7 @@ https://docs.djangoproject.com/en/5.2/ref/settings/
 
 import os
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from django.core.exceptions import ImproperlyConfigured
@@ -157,15 +158,18 @@ RECEIPT_IMAGE_MAX_BYTES = int(os.getenv("RECEIPT_IMAGE_MAX_BYTES", str(20 * 2**2
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/1")
 APP_AUTH = os.getenv("APP_AUTH")
 
-# The cache's Redis also holds the background scans (``scan:`` keys), so a
-# Redis that cannot be reached answers a scan upload quickly with a 503.
-CACHES = {
+# The cache's Redis also holds the background scans (``scan:`` keys). Bounded
+# socket timeouts (seconds) make a Redis that is down or hung answer a scan
+# request with a 503 instead of holding it; the read timeout stays above
+# SCAN_WAITAOF_TIMEOUT_MS, which Redis spends waiting before it replies.
+CACHES: dict[str, dict[str, Any]] = {
     "default": {
         "BACKEND": "django_redis.cache.RedisCache",
         "LOCATION": REDIS_URL,
         "OPTIONS": {
             "CLIENT_CLASS": "django_redis.client.DefaultClient",
             "SOCKET_CONNECT_TIMEOUT": 5,
+            "SOCKET_TIMEOUT": 5,
         },
     }
 }
