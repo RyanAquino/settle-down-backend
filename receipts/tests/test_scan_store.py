@@ -236,6 +236,24 @@ class TestWaitForDisk:
         client.waitaof.assert_called_once_with(1, 0, 2000)
 
 
+class TestCheckAof:
+    def test_asks_redis_to_wait_for_nothing_on_disk(self):
+        """An error is all it is for: no write of the upload came before it."""
+        client = MagicMock()
+        client.waitaof.return_value = [0, 0]
+
+        scan_store.check_aof(client)
+
+        client.waitaof.assert_called_once_with(1, 0, 1)
+
+    def test_a_redis_that_cannot_says_so(self):
+        client = MagicMock()
+        client.waitaof.side_effect = redis.ResponseError("appendonly is disabled")
+
+        with pytest.raises(redis.ResponseError):
+            scan_store.check_aof(client)
+
+
 class TestWorkerReplies:
     @override_settings(CELERY_TASK_TIME_LIMIT=300)
     def test_a_claim(self, scripted):
@@ -493,6 +511,10 @@ class TestAcceptOnRedis:
 
 @pytest.mark.redis
 class TestWaitForDiskOnRedis:
+    def test_a_redis_with_aof_passes_the_check(self, aof_redis):
+        with scan_store.pinned() as client:
+            scan_store.check_aof(client)
+
     def test_the_accepted_writes_reach_the_aof(self, aof_redis):
         with scan_store.pinned() as client:
             scan_store.accept(

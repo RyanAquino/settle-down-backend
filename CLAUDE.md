@@ -86,7 +86,8 @@ The contract the app is built against is `openapi.json` plus the README's API re
 
 - **The Redis state is the source of truth; a Celery message is only a hint.**
   Every state change is one Lua script in `scan_store.py`, with Redis's own `TIME`, on keys that name the owner (`scan:{owner}:{scan_id}`, `...:photo`), so another owner's scan is never found.
-- **Accept, then publish, then confirm, then `WAITAOF`, on one pinned connection** (`scan_store.pinned()`), in `scan_jobs.submit_scan`.
+- **Check, then accept, then publish, then confirm, then `WAITAOF`, on one pinned connection** (`scan_store.pinned()`), in `scan_jobs.submit_scan`.
+  `check_aof` sends `WAITAOF 1 0 1` first, which fails at once without AOF (or before Redis 7.2), so such a Redis refuses the upload before it is stored, published or read.
   `WAITAOF` waits for the writes of the connection that sends it, and the `confirm` write after the publish puts the broker's message under it too.
   Every failure on the way (cap reached, Redis or broker down, 0 local fsyncs or a `WAITAOF` error) is `ScanUnavailableError`, a 503 with `Retry-After`; the phone retries with the same bytes, which is a replay (200), never a second scan.
 - **Fencing.** `claim` moves `queued` to `processing` with a fresh fence and a deadline (hard limit + 60 s); `commit` and `release` only apply while the fence matches, and `delete` replaces the hash with a tombstone, so a worker still reading a deleted scan loses.

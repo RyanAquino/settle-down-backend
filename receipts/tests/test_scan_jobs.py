@@ -50,6 +50,7 @@ def steps():
     steps.wait_for_disk.return_value = True
     with (
         patch("receipts.scan_jobs.scan_store.pinned", steps.pinned),
+        patch("receipts.scan_jobs.scan_store.check_aof", steps.check_aof),
         patch("receipts.scan_jobs.scan_store.accept", steps.accept),
         patch("receipts.scan_jobs.scan_store.confirm", steps.confirm),
         patch("receipts.scan_jobs.scan_store.wait_for_disk", steps.wait_for_disk),
@@ -79,6 +80,7 @@ class TestSubmitScan:
         assert submitted == Submitted(record=QUEUED, created=True)
         connection = steps.connection
         assert [c for c in steps.mock_calls if not c[0].startswith("pinned")] == [
+            call.check_aof(connection),
             call.accept(
                 connection,
                 OWNER,
@@ -145,6 +147,7 @@ class TestSubmitScan:
         ("step", "error"),
         [
             ("pinned", redis.ConnectionError("refused")),
+            ("check_aof", redis.ConnectionError("refused")),
             ("accept", redis.ConnectionError("refused")),
             ("accept", redis.ResponseError("OOM command not allowed")),
             ("publish", OperationalError("broker down")),
@@ -167,6 +170,40 @@ class TestSubmitScan:
         assert raised.value.__cause__ is error
         (record,) = caplog.records
         assert record.exc_info[1] is error
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            redis.ResponseError(
+                "WAITAOF cannot be used when numlocal is set but appendonly is "
+                "disabled."
+            ),
+            redis.ResponseError("unknown command 'WAITAOF'"),
+        ],
+        ids=["no-aof", "before-7.2"],
+    )
+    def test_a_redis_that_cannot_confirm_writes_on_disk_stores_nothing(
+        self, steps, error, caplog
+    ):
+        """Without the preflight, the scan was stored and read, and every
+        upload of it still answered 503."""
+        steps.check_aof.side_effect = error
+
+        with (
+            caplog.at_level(logging.ERROR, logger="receipts.scan_jobs"),
+            pytest.raises(ScanUnavailableError) as raised,
+        ):
+            _submit()
+
+        assert raised.value.retry_after == RETRY_AFTER_UNAVAILABLE
+        assert raised.value.__cause__ is error
+        steps.accept.assert_not_called()
+        steps.publish.assert_not_called()
+        (record,) = caplog.records
+        assert record.getMessage() == (
+            f"Refused scan {SCAN_ID}: Redis cannot confirm writes on disk ({error}); "
+            "it needs appendonly yes and Redis 7.2 or later"
+        )
 
     def test_writes_not_confirmed_on_disk_ask_to_try_again(self, steps, caplog):
         steps.accept.return_value = Accepted(QUEUED, created=True, needs_message=True)

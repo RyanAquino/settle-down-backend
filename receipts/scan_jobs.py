@@ -3,7 +3,9 @@
 An upload is accepted only once Redis has it on disk: the scan is stored, its
 message published, and ``WAITAOF`` confirms both, all on one connection. Until
 then the answer is "try again later" (``ScanUnavailableError``), and a retry
-with the same photo replays the upload instead of creating a second scan.
+with the same photo replays the upload instead of creating a second scan. A
+Redis that cannot confirm writes on disk at all (no AOF) refuses the upload
+before anything is stored.
 
 A status check or an upload replay also queues a stuck scan again (see
 ``receipts.scan_store.lookup``), which is how a scan recovers from a lost
@@ -48,6 +50,28 @@ def _publish(owner: str, scan_id: str) -> None:
     process_scan.apply_async(args=(owner, scan_id))
 
 
+def _check_aof(connection: redis.Redis, scan_id: str) -> None:
+    """Refuse an upload this Redis could never confirm on disk, before storing it.
+
+    Without the check, a Redis running without AOF stored and published every
+    upload and only then failed ``WAITAOF``: the worker read the scan and sent
+    its push while every upload of it answered 503.
+    """
+    try:
+        scan_store.check_aof(connection)
+    except redis.ResponseError as error:
+        logger.error(
+            "Refused scan %s: Redis cannot confirm writes on disk (%s); "
+            "it needs appendonly yes and Redis 7.2 or later",
+            scan_id,
+            error,
+        )
+        raise ScanUnavailableError(
+            "Scans cannot be accepted right now.",
+            retry_after=RETRY_AFTER_UNAVAILABLE,
+        ) from error
+
+
 def submit_scan(
     owner: str, scan_id: str, *, photo: bytes, filename: str, captured_at: str
 ) -> Submitted:
@@ -61,6 +85,7 @@ def submit_scan(
     digest = hashlib.sha256(photo).hexdigest()
     try:
         with scan_store.pinned() as connection:
+            _check_aof(connection, scan_id)
             accepted = scan_store.accept(
                 connection,
                 owner,

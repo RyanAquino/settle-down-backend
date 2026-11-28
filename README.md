@@ -201,7 +201,7 @@ uv run celery -A settledown worker --pool prefork --concurrency 2 --loglevel INF
 
 The API listens on port **8000**.
 Background scans need the worker running and a Redis with AOF on: `docker compose up redis` starts one.
-A Redis container created before AOF was added to `docker-compose.yml` keeps running without it, and every scan upload is then a `503`; recreate it with `docker compose up -d --force-recreate redis`.
+A Redis container created before AOF was added to `docker-compose.yml` keeps running without it, and every scan upload is then a `503` that stores nothing (the log says why); recreate it with `docker compose up -d --force-recreate redis`.
 On macOS, Celery's prefork pool spawns its children instead of forking them; on Linux, as in production, it forks.
 
 ### Running with Docker
@@ -383,7 +383,7 @@ Upload a receipt photo to be scanned in the background (`multipart/form-data`).
 - `409`: a different photo was uploaded under this ID.
 - `410`: the scan was deleted.
 - `413`: the photo is larger than `RECEIPT_IMAGE_MAX_BYTES`; it is refused before it is stored.
-- `503`: try again after `Retry-After`: the pending photos fill `SCAN_PENDING_BYTES_MAX` (`Retry-After: 30`), or Redis or the broker cannot be reached, or Redis did not confirm the writes on disk (`Retry-After: 5`).
+- `503`: try again after `Retry-After`: the pending photos fill `SCAN_PENDING_BYTES_MAX` (`Retry-After: 30`), or Redis or the broker cannot be reached, or Redis runs without AOF, or it did not confirm the writes on disk (`Retry-After: 5`).
   Retry with the same photo and scan ID.
 
 ```bash
@@ -777,7 +777,7 @@ settledown/
 - **Shared items are split evenly** across all active members; there are no per-member overrides.
 - **A receipt image is required for a transaction** (the URL field is optional, but the OCR flow always provides it).
 - **LLM errors raise `ModelRetry`;** a failed translation is logged and the model translates the text itself, so a blocked translator never fails a scan.
-- **Background scans need a durable Redis:** without AOF every upload is a `503`, and `appendfsync everysec` adds up to a second to each upload while `WAITAOF` waits for the fsync.
+- **Background scans need a durable Redis:** without AOF, or on Redis older than 7.2, every upload is a `503` and nothing is stored, and `appendfsync everysec` adds up to a second to each upload while `WAITAOF` waits for the fsync.
 - **Push receipts are not checked**, since there are no periodic jobs: a push Expo accepted but could not deliver goes unnoticed, and the app still picks the result up on launch and foreground.
 
 ---

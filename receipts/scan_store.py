@@ -35,7 +35,9 @@ releases those of photos that expired, so the counter cannot drift.
 
 A scan upload is only accepted once its writes are on disk: ``pinned`` holds
 one connection for ``accept``, ``confirm`` and ``wait_for_disk``, because
-``WAITAOF`` waits for the writes of the connection that sends it.
+``WAITAOF`` waits for the writes of the connection that sends it. ``check_aof``
+first makes sure this Redis can confirm them at all, so a Redis without AOF
+refuses the upload before it is stored.
 """
 
 from collections.abc import Iterator, Sequence
@@ -455,6 +457,17 @@ def confirm(
     if status is None:
         raise KeyError(scan_id)
     return _record(status, captured_at, result)
+
+
+def check_aof(client: redis.Redis) -> None:
+    """Raise ``redis.ResponseError`` unless this Redis can confirm writes on disk.
+
+    ``WAITAOF`` fails at once on a Redis without AOF, or one older than 7.2 (an
+    unknown command), so an upload is refused before anything is stored. Only
+    the error matters: no write of the upload comes before it, so its count
+    says nothing, and the shortest timeout (0 would wait forever) bounds it.
+    """
+    client.waitaof(1, 0, 1)
 
 
 def wait_for_disk(client: redis.Redis) -> bool:
