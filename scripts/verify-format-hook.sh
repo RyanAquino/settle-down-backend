@@ -20,7 +20,9 @@ SETTINGS=".claude/settings.json"
 
 # Pull the live command out of settings.json: we test what actually runs.
 CMD=$(jq -r '.hooks.PostToolUse[] | select(.matcher=="Write|Edit") | .hooks[0].command' "$SETTINGS")
-[ -n "$CMD" ] && [ "$CMD" != "null" ] || { echo "FAIL: no Write|Edit PostToolUse hook in $SETTINGS"; exit 1; }
+if [ -z "$CMD" ] || [ "$CMD" = "null" ]; then
+  echo "FAIL: no Write|Edit PostToolUse hook in $SETTINGS"; exit 1
+fi
 echo "Testing hook command:"
 echo "  $CMD"
 echo
