@@ -281,7 +281,7 @@ The review fields describe the receipt as printed and how it was settled:
 | --- | --- | --- |
 | `receipt_items[].list_price` | `float` | The price printed on the item's own line |
 | `decimal_places` | `int` | Decimal places of the receipt's currency (0 for yen, 2 for cents) |
-| `currency` | `str \| None` | The ISO 4217 code of the currency the receipt is printed in (`JPY`), or `null` when the scan could not tell; results stored before it was added read as `null`. Nothing converts it: the app uses it to start in a group with the same currency, and to warn when the chosen group's differs |
+| `currency` | `str \| None` | The ISO 4217 code of the currency the receipt is printed in (`JPY`), or `null` when the scan could not tell or read something that is not an ISO 4217 currency; results stored before it was added read as `null`. Nothing converts it: the app uses it to start in a group with the same currency, and to warn when the chosen group's differs |
 | `adjustments` | `list` | Every printed line that changed the amount to pay, in printed order: `printed_label`, `kind` (`discount`, `points` or `surcharge`), `amount`, `percentage`, `eligible_subtotal`, `item_orders`, `status` and `allocations` |
 | `tax_lines` | `list` | The printed tax lines: `rate`, `taxable_amount`, `tax_amount` |
 | `reconciliation` | `object` | `status` (`reconciled`, `needs_review` or `mismatch`) and the unexplained `difference` |

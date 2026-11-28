@@ -372,8 +372,17 @@ class TestDiscountedReceipts:
         [
             ("JPY", "JPY"),
             (" usd ", "USD"),
+            ("twd", "TWD"),
+            ("XOF", "XOF"),
             ("¥", None),
             ("YEN!", None),
+            # Three letters, but no ISO 4217 currency: names people print or
+            # say (yen, renminbi, NT dollars), and codes for no money at all.
+            ("YEN", None),
+            ("RMB", None),
+            ("NTD", None),
+            ("XXX", None),
+            ("XAU", None),
             ("", None),
             (None, None),
         ],
@@ -381,7 +390,11 @@ class TestDiscountedReceipts:
     def test_the_currency_is_an_iso_code_or_null(
         self, client, ocr_agent, read, currency
     ):
-        """The app picks a group by it, so anything but a code reads as unknown."""
+        """The app picks a group by it, so anything but a code reads as unknown.
+
+        A group records an ISO 4217 code, so any other code would match none and
+        warn on every receipt that the group records another currency.
+        """
         scan = scans.scan(scans.vector("sugi"), currency=read)
 
         body = _scan_response(client, ocr_agent, scan)
