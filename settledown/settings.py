@@ -59,8 +59,9 @@ INSTALLED_APPS = [
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
     # Django parses multipart bodies only on POST; this lets the scan upload
-    # (PUT /api/v1/receipts/scans/{scan_id}) take a file too.
-    "ninja.compatibility.files.fix_request_files_middleware",
+    # (PUT /api/v1/receipts/scans/{scan_id}) take a file too, parsed when the
+    # route reads it, after the bearer check.
+    "settledown.middleware.put_form_bodies",
     "django.contrib.sessions.middleware.SessionMiddleware",
     # django-cors-headers must sit above any middleware that can return a
     # response (CommonMiddleware's APPEND_SLASH redirects), or those responses
@@ -72,6 +73,12 @@ MIDDLEWARE = [
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]
+
+# ninja's own fix for multipart on PUT (fix_request_files_middleware) parses
+# every non-JSON PUT, PATCH and DELETE body before routing and auth, which
+# breaks JSON routes; put_form_bodies above replaces it, and an empty set
+# stops ninja from requiring it for a route that takes a file on PUT.
+NINJA_FIX_REQUEST_FILES_METHODS: set[str] = set()
 
 ROOT_URLCONF = "settledown.urls"
 

@@ -353,7 +353,7 @@ A choice that cannot be applied, such as an unknown item or a discount larger th
 
 The scan and push-token routes keep the bearer token and also require an `X-Installation-Id: <uuid>` header: the app installation that owns the scans and the push token.
 A scan another installation owns is answered as if it did not exist.
-A missing or malformed `X-Installation-Id`, `scan_id` or body is a `422`.
+A missing or malformed `X-Installation-Id` or `scan_id`, or a missing or invalid field, is a `422`; a body that cannot be parsed at all (malformed JSON or multipart) is a `400`.
 Errors carry a `detail` message, and every `503` carries `Retry-After` (seconds).
 
 Every scan answer is a `ScanOut`:
@@ -733,9 +733,10 @@ settledown/
 ├── docker-compose.yml
 ├── .github/workflows/           # ci.yml, security.yml, nightly.yml
 ├── settledown/                 # Django project: wiring only
-│   ├── api.py                  # NinjaAPI, GlobalAuth, mounts each app's router
+│   ├── api.py                  # NinjaAPI, GlobalAuth, mounts each app's router, maps unparseable bodies to 400
 │   ├── settings.py             # Settings (env vars, Redis cache, APP_AUTH, Celery, scans)
 │   ├── celery.py               # The Celery app the scan worker runs (`celery -A settledown`)
+│   ├── middleware.py           # Parses a PUT's form or multipart body when a route reads it
 │   ├── urls.py                 # /api/ -> NinjaAPI
 │   ├── asgi.py                 # ASGI entrypoint (settledown.asgi:application)
 │   └── tests/                  # Bearer auth, OpenAPI snapshot, entrypoints

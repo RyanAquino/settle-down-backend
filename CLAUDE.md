@@ -196,7 +196,9 @@ A new module is unchecked until it is listed in its app's layers; a new pure mod
 - **Upgrade pydantic-ai and openai together.** `pydantic-ai-slim<2` targets the openai 2.x SDK, so `openai` is capped `<3`.
 - **`LLM7ChatModel._process_response` is marked `@override`**, so mypy fails if pydantic-ai renames the hook it patches.
 - Live OCR tests read `OPENROUTER_API_KEY` from `.env`; they are deselected by default, so a stale local key no longer breaks `uv run pytest`.
-- **Multipart on PUT needs `ninja.compatibility.files.fix_request_files_middleware`** in `MIDDLEWARE`; without it, ninja refuses a `File` parameter on a PUT route at import.
+- **Multipart on PUT goes through `settledown.middleware.put_form_bodies`**, which makes `request.POST` and `request.FILES` parse a PUT body as Django parses a POST's, on first read: by ninja's form and file parameters, after the bearer check.
+  ninja's own `fix_request_files_middleware` is off (`NINJA_FIX_REQUEST_FILES_METHODS = set()`, which also stops ninja requiring it for a `File` on PUT): it parsed every non-JSON PUT, PATCH and DELETE body before routing and auth, so a multipart body sent to a JSON route was a 500.
+  A multipart body that cannot be parsed is a 400 (`settledown/api.py`'s `MultiPartParserError` handler).
 - **The cache's socket timeouts (5 s) must stay above `SCAN_WAITAOF_TIMEOUT_MS`**, which Redis spends before it replies; a test pins it.
 - **The broker has its own socket timeouts** (`socket_connect_timeout` and `socket_timeout`, 5 s, in `CELERY_BROKER_TRANSPORT_OPTIONS`): kombu's default is none, so a publish to a broker that drops packets or stops answering held an upload request for minutes or for good; the read timeout must stay above kombu's 1 s BRPOP timeout.
 - **Celery has no inline types:** `celery-types` (dev) provides them, and its `push_request` stub wrongly types the request fields as the task's parameters, so tests push requests through an untyped helper.
