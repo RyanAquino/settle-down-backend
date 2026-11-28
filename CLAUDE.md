@@ -107,6 +107,7 @@ The contract the app is built against is `openapi.json` plus the README's API re
 - **The push** is its own task (`notify_scan`), so a push retry never reruns OCR; right before sending, `scan_store.claim_push` checks the scan still exists, finished and was not deleted, and claims its push (`HSETNX push_claimed_ms`), so a duplicate message sends nothing.
   A temporary failure gives the claim back (`release_push`) for the retry; a worker that dies while sending loses that push.
   The copy is pure (`notifications.py`), uses the curly apostrophe (allowed in ruff's `allowed-confusables`), and tests pin every string.
+  Its time is the `captured_label` the phone uploaded (its own 12- or 24-hour clock), kept in the scan hash beside `captured_at` and returned by `claim_push`; a scan without one falls back to HH:MM of `captured_at`.
 
 ### Celery (`settledown/celery.py`)
 
