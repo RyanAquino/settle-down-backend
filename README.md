@@ -365,6 +365,7 @@ Every scan answer is a `ScanOut`:
 
 `unreadable` means the model run ended without a usable transcription: retake the photo.
 `failed` means a temporary problem (model provider, network, image hosting) outlasted the retries, or something unexpected went wrong: upload the photo again under a new scan ID.
+A result stored before a deploy that this version cannot read (a backward-incompatible change to the receipt's shape) is also answered as `failed`, so the app uploads the photo again.
 
 #### `PUT /api/v1/receipts/scans/{scan_id}`
 

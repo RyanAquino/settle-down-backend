@@ -95,6 +95,8 @@ The contract the app is built against is `openapi.json` plus the README's API re
   `unreadable` is a model run with no usable transcription (`UnexpectedModelBehavior`); anything unexpected, or a non-retryable provider 4xx, is `failed` at once.
 - **Pending bytes** are a counter with a size hash and an expiry sorted set beside it; every script that ends a photo releases its bytes, and `accept` first releases expired photos', so the counter cannot drift.
 - **No periodic jobs.** `GET` and an upload replay re-queue a stuck scan (`queued` with no enqueue for `SCAN_REQUEUE_AFTER`, or `processing` past its deadline).
+- **Stored results outlive deploys.** A finished scan's receipt is stored as `OCRReceiptPostOut` JSON for `SCAN_RESULT_TTL` and validated again on every `GET` and replay (`api._scan_out`).
+  A backward-incompatible `OCRReceiptPostOut` change (a new required field, a renamed or retyped one) turns every result stored before it into a `failed` scan, which the app uploads again under a new scan ID; deploy the worker before the web service, so new results already carry the change.
 - **The push** is its own task (`notify_scan`), so a push retry never reruns OCR; it checks the scan still exists, finished and was not deleted right before sending.
   The copy is pure (`notifications.py`), uses the curly apostrophe (allowed in ruff's `allowed-confusables`), and tests pin every string.
 

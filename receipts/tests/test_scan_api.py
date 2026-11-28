@@ -7,6 +7,8 @@ to pin every status code; the ones marked ``redis`` run the routes on a real
 Redis, with the Celery worker's task called in this process.
 """
 
+import json
+import logging
 import uuid
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -16,6 +18,7 @@ import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from django.test.client import encode_multipart
+from pydantic import ValidationError
 
 from receipts import scan_store
 from receipts.scan_jobs import ScanUnavailableError, Submitted
@@ -68,6 +71,30 @@ def _put(client, data=b"jpeg-bytes", captured_at=CAPTURED_AT, url=SCAN_URL, **kw
 
 
 QUEUED = ScanRecord("queued", CAPTURED_AT, None)
+# A finished scan's receipt as the worker stores it (OCRReceiptPostOut as JSON).
+STORED_RECEIPT = {
+    "receipt_items": [
+        {
+            "english_name": "Onigiri",
+            "japanese_name": "おにぎり",
+            "item_order": 1,
+            "cost": 300.0,
+            "quantity": 2,
+            "discount": 0.0,
+            "list_price": 300.0,
+        }
+    ],
+    "en_shop_name": "Sample Mart",
+    "jp_shop_name": "サンプルマート",
+    "tax_percentage": 10.0,
+    "total_amount": 330.0,
+    "receipt_date": "2026-05-30T12:34:56",
+    "receipt_image_url": "https://res.cloudinary.com/r.jpg",
+    "decimal_places": 0,
+    "adjustments": [],
+    "tax_lines": [],
+    "reconciliation": {"status": "reconciled", "difference": 0.0},
+}
 
 
 def _scan_body(status="queued", receipt=None):
@@ -285,6 +312,57 @@ class TestStatus:
         response = client.get(SCAN_URL, **_headers())
 
         assert response.json() == _scan_body(status)
+
+    @pytest.mark.parametrize("status", ["ready", "needs_review"])
+    def test_a_finished_scan_answers_with_its_receipt(self, client, jobs, status):
+        jobs.status.return_value = ScanRecord(
+            status, CAPTURED_AT, json.dumps(STORED_RECEIPT)
+        )
+
+        response = client.get(SCAN_URL, **_headers())
+
+        assert response.status_code == 200
+        assert response.json() == _scan_body(status, STORED_RECEIPT)
+
+    @pytest.mark.parametrize(
+        "receipt_json",
+        [
+            # Stored before a deploy added a required response field.
+            json.dumps(
+                {k: v for k, v in STORED_RECEIPT.items() if k != "decimal_places"}
+            ),
+            json.dumps({**STORED_RECEIPT, "reconciliation": {"status": "reconciled"}}),
+            "not json",
+        ],
+        ids=["missing-field", "missing-nested-field", "not-json"],
+    )
+    def test_a_stored_receipt_this_version_cannot_read_is_a_failed_scan(
+        self, client, jobs, receipt_json, caplog
+    ):
+        """The phone then uploads the photo again under a new scan ID."""
+        jobs.status.return_value = ScanRecord("ready", CAPTURED_AT, receipt_json)
+
+        with caplog.at_level(logging.ERROR, logger="receipts.api"):
+            response = client.get(SCAN_URL, **_headers())
+
+        assert response.status_code == 200
+        assert response.json() == _scan_body("failed")
+        (record,) = caplog.records
+        assert record.getMessage() == (
+            f"Scan {SCAN_ID} has a stored receipt this version cannot read; "
+            "answering it as failed"
+        )
+        assert isinstance(record.exc_info[1], ValidationError)
+
+    def test_an_upload_replay_reads_the_stored_receipt_the_same_way(self, client, jobs):
+        jobs.submit.return_value = Submitted(
+            record=ScanRecord("ready", CAPTURED_AT, "{}"), created=False
+        )
+
+        response = _put(client)
+
+        assert response.status_code == 200
+        assert response.json() == _scan_body("failed")
 
     def test_unknown_or_expired(self, client, jobs):
         jobs.status.side_effect = KeyError(SCAN_ID)

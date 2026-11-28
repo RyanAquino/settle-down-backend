@@ -1,3 +1,4 @@
+import logging
 from uuid import UUID
 
 from django.conf import settings
@@ -5,6 +6,7 @@ from django.http import HttpRequest, HttpResponse
 from ninja import File, Router, Status, UploadedFile
 from ninja.errors import HttpError
 from ninja.params import FormEx, HeaderEx, P
+from pydantic import ValidationError
 
 from receipts.scan_jobs import (
     ScanUnavailableError,
@@ -29,6 +31,8 @@ from receipts.services import (
     recalculate_receipt,
     scan_receipt,
 )
+
+logger = logging.getLogger(__name__)
 
 router = Router(tags=["receipts"])
 
@@ -79,15 +83,31 @@ def post_receipt_allocation(
 
 
 def _scan_out(scan_id: UUID, record: ScanRecord) -> ScanOut:
+    """The scan as the phone sees it.
+
+    A finished scan's receipt was stored by the worker that read it, possibly on
+    an older response schema (results are kept for ``SCAN_RESULT_TTL``, and the
+    web service and the worker deploy separately). One this version cannot
+    read is answered as ``failed``, so the phone uploads the photo again under a
+    new scan ID instead of polling a scan that answers 500 until it expires.
+    """
+    status = record.status
+    receipt = None
+    if record.receipt_json is not None:
+        try:
+            receipt = OCRReceiptPostOut.model_validate_json(record.receipt_json)
+        except ValidationError:
+            logger.exception(
+                "Scan %s has a stored receipt this version cannot read; "
+                "answering it as failed",
+                scan_id,
+            )
+            status = "failed"
     return ScanOut(
         scan_id=scan_id,
-        status=record.status,
+        status=status,
         captured_at=record.captured_at,
-        receipt=(
-            None
-            if record.receipt_json is None
-            else OCRReceiptPostOut.model_validate_json(record.receipt_json)
-        ),
+        receipt=receipt,
     )
 
 
