@@ -112,6 +112,8 @@ The contract the app is built against is `openapi.json` plus the README's API re
 
 - The app is configured from Django settings under the `CELERY_` namespace and loaded by `settledown/__init__.py`; the tasks are `shared_task`s with explicit names (`receipts.process_scan`, `receipts.notify_scan`), which the web service publishes to whatever worker runs, so don't rename them.
 - The broker is `REDIS_URL` with DB 2 (`redis_url_with_db`) unless `CELERY_BROKER_URL` is set.
+- `notify_scan` is routed to its own `push` queue (`CELERY_TASK_ROUTES`), and `CELERY_TASK_QUEUES` declares `push` before `celery` with `queue_order_strategy: priority`, so a worker's BRPOP looks at pushes first and a push never waits behind queued scans.
+  A worker started without `-Q` consumes every declared queue; never start one with `-Q celery`, or pushes are never sent.
 - `task_acks_late` + `task_reject_on_worker_lost` + `task_acks_on_timeout = False` redeliver a killed worker's scan.
   Don't set `task_acks_on_failure_or_timeout`: Celery 5.7 deprecates it with a `CPendingDeprecationWarning`, which fails the suite.
 - The broker's `visibility_timeout` (900 s) must stay above the hard time limit (300 s) plus the longest countdown (a held claim looks again up to 361 s later), or every retry comes back twice; `test_celery.py` pins the relation.

@@ -463,6 +463,7 @@ Forget the installation's push token: `204`, or `503` with `Retry-After`.
 #### The push notification
 
 When a scan finishes, a separate task posts one message to `https://exp.host/--/api/v2/push/send`, with `Authorization: Bearer <EXPO_ACCESS_TOKEN>` when that is set.
+That task runs from its own `push` queue, which the worker checks before the scans, so a push never waits behind the scans queued before it.
 It is sent only if the scan still exists, has finished and was not deleted, so a scan the app already picked up gets no push.
 The task claims the scan's push before sending it, so a duplicate message sends nothing; a worker that dies while sending loses that push, and the app still picks the result up on launch and foreground.
 A `DeviceNotRegistered` ticket forgets the token; network errors, `429`, `5xx` and `MessageRateExceeded` are retried up to 3 times (after 30, 120 and 300 seconds).
@@ -708,6 +709,7 @@ Production runs on Railway, from the one image this repository builds:
 
 - **Web service:** the image's default command, Hypercorn.
 - **Worker service:** the same image, started with `uv run --no-sync celery -A settledown worker --pool prefork --concurrency 2`, with the same variables as the web service.
+  Leave out `-Q`: without it the worker consumes both of its queues, `push` and `celery`.
   Each prefork child runs one long-lived event loop for its scans.
 - **Redis:** 7.2 or later (`WAITAOF`), with `appendonly yes`, `appendfsync everysec`, `maxmemory-policy noeviction` and a volume, so an accepted scan survives a restart and is never evicted.
   The broker uses database 2 of the same Redis unless `CELERY_BROKER_URL` says otherwise.

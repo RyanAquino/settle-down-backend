@@ -57,6 +57,23 @@ class TestWorkerConfiguration:
         assert conf.task_time_limit == 300
         assert conf.broker_transport_options["visibility_timeout"] == 900
 
+    def test_a_push_never_waits_behind_the_queued_scans(self):
+        """Pushes have their own queue, which a worker checks first.
+
+        On the one ``celery`` list a push queued after a commit ran only once
+        every scan queued before it had been taken.
+        """
+        router = celery_app.amqp.router
+
+        assert router.route({}, "receipts.notify_scan")["queue"].name == "push"
+        assert router.route({}, "receipts.process_scan")["queue"].name == "celery"
+        # A worker started without -Q (as compose and Railway start it)
+        # consumes both, and with the priority strategy BRPOP always looks at
+        # the push queue first.
+        assert list(celery_app.amqp.queues.consume_from) == ["push", "celery"]
+        options = celery_app.conf.broker_transport_options
+        assert options["queue_order_strategy"] == "priority"
+
     def test_messages_are_json_only_and_results_are_not_kept(self):
         conf = celery_app.conf
         assert conf.task_serializer == "json"

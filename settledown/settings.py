@@ -17,6 +17,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
+from kombu import Queue
 
 load_dotenv()
 
@@ -205,6 +206,11 @@ CELERY_TASK_ACKS_ON_TIMEOUT = False
 CELERY_WORKER_CANCEL_LONG_RUNNING_TASKS_ON_CONNECTION_LOSS = True
 # One scan at a time per child: a prefetched scan would wait behind a slow one.
 CELERY_WORKER_PREFETCH_MULTIPLIER = 1
+# Pushes have their own queue, so one never waits behind the scans queued
+# before it. A worker started without -Q consumes every queue declared here,
+# and the priority strategy below makes it look at "push" first.
+CELERY_TASK_QUEUES = (Queue("push"), Queue("celery"))
+CELERY_TASK_ROUTES = {"receipts.notify_scan": {"queue": "push"}}
 CELERY_TASK_SERIALIZER = "json"
 CELERY_RESULT_SERIALIZER = "json"
 CELERY_ACCEPT_CONTENT = ["json"]
@@ -218,7 +224,10 @@ CELERY_TASK_TIME_LIMIT = 300
 # also waits unacknowledged for a free worker child, so under load a copy can
 # still come back while its first delivery waits or runs; the scan store makes
 # that harmless (a held claim, a claimed push), not this timeout.
-CELERY_BROKER_TRANSPORT_OPTIONS = {"visibility_timeout": 900}
+CELERY_BROKER_TRANSPORT_OPTIONS: dict[str, Any] = {
+    "visibility_timeout": 900,
+    "queue_order_strategy": "priority",
+}
 
 # Photos accepted but not yet read are kept in Redis; past this many bytes in
 # total, an upload is refused with 503 and Retry-After.
