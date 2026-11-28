@@ -76,6 +76,9 @@ class ReceiptScan(BaseModel):
     decimal_places: int = Field(
         description="Decimal places of the receipt's currency: 0 for yen, won and Taiwan dollars, 2 for US dollars, euros and Hong Kong dollars"
     )
+    currency: str | None = Field(
+        description="ISO 4217 code of the currency the amounts are printed in, such as JPY, USD or EUR, or null if the receipt gives no sign of it"
+    )
     items: list[ScannedItem] = Field(
         description="Every purchased line, in printed order"
     )

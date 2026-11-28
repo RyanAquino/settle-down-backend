@@ -53,10 +53,34 @@ jobs:
   test:
     name: Test (100% coverage)
     runs-on: ubuntu-latest
+    # The tests marked redis run the scan store's Lua scripts, fencing and
+    # WAITAOF against this Redis; REQUIRE_REDIS turns their skip into a failure.
+    # It is published on 6380, never the app's default 6379, so REDIS_URL and
+    # the broker stay unreachable here and a test that forgets to mock the
+    # cache or the broker fails, as it would without any Redis.
+    services:
+      redis:
+        image: redis:8@sha256:56a1737794e36c3ebe8a4544a8ab421af3ab1a6488fb2238aec228c404933fed
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 15
+    env:
+      REDIS_TEST_URL: redis://localhost:6380/15
+      REQUIRE_REDIS: "1"
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+      # A service container cannot take a command, so turn AOF on at run time
+      # (WAITAOF needs it) and wait for the rewrite that starts it.
+      - name: Turn on AOF in the Redis service
+        env:
+          REDIS_CONTAINER: ${{ job.services.redis.id }}
+        run: scripts/turn-on-redis-aof.sh "$REDIS_CONTAINER"
       - uses: astral-sh/setup-uv@v10.3.3
       - run: uv sync
       # Coverage gate (fail_under = 100) lives in pyproject.toml.

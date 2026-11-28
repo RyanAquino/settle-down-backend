@@ -1,0 +1,127 @@
+"""The Celery app the background scan worker runs, and where its broker lives."""
+
+import pytest
+from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
+from kombu.transport.redis import Transport
+
+from receipts.scan_store import CLAIM_GRACE_SECONDS
+from receipts.tasks import (
+    PUSH_RETRY_COUNTDOWNS,
+    REDIS_RETRY_COUNTDOWN,
+    RETRY_COUNTDOWNS,
+)
+from settledown import celery_app
+from settledown.settings import redis_url_with_db
+
+
+class TestBrokerUrl:
+    @pytest.mark.parametrize(
+        ("url", "broker"),
+        [
+            ("redis://localhost:6379/1", "redis://localhost:6379/2"),
+            ("redis://localhost:6379", "redis://localhost:6379/2"),
+            ("redis://localhost:6379/", "redis://localhost:6379/2"),
+            (
+                "redis://default:p%40ss@redis.railway.internal:6379",
+                "redis://default:p%40ss@redis.railway.internal:6379/2",
+            ),
+            (
+                "rediss://user:secret@[::1]:6380/0?ssl_cert_reqs=required",
+                "rediss://user:secret@[::1]:6380/2?ssl_cert_reqs=required",
+            ),
+            (
+                "redis://localhost:6379?db=1&health_check_interval=10",
+                "redis://localhost:6379/2?health_check_interval=10",
+            ),
+        ],
+    )
+    def test_keeps_the_server_and_options_and_replaces_the_database(self, url, broker):
+        assert redis_url_with_db(url, 2) == broker
+
+    def test_a_url_it_cannot_rewrite_asks_for_an_explicit_broker(self):
+        with pytest.raises(ImproperlyConfigured, match="CELERY_BROKER_URL"):
+            redis_url_with_db("unix:///run/redis.sock?db=1", 2)
+
+
+class TestWorkerConfiguration:
+    def test_reads_django_settings_under_the_celery_namespace(self):
+        assert celery_app.conf.broker_url == settings.CELERY_BROKER_URL
+
+    def test_a_scan_survives_a_worker_that_dies(self):
+        conf = celery_app.conf
+        assert conf.task_acks_late is True
+        assert conf.task_reject_on_worker_lost is True
+        # A child the hard limit kills leaves its message to be redelivered.
+        assert conf.task_acks_on_timeout is False
+        assert conf.worker_prefetch_multiplier == 1
+
+    def test_the_visibility_timeout_outlasts_the_hard_limit_and_every_countdown(
+        self,
+    ):
+        """A message is unacknowledged through its countdown and then its run.
+
+        With the Redis transport an ETA retry sits unacknowledged in the worker
+        from delivery, so the broker must not put it back before its countdown
+        and a whole run have passed, nor while the scan's claim still holds.
+        """
+        conf = celery_app.conf
+        visibility = conf.broker_transport_options["visibility_timeout"]
+        hold = conf.task_time_limit + CLAIM_GRACE_SECONDS
+        countdowns = (
+            *RETRY_COUNTDOWNS,
+            *PUSH_RETRY_COUNTDOWNS,
+            REDIS_RETRY_COUNTDOWN,
+            hold + 1,  # the longest a held claim waits before looking again
+        )
+
+        assert visibility > hold
+        assert visibility > max(countdowns) + conf.task_time_limit
+        # The soft limit interrupts a scan, so it can retry, before the hard
+        # limit kills its child.
+        assert conf.task_soft_time_limit < conf.task_time_limit
+        # The values the plan and the README give.
+        assert (conf.task_soft_time_limit, conf.task_time_limit, visibility) == (
+            240,
+            300,
+            900,
+        )
+
+    def test_a_push_never_waits_behind_the_queued_scans(self):
+        """Pushes have their own queue, which a worker checks first.
+
+        On the one ``celery`` list a push queued after a commit ran only once
+        every scan queued before it had been taken.
+        """
+        router = celery_app.amqp.router
+
+        assert router.route({}, "receipts.notify_scan")["queue"].name == "push"
+        assert router.route({}, "receipts.process_scan")["queue"].name == "celery"
+        # A worker started without -Q (as compose and Railway start it)
+        # consumes both, and with the priority strategy BRPOP always looks at
+        # the push queue first.
+        assert list(celery_app.amqp.queues.consume_from) == ["push", "celery"]
+        options = celery_app.conf.broker_transport_options
+        assert options["queue_order_strategy"] == "priority"
+
+    def test_a_broker_that_is_down_or_hung_fails_a_publish_within_seconds(self):
+        """Without socket timeouts, a publish to a broker that drops packets or
+        stops answering held the upload request for minutes, or for good."""
+        options = celery_app.conf.broker_transport_options
+
+        assert options["socket_connect_timeout"] == 5
+        assert options["socket_timeout"] == 5
+        # Above the BRPOP timeout, so a worker's idle consumer never times out.
+        assert options["socket_timeout"] > Transport.brpop_timeout
+
+    def test_messages_are_json_only_and_results_are_not_kept(self):
+        conf = celery_app.conf
+        assert conf.task_serializer == "json"
+        assert list(conf.accept_content) == ["json"]
+        assert conf.task_ignore_result is True
+
+
+def test_an_upload_waits_for_the_disk_less_long_than_a_redis_read_may_take():
+    socket_timeout = settings.CACHES["default"]["OPTIONS"]["SOCKET_TIMEOUT"]
+
+    assert socket_timeout * 1000 > settings.SCAN_WAITAOF_TIMEOUT_MS

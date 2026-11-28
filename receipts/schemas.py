@@ -1,8 +1,9 @@
-from datetime import datetime
-from typing import Literal
+from datetime import datetime, timedelta
+from typing import Annotated, Literal
+from uuid import UUID
 
 from ninja import Schema
-from pydantic import Field, FiniteFloat
+from pydantic import AfterValidator, Field, FiniteFloat
 
 AdjustmentKind = Literal["discount", "points", "surcharge"]
 
@@ -105,10 +106,25 @@ class OCRReceiptPostOut(Schema):
             "and points. The costs add up to it, or do with tax_percentage added"
         )
     )
-    receipt_date: datetime = Field(description="The date of the receipt")
+    receipt_date: datetime = Field(
+        description=(
+            "The date printed on the receipt; without one, when the photo was "
+            "taken (a background scan's captured_at, or the time of this request)"
+        )
+    )
     receipt_image_url: str = Field(description="The url of the uploaded receipt image")
     decimal_places: int = Field(
         description="Decimal places of the receipt's currency: 0 for yen, 2 for cents"
+    )
+    currency: str | None = Field(
+        default=None,
+        pattern=r"^[A-Z]{3}$",
+        description=(
+            "The ISO 4217 code of the currency the receipt is printed in, such as "
+            "JPY, or null when the scan could not tell. Settle Up records the "
+            "group's currency and nothing is converted. Absent from results stored "
+            "before it was added, which read as null"
+        ),
     )
     adjustments: list[ReceiptAdjustmentOut] = Field(
         description="Every printed line that changed the amount to pay, in printed order"
@@ -167,3 +183,72 @@ class ReceiptAllocationOut(Schema):
     reconciliation: ReconciliationOut
     tax_percentage: float
     total_amount: float
+
+
+# Background scans: the phone uploads a photo under an ID it generates, then
+# picks the result up from GET, or a push tells it the scan finished.
+
+ScanStatus = Literal[
+    "queued", "processing", "ready", "needs_review", "unreadable", "failed"
+]
+
+
+def _require_utc_offset(value: str) -> str:
+    """Accept an ISO 8601 timestamp that carries a UTC offset, unchanged.
+
+    Python also reads an offset with seconds, which ISO 8601 does not allow: a
+    receipt dated by one is stored with the offset's minutes only, so its date
+    moves, and ``-23:59:59.999999`` is stored as -24:00, which cannot be read
+    back.
+    """
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError as error:
+        raise ValueError("must be an ISO 8601 timestamp") from error
+    offset = moment.utcoffset()
+    if offset is None:
+        raise ValueError("must carry a UTC offset, such as +09:00")
+    if offset % timedelta(minutes=1):
+        raise ValueError("must carry a UTC offset in whole minutes, such as +09:00")
+    return value
+
+
+# When the photo was taken. Kept exactly as the phone sent it; parsed to word
+# the push, and to date a receipt that has no printed date.
+CapturedAt = Annotated[str, Field(max_length=64), AfterValidator(_require_utc_offset)]
+
+# The capture time as the phone shows it ("12:13 AM", "0:13"), for the push: only
+# the phone knows whether it uses a 12- or 24-hour clock. One short line of text.
+CapturedLabel = Annotated[str, Field(max_length=32, pattern=r"^[^\x00-\x1f\x7f]*$")]
+
+
+class ScanOut(Schema):
+    scan_id: UUID
+    status: ScanStatus = Field(
+        description=(
+            "queued and processing: still going. ready: the receipt reconciled. "
+            "needs_review: a person must check it (reconciliation is needs_review "
+            "or mismatch). unreadable: the model could not read the photo; retake "
+            "it. failed: a temporary problem outlasted the retries; upload again "
+            "under a new scan ID"
+        )
+    )
+    captured_at: str = Field(description="As the phone sent it")
+    receipt: OCRReceiptPostOut | None = Field(
+        description=(
+            "The scan result, exactly as POST /receipt-items/ returns it, when the "
+            "status is ready or needs_review; otherwise null"
+        )
+    )
+
+
+class ErrorOut(Schema):
+    detail: str
+
+
+class PushTokenIn(Schema):
+    expo_push_token: str = Field(
+        max_length=255,
+        pattern=r"^Expo(nent)?PushToken\[[^\]\s]+\]$",
+        description="The installation's Expo push token, e.g. ExponentPushToken[xxxx]",
+    )

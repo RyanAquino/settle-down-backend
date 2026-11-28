@@ -1,0 +1,335 @@
+"""Celery tasks for background scans: read the photo, then send the push.
+
+The scan state in Redis (``receipts.scan_store``) is the source of truth, and a
+message only a hint to look at it. ``process_scan`` claims the scan, runs the
+same pipeline as the synchronous route, and commits the outcome only while its
+claim holds; ``notify_scan`` then sends the push in a task of its own, so a
+push retry never reads the photo again.
+
+Outcomes:
+
+- ``ready`` or ``needs_review``: the pipeline returned a receipt, which
+  reconciled or needs a person to review it.
+- ``unreadable``: the model run ended without a usable transcription.
+- ``failed``: a temporary problem (model provider, network, image hosting, the
+  soft time limit) outlasted the retries, or something unexpected went wrong.
+
+A scan gets at most ``MAX_CLAIMS`` claims, counting the ones a dying worker
+lost, so a photo that keeps killing the worker cannot loop forever. A message
+whose own earlier delivery holds the scan (a copy the broker put back after
+the visibility timeout, or a redelivery after its worker died) waits for that
+claim's deadline before it looks again.
+
+Celery acknowledges a task that raised, so a scan store call that fails on a
+dropped connection or a timeout must not end the task: that would leave the
+scan stuck until the phone asks about it, with no push. The message is
+retried instead, and the next run finds in the scan store what is left to do.
+A commit is first tried again within the run, so the outcome is not lost.
+"""
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import secrets
+import time
+from collections.abc import Coroutine
+from datetime import datetime
+from typing import Any, Literal
+
+import redis
+from celery import Task, shared_task
+from celery.exceptions import OperationalError, SoftTimeLimitExceeded
+from pydantic_ai import ModelAPIError, ModelHTTPError, UnexpectedModelBehavior
+
+from receipts import scan_store
+from receipts.allocation import TranscriptionError
+from receipts.expo_push import PushTemporaryError, send_push
+from receipts.notifications import scan_result_message
+from receipts.scan_store import Held
+from receipts.services import scan_receipt
+
+logger = logging.getLogger(__name__)
+
+MAX_CLAIMS = 3
+# Seconds before the next claim after a temporary failure: two retries.
+RETRY_COUNTDOWNS = (15, 60)
+# Seconds before each push retry; all below the broker's visibility timeout.
+PUSH_RETRY_COUNTDOWNS = (30, 120, 300)
+# Seconds before a scan whose scan store call failed is looked at again.
+REDIS_RETRY_COUNTDOWN = 30
+# Seconds between the tries of a commit whose call failed, within one run.
+COMMIT_RETRY_PAUSES = (0.5, 2.0)
+# A scan store call that may work when tried again: a dropped connection or a
+# timeout (a ``ResponseError`` is a bug, and ends the task).
+_REDIS_UNREACHABLE = (redis.ConnectionError, redis.TimeoutError)
+# What ends a run early outside the read itself: a scan store call that failed,
+# or the soft time limit striking just after the read.
+_INTERRUPTED = (*_REDIS_UNREACHABLE, SoftTimeLimitExceeded)
+
+Outcome = Literal["temporary", "unreadable", "failed"]
+
+# How a scan that failed ended, logged with its scan ID, claim count and
+# traceback. An unreadable one is logged as a warning, without one.
+_ENDINGS: dict[Outcome, str] = {
+    "temporary": "Scan %s failed: a temporary problem outlasted claim %d",
+    "failed": "Scan %s failed (claim %d)",
+}
+
+
+class _WorkerLoop:
+    """One long-lived event loop per worker process.
+
+    The OCR agent is built once per process and keeps an HTTP client bound to
+    the loop it first ran on, so every scan in a process runs on the same
+    loop. A forked child starts its own: the loop is tied to the process ID.
+    """
+
+    def __init__(self) -> None:
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._pid: int | None = None
+
+    def get(self) -> asyncio.AbstractEventLoop:
+        if self._loop is None or self._pid != os.getpid() or self._loop.is_closed():
+            self._loop = asyncio.new_event_loop()
+            self._pid = os.getpid()
+        return self._loop
+
+    def run[T](self, coroutine: Coroutine[Any, Any, T]) -> T:
+        """Run a coroutine to completion on this process's loop.
+
+        If the loop itself is interrupted (the soft time limit raises from a
+        signal handler while the loop waits), the coroutine is cancelled before
+        the error propagates, so it never resumes during the next scan.
+        """
+        loop = self.get()
+        task = loop.create_task(coroutine)
+        try:
+            return loop.run_until_complete(task)
+        except BaseException:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    loop.run_until_complete(task)
+            raise
+
+
+worker_loop = _WorkerLoop()
+
+
+def classify(error: Exception) -> Outcome:
+    """Whether a failed scan may work when tried again, or how it ended."""
+    if isinstance(error, ModelHTTPError):
+        transient = error.status_code in {408, 429} or error.status_code >= 500
+        return "temporary" if transient else "failed"
+    # ModelAPIError: the provider could not be reached or timed out. OSError
+    # covers requests' errors (both image hosts failed) and socket timeouts.
+    if isinstance(error, ModelAPIError | SoftTimeLimitExceeded | OSError):
+        return "temporary"
+    if isinstance(error, UnexpectedModelBehavior | TranscriptionError):
+        return "unreadable"
+    return "failed"
+
+
+@shared_task(bind=True, name="receipts.process_scan", max_retries=None)
+def process_scan(self: Task[[str, str], None], owner: str, scan_id: str) -> None:
+    """Read one accepted scan's photo and record what came of it."""
+    try:
+        _process_scan(self, owner, scan_id)
+    except _INTERRUPTED as error:
+        logger.warning(
+            "Scan %s was interrupted outside the read; trying again in %d s",
+            scan_id,
+            REDIS_RETRY_COUNTDOWN,
+            exc_info=True,
+        )
+        raise self.retry(countdown=REDIS_RETRY_COUNTDOWN, exc=error) from error
+
+
+def _process_scan(task: Task[[str, str], None], owner: str, scan_id: str) -> None:
+    fence = secrets.token_hex(16)
+    # A redelivered message keeps its task ID, so it finds a scan its own
+    # earlier delivery holds; a run without one never matches another.
+    task_id = task.request.id or secrets.token_hex(16)
+    claim = scan_store.claim(owner, scan_id, task_id=task_id, fence=fence)
+    if isinstance(claim, Held):
+        # A copy the visibility timeout put back while the first delivery still
+        # waited or ran, or a redelivery after it died: look again once the
+        # claim has ended, never while it may still commit.
+        countdown = claim.seconds_left + 1
+        logger.info(
+            "Scan %s is held by an earlier delivery of this message; "
+            "looking again in %d s",
+            scan_id,
+            countdown,
+        )
+        raise task.retry(countdown=countdown)
+    if claim is None:
+        logger.info("Scan %s is not waiting to be read; nothing to do", scan_id)
+        return
+    if claim.attempts > MAX_CLAIMS:
+        logger.error(
+            "Scan %s was claimed %d times without finishing; giving up",
+            scan_id,
+            claim.attempts,
+        )
+        _finish(owner, scan_id, fence, "failed", None)
+        return
+    if claim.photo is None:
+        logger.error("Scan %s has no photo left to read", scan_id)
+        _finish(owner, scan_id, fence, "failed", None)
+        return
+
+    try:
+        # Dated when the photo was taken, not when a worker got to it.
+        captured_at = datetime.fromisoformat(claim.captured_at)
+        receipt = worker_loop.run(
+            scan_receipt(claim.photo, claim.filename, captured_at)
+        )
+    except Exception as error:
+        outcome = classify(error)
+        if outcome == "temporary" and claim.attempts < MAX_CLAIMS:
+            logger.warning(
+                "Scan %s hit a temporary failure (claim %d); trying again",
+                scan_id,
+                claim.attempts,
+                exc_info=True,
+            )
+            if scan_store.release(owner, scan_id, fence=fence):
+                raise task.retry(
+                    countdown=RETRY_COUNTDOWNS[claim.attempts - 1], exc=error
+                ) from error
+            return
+        if outcome == "unreadable":
+            # A blurred photo, or not a receipt: the phone asks for another
+            # one. An outcome, not a fault, so one line with the reason (its
+            # repr, without the model's whole response) and no traceback.
+            logger.warning(
+                "Scan %s is unreadable (claim %d): %r", scan_id, claim.attempts, error
+            )
+        else:
+            logger.exception(_ENDINGS[outcome], scan_id, claim.attempts)
+        _finish(
+            owner,
+            scan_id,
+            fence,
+            "unreadable" if outcome == "unreadable" else "failed",
+            None,
+        )
+        return
+
+    status: scan_store.FinishedStatus = (
+        "ready" if receipt.reconciliation.status == "reconciled" else "needs_review"
+    )
+    _finish(owner, scan_id, fence, status, receipt.model_dump_json())
+
+
+def _finish(
+    owner: str,
+    scan_id: str,
+    fence: str,
+    status: scan_store.FinishedStatus,
+    receipt_json: str | None,
+) -> None:
+    """Commit the outcome, then queue its push, unless the claim was lost."""
+    if not _commit(owner, scan_id, fence, status, receipt_json):
+        logger.info(
+            "Scan %s was deleted or claimed again; dropping its %s outcome",
+            scan_id,
+            status,
+        )
+        return
+    try:
+        notify_scan.delay(owner, scan_id)
+    except OperationalError:
+        logger.exception("Could not queue the push for scan %s", scan_id)
+
+
+def _commit(
+    owner: str,
+    scan_id: str,
+    fence: str,
+    status: scan_store.FinishedStatus,
+    receipt_json: str | None,
+) -> bool:
+    """``scan_store.commit``, tried again within the run when its call fails.
+
+    The scan store acknowledges the same fence committing again, so a try whose
+    reply was lost still reports the outcome as recorded. When every try fails,
+    the error ends the run and the message is retried; the scan is then read
+    again, since this run's outcome is gone.
+    """
+    for pause in COMMIT_RETRY_PAUSES:
+        try:
+            return scan_store.commit(
+                owner, scan_id, fence=fence, status=status, receipt_json=receipt_json
+            )
+        except _REDIS_UNREACHABLE:
+            logger.warning(
+                "Could not commit scan %s; trying again in %.1f s",
+                scan_id,
+                pause,
+                exc_info=True,
+            )
+            time.sleep(pause)
+    return scan_store.commit(
+        owner, scan_id, fence=fence, status=status, receipt_json=receipt_json
+    )
+
+
+@shared_task(
+    bind=True, name="receipts.notify_scan", max_retries=len(PUSH_RETRY_COUNTDOWNS)
+)
+def notify_scan(self: Task[[str, str], None], owner: str, scan_id: str) -> None:
+    """Tell the owner's phone that a scan finished, if it still wants to know.
+
+    A scan the phone already picked up was deleted, so it gets no push. A push
+    Expo could not take yet, or a scan store call that failed, is retried.
+    """
+    try:
+        _send_scan_push(owner, scan_id)
+    except (PushTemporaryError, *_REDIS_UNREACHABLE) as error:
+        if self.request.retries < len(PUSH_RETRY_COUNTDOWNS):
+            logger.warning(
+                "The push for scan %s could not be sent yet; trying again",
+                scan_id,
+                exc_info=True,
+            )
+            raise self.retry(
+                countdown=PUSH_RETRY_COUNTDOWNS[self.request.retries], exc=error
+            ) from error
+        logger.exception("Gave up sending the push for scan %s", scan_id)
+
+
+def _send_scan_push(owner: str, scan_id: str) -> None:
+    """Send the push once: it is claimed first, so a duplicate message sends none.
+
+    A worker that dies while sending loses that push; the app still picks the
+    result up on launch and foreground.
+    """
+    token = scan_store.push_token(owner)
+    if token is None:
+        return
+    record = scan_store.claim_push(owner, scan_id)
+    if record is None:
+        return
+    shop: dict[str, Any] = {}
+    if record.receipt_json is not None:
+        shop = json.loads(record.receipt_json)
+    message = scan_result_message(
+        scan_id=scan_id,
+        status=record.status,
+        captured_at=record.captured_at,
+        captured_label=record.captured_label,
+        en_shop_name=shop.get("en_shop_name"),
+        jp_shop_name=shop.get("jp_shop_name"),
+    )
+    try:
+        delivery = send_push(token, message)
+    except PushTemporaryError:
+        scan_store.release_push(owner, scan_id)
+        raise
+    if delivery == "device_not_registered":
+        logger.info("The push token for scan %s is no longer valid", scan_id)
+        scan_store.forget_push_token(owner, token)

@@ -226,8 +226,10 @@ class TestWireSchema:
         sugi = scans.scan_payload(scans.vector("sugi"))
         endpoint = _ChatCompletions(sugi)
 
-        result = _build_agent(build(endpoint)).run_sync(
-            "here is the image receipt:", deps=ScanAttempts()
+        result = asyncio.run(
+            _build_agent(build(endpoint)).run(
+                "here is the image receipt:", deps=ScanAttempts()
+            )
         )
 
         (request,) = endpoint.requests

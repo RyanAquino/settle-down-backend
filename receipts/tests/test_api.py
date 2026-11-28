@@ -6,6 +6,7 @@ Only the outbound boundaries are mocked: the OCR agent and the image hosts,
 patched per test.
 """
 
+import asyncio
 import logging
 import threading
 from datetime import UTC, datetime
@@ -18,6 +19,7 @@ from django.test import override_settings
 from pydantic_ai import BinaryContent, UnexpectedModelBehavior
 
 from receipts.allocation import allocate_scan
+from receipts.services import scan_receipt
 from receipts.tests import client_gate, scans
 from receipts.transcription import ReceiptScan
 
@@ -58,6 +60,7 @@ RECEIPT = ReceiptScan.model_validate(
         # The model reports the receipt's JST wall time, without an offset.
         "receipt_date": "2026-05-30T12:34:56",
         "decimal_places": 0,
+        "currency": "JPY",
         "items": [
             {
                 "item_order": 1,
@@ -147,6 +150,7 @@ class TestReceiptEndpoint:
             if key not in LEGACY_RECEIPT_FIELDS and key != "receipt_items"
         } == {
             "decimal_places": 0,
+            "currency": "JPY",
             "adjustments": [],
             "tax_lines": [{"rate": 10.0, "taxable_amount": None, "tax_amount": 30.0}],
             "reconciliation": {"status": "reconciled", "difference": 0.0},
@@ -157,7 +161,7 @@ class TestReceiptEndpoint:
             patch(
                 "receipts.image_hosting.cloudinary_upload_file",
                 return_value="https://res.cloudinary.com/r.jpg",
-            ),
+            ) as cloudinary,
             patch("receipts.image_hosting.catbox_upload_file") as catbox,
         ):
             response = client.post(RECEIPT_URL, {"file": _upload()}, **AUTH)
@@ -165,6 +169,7 @@ class TestReceiptEndpoint:
         assert response.status_code == 200
         data = response.json()
         assert data["receipt_image_url"] == "https://res.cloudinary.com/r.jpg"
+        cloudinary.assert_called_once_with(b"jpeg-bytes", "receipt.jpg")
         assert data["en_shop_name"] == "Sample Mart"
         assert data["total_amount"] == 330
         assert [item["english_name"] for item in data["receipt_items"]] == ["Onigiri"]
@@ -221,7 +226,7 @@ class TestReceiptEndpoint:
             threads["read"] = threading.get_ident()
             return SimpleNamespace(output=RECEIPT)
 
-        def upload_in_a_worker(file_obj):
+        def upload_in_a_worker(data, filename):
             threads["upload"] = threading.get_ident()
             return "https://res.cloudinary.com/r.jpg"
 
@@ -362,14 +367,75 @@ class TestDiscountedReceipts:
         assert body["total_amount"] == 24.88
         assert _accepted_by_installed_app(body)
 
+    @pytest.mark.parametrize(
+        ("read", "currency"),
+        [
+            ("JPY", "JPY"),
+            (" usd ", "USD"),
+            ("twd", "TWD"),
+            ("XOF", "XOF"),
+            ("¥", None),
+            ("YEN!", None),
+            # Three letters, but no ISO 4217 currency: names people print or
+            # say (yen, renminbi, NT dollars), and codes for no money at all.
+            ("YEN", None),
+            ("RMB", None),
+            ("NTD", None),
+            ("XXX", None),
+            ("XAU", None),
+            ("", None),
+            (None, None),
+        ],
+    )
+    def test_the_currency_is_an_iso_code_or_null(
+        self, client, ocr_agent, read, currency
+    ):
+        """The app picks a group by it, so anything but a code reads as unknown.
+
+        A group records an ISO 4217 code, so any other code would match none and
+        warn on every receipt that the group records another currency.
+        """
+        scan = scans.scan(scans.vector("sugi"), currency=read)
+
+        body = _scan_response(client, ocr_agent, scan)
+
+        assert body["currency"] == currency
+
     def test_a_receipt_without_a_date_is_dated_now(self, client, ocr_agent):
         now = datetime(2026, 11, 23, 6, 16, tzinfo=UTC)
         undated = scans.scan(scans.vector("sugi"), receipt_date=None)
 
-        with patch("receipts.api.timezone.now", return_value=now):
+        with patch("receipts.services.timezone.now", return_value=now):
             body = _scan_response(client, ocr_agent, undated)
 
         assert body["receipt_date"] == "2026-11-23T06:16:00Z"
+
+    @pytest.mark.parametrize("printed", [None, "2026-11-23T15:16:00"])
+    def test_a_background_scan_is_dated_when_its_photo_was_taken(
+        self, ocr_agent, printed
+    ):
+        """A worker may read the photo long after it was taken, even days later.
+
+        The receipt's printed date still wins over the capture time.
+        """
+        captured = datetime.fromisoformat("2026-11-28T00:17:42+09:00")
+        ocr_agent.run.return_value = SimpleNamespace(
+            output=scans.scan(scans.vector("sugi"), receipt_date=printed)
+        )
+        with (
+            patch(
+                "receipts.image_hosting.cloudinary_upload_file",
+                return_value="https://res.cloudinary.com/r.jpg",
+            ),
+            patch(
+                "receipts.services.timezone.now",
+                side_effect=AssertionError("dated when the worker read it"),
+            ),
+        ):
+            receipt = asyncio.run(scan_receipt(b"jpeg-bytes", "receipt.jpg", captured))
+
+        expected = captured if printed is None else datetime.fromisoformat(printed)
+        assert receipt.receipt_date == expected
 
 
 class TestSurcharges:

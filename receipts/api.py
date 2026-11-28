@@ -1,29 +1,50 @@
-from asgiref.sync import sync_to_async
-from django.conf import settings
-from django.http import HttpRequest
-from django.utils import timezone
-from ninja import File, Router, UploadedFile
-from ninja.errors import HttpError
+import logging
+from uuid import UUID
 
-from receipts.allocation import allocate_scan, from_minor_units
-from receipts.image_hosting import upload_receipt_image
-from receipts.ocr import read_receipt
+from django.conf import settings
+from django.http import HttpRequest, HttpResponse
+from ninja import File, Router, Status, UploadedFile
+from ninja.errors import HttpError
+from ninja.params import FormEx, HeaderEx, P
+from pydantic import ValidationError
+
+from receipts.scan_jobs import (
+    ScanUnavailableError,
+    discard_scan,
+    forget_push_token,
+    register_push_token,
+    scan_status,
+    submit_scan,
+)
+from receipts.scan_store import ScanConflictError, ScanDeletedError, ScanRecord
 from receipts.schemas import (
-    OCRReceiptItemOut,
+    CapturedAt,
+    CapturedLabel,
+    ErrorOut,
     OCRReceiptPostOut,
+    PushTokenIn,
     ReceiptAllocationOut,
     ReceiptCorrectionIn,
-    ReceiptTaxLineOut,
+    ScanOut,
 )
 from receipts.services import (
     ReceiptCorrectionError,
-    adjustments_out,
-    item_costs,
     recalculate_receipt,
-    reconciliation_out,
+    scan_receipt,
 )
 
+logger = logging.getLogger(__name__)
+
 router = Router(tags=["receipts"])
+
+# The owner of background scans and push tokens: the app installation today.
+InstallationId = HeaderEx[
+    UUID,
+    P(
+        alias="X-Installation-Id",
+        description="The app installation that owns the scans and push token",
+    ),
+]
 
 
 @router.post("/receipt-items/", response={200: OCRReceiptPostOut})
@@ -43,51 +64,7 @@ async def post_ocr_receipt(
             413,
             f"The receipt photo is larger than {settings.RECEIPT_IMAGE_MAX_BYTES} bytes.",
         )
-    scan = await read_receipt(file.read())
-    image_url = await sync_to_async(upload_receipt_image)(file)
-    receipt, allocation = allocate_scan(scan)
-    places = receipt.decimal_places
-    return OCRReceiptPostOut(
-        receipt_items=[
-            OCRReceiptItemOut(
-                english_name=printed.english_name,
-                japanese_name=printed.japanese_name,
-                item_order=item.item_order,
-                cost=cost,
-                quantity=printed.quantity,
-                discount=discount,
-                list_price=from_minor_units(item.price, places),
-            )
-            for item, printed, (cost, discount) in zip(
-                receipt.items, scan.items, item_costs(receipt, allocation), strict=True
-            )
-        ],
-        en_shop_name=scan.en_shop_name,
-        jp_shop_name=scan.jp_shop_name,
-        tax_percentage=float(allocation.tax_rate or 0),
-        total_amount=from_minor_units(allocation.total, places),
-        receipt_date=scan.receipt_date or timezone.now(),
-        receipt_image_url=image_url,
-        decimal_places=places,
-        adjustments=adjustments_out(receipt, allocation),
-        tax_lines=[
-            ReceiptTaxLineOut(
-                rate=None if line.rate is None else float(line.rate),
-                taxable_amount=(
-                    None
-                    if line.taxable_amount is None
-                    else from_minor_units(line.taxable_amount, places)
-                ),
-                tax_amount=(
-                    None
-                    if line.tax_amount is None
-                    else from_minor_units(line.tax_amount, places)
-                ),
-            )
-            for line in receipt.tax_lines
-        ],
-        reconciliation=reconciliation_out(receipt, allocation),
-    )
+    return await scan_receipt(file.read(), file.name or "receipt")
 
 
 @router.post("/allocations/", response={200: ReceiptAllocationOut})
@@ -104,3 +81,183 @@ def post_receipt_allocation(
         return recalculate_receipt(payload)
     except ReceiptCorrectionError as error:
         raise HttpError(422, str(error)) from error
+
+
+def _scan_out(scan_id: UUID, record: ScanRecord) -> ScanOut:
+    """The scan as the phone sees it.
+
+    A finished scan's receipt was stored by the worker that read it, possibly on
+    an older response schema (results are kept for ``SCAN_RESULT_TTL``, and the
+    web service and the worker deploy separately). One this version cannot
+    read is answered as ``failed``, so the phone uploads the photo again under a
+    new scan ID instead of polling a scan that answers 500 until it expires.
+    """
+    status = record.status
+    receipt = None
+    if record.receipt_json is not None:
+        try:
+            receipt = OCRReceiptPostOut.model_validate_json(record.receipt_json)
+        except ValidationError:
+            logger.exception(
+                "Scan %s has a stored receipt this version cannot read; "
+                "answering it as failed",
+                scan_id,
+            )
+            status = "failed"
+    return ScanOut(
+        scan_id=scan_id,
+        status=status,
+        captured_at=record.captured_at,
+        receipt=receipt,
+    )
+
+
+def _retry_later(response: HttpResponse, error: ScanUnavailableError) -> ErrorOut:
+    response["Retry-After"] = str(error.retry_after)
+    return ErrorOut(detail=str(error))
+
+
+@router.put(
+    "/scans/{scan_id}",
+    response={
+        200: ScanOut,
+        202: ScanOut,
+        409: ErrorOut,
+        410: ErrorOut,
+        413: ErrorOut,
+        503: ErrorOut,
+    },
+)
+def put_scan(
+    request: HttpRequest,
+    response: HttpResponse,
+    scan_id: UUID,
+    installation_id: InstallationId,
+    file: File[UploadedFile],
+    captured_at: FormEx[
+        CapturedAt,
+        P(
+            description=(
+                "When the photo was taken: ISO 8601 with the phone's UTC offset, "
+                "e.g. 2026-11-28T12:34:56.789+09:00"
+            )
+        ),
+    ],
+    captured_label: FormEx[
+        CapturedLabel | None,
+        P(
+            description=(
+                "The capture time as the phone shows it, e.g. 12:34 PM, for the "
+                "push; without it the push uses HH:MM of captured_at"
+            )
+        ),
+    ] = None,
+) -> Status[ScanOut | ErrorOut]:
+    """Upload a receipt photo to be scanned in the background.
+
+    202: accepted; the scan finishes even if the app closes. 200: this photo
+    was already uploaded under this ID, so this is its current state. 409: a
+    different photo was uploaded under this ID. 410: the scan was deleted.
+    413: the photo is larger than ``RECEIPT_IMAGE_MAX_BYTES``. 503: try again
+    after ``Retry-After`` seconds.
+    """
+    if file.size is None or file.size > settings.RECEIPT_IMAGE_MAX_BYTES:
+        return Status(
+            413,
+            ErrorOut(
+                detail=f"The receipt photo is larger than {settings.RECEIPT_IMAGE_MAX_BYTES} bytes."
+            ),
+        )
+    try:
+        submitted = submit_scan(
+            str(installation_id),
+            str(scan_id),
+            photo=file.read(),
+            filename=file.name or "receipt",
+            captured_at=captured_at,
+            captured_label=captured_label,
+        )
+    except ScanConflictError:
+        return Status(
+            409,
+            ErrorOut(detail="A different photo was uploaded under this scan ID."),
+        )
+    except ScanDeletedError:
+        return Status(410, ErrorOut(detail="This scan was deleted."))
+    except ScanUnavailableError as error:
+        return Status(503, _retry_later(response, error))
+    return Status(
+        202 if submitted.created else 200, _scan_out(scan_id, submitted.record)
+    )
+
+
+@router.get(
+    "/scans/{scan_id}",
+    response={200: ScanOut, 404: ErrorOut, 410: ErrorOut, 503: ErrorOut},
+)
+def get_scan(
+    request: HttpRequest,
+    response: HttpResponse,
+    scan_id: UUID,
+    installation_id: InstallationId,
+) -> Status[ScanOut | ErrorOut]:
+    """A background scan's status, and its receipt once ready or needing review.
+
+    404: no such scan, or it expired. 410: the scan was deleted. 503: try again
+    after ``Retry-After`` seconds.
+    """
+    try:
+        record = scan_status(str(installation_id), str(scan_id))
+    except KeyError:
+        return Status(404, ErrorOut(detail="No scan has this ID, or it expired."))
+    except ScanDeletedError:
+        return Status(410, ErrorOut(detail="This scan was deleted."))
+    except ScanUnavailableError as error:
+        return Status(503, _retry_later(response, error))
+    return Status(200, _scan_out(scan_id, record))
+
+
+@router.delete("/scans/{scan_id}", response={204: None, 503: ErrorOut})
+def delete_scan(
+    request: HttpRequest,
+    response: HttpResponse,
+    scan_id: UUID,
+    installation_id: InstallationId,
+) -> Status[ErrorOut | None]:
+    """Delete a scan, its photo and its result, and suppress its push.
+
+    Always 204, even for an unknown scan: the ID is refused from then on. A
+    worker still reading the scan discards what it finds.
+    """
+    try:
+        discard_scan(str(installation_id), str(scan_id))
+    except ScanUnavailableError as error:
+        return Status(503, _retry_later(response, error))
+    return Status(204, None)
+
+
+@router.put("/push-token", response={204: None, 503: ErrorOut})
+def put_push_token(
+    request: HttpRequest,
+    response: HttpResponse,
+    installation_id: InstallationId,
+    payload: PushTokenIn,
+) -> Status[ErrorOut | None]:
+    """Store the installation's Expo push token for 90 days, refreshed on every call."""
+    try:
+        register_push_token(str(installation_id), payload.expo_push_token)
+    except ScanUnavailableError as error:
+        return Status(503, _retry_later(response, error))
+    return Status(204, None)
+
+
+@router.delete("/push-token", response={204: None, 503: ErrorOut})
+def delete_push_token(
+    request: HttpRequest, response: HttpResponse, installation_id: InstallationId
+) -> Status[ErrorOut | None]:
+    """Forget the installation's push token."""
+    try:
+        forget_push_token(str(installation_id))
+    except ScanUnavailableError as error:
+        return Status(503, _retry_later(response, error))
+    return Status(204, None)

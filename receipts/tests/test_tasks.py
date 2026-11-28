@@ -1,0 +1,698 @@
+"""The background scan tasks, with the scan store and the outbound calls mocked.
+
+``process_scan`` and ``notify_scan`` run in this process through ``.run``, with
+the Celery request (task ID, retries) pushed by hand and ``retry`` patched, so
+no broker is involved. The scan store's own behaviour is tested against a real
+Redis in ``test_scan_store.py``.
+"""
+
+import asyncio
+import json
+import logging
+import os
+import signal
+from contextlib import contextmanager
+from datetime import datetime
+from unittest.mock import AsyncMock, patch
+
+import pytest
+import redis
+import requests
+from billiard.exceptions import SoftTimeLimitExceeded
+from celery.exceptions import OperationalError, Retry
+from pydantic_ai import ModelAPIError, ModelHTTPError, UnexpectedModelBehavior
+from pydantic_ai.exceptions import ContentFilterError
+
+from receipts import tasks
+from receipts.allocation import TranscriptionError
+from receipts.expo_push import PushTemporaryError
+from receipts.scan_store import Claim, FinishedScan, Held
+from receipts.schemas import OCRReceiptPostOut
+from receipts.tasks import (
+    MAX_CLAIMS,
+    classify,
+    notify_scan,
+    process_scan,
+)
+
+pytestmark = pytest.mark.usefixtures("worker_loop")
+
+OWNER = "8d1f2b8e-5f6a-4c47-9a39-0d6a3f0b7c11"
+SCAN_ID = "0f8fad5b-d9cb-469f-a165-70867728950e"
+CAPTURED_AT = "2026-11-28T19:05:42+09:00"
+
+
+def _receipt(reconciliation: str = "reconciled") -> OCRReceiptPostOut:
+    return OCRReceiptPostOut.model_validate(
+        {
+            "receipt_items": [
+                {
+                    "english_name": "Onigiri",
+                    "japanese_name": "おにぎり",
+                    "item_order": 1,
+                    "cost": 300.0 if reconciliation == "reconciled" else 0.0,
+                    "quantity": 2,
+                    "discount": 0.0,
+                    "list_price": 300.0,
+                }
+            ],
+            "en_shop_name": "Sample Mart",
+            "jp_shop_name": "サンプルマート",
+            "tax_percentage": 10.0,
+            "total_amount": 330.0,
+            "receipt_date": "2026-05-30T12:34:56",
+            "receipt_image_url": "https://res.cloudinary.com/r.jpg",
+            "decimal_places": 0,
+            "adjustments": [],
+            "tax_lines": [],
+            "reconciliation": {"status": reconciliation, "difference": 0.0},
+        }
+    )
+
+
+def _claim(attempts: int = 1, photo: bytes | None = b"jpeg-bytes") -> Claim:
+    return Claim(
+        fence="fence-1",
+        attempts=attempts,
+        photo=photo,
+        filename="receipt.jpg",
+        captured_at=CAPTURED_AT,
+    )
+
+
+@contextmanager
+def _request(task, **request):
+    task.push_request(**request)
+    try:
+        yield
+    finally:
+        task.pop_request()
+
+
+@pytest.fixture
+def store():
+    """The scan store as the tasks see it: claims succeed, commits win."""
+    with patch("receipts.tasks.scan_store") as store:
+        store.claim.return_value = _claim()
+        store.commit.return_value = True
+        store.release.return_value = True
+        yield store
+
+
+@pytest.fixture
+def pipeline():
+    with patch("receipts.tasks.scan_receipt", new=AsyncMock()) as scan_receipt:
+        scan_receipt.return_value = _receipt()
+        yield scan_receipt
+
+
+@pytest.fixture
+def notify():
+    with patch.object(notify_scan, "delay") as delay:
+        yield delay
+
+
+def _process(task_id: str | None = "task-1") -> None:
+    with _request(process_scan, id=task_id, retries=0):
+        process_scan.run(OWNER, SCAN_ID)
+
+
+class TestClassify:
+    @pytest.mark.parametrize(
+        ("error", "outcome"),
+        [
+            (ModelHTTPError(429, "model"), "temporary"),
+            (ModelHTTPError(408, "model"), "temporary"),
+            (ModelHTTPError(500, "model"), "temporary"),
+            (ModelHTTPError(503, "model"), "temporary"),
+            (ModelHTTPError(401, "model"), "failed"),
+            (ModelHTTPError(402, "model"), "failed"),
+            (ModelHTTPError(400, "model"), "failed"),
+            (ModelAPIError("model", "Connection error."), "temporary"),
+            (SoftTimeLimitExceeded(), "temporary"),
+            (requests.ConnectionError("catbox down"), "temporary"),
+            (requests.HTTPError("412"), "temporary"),
+            (TimeoutError(), "temporary"),
+            (
+                UnexpectedModelBehavior("Exceeded maximum output retries (2)"),
+                "unreadable",
+            ),
+            (ContentFilterError("filtered"), "unreadable"),
+            (TranscriptionError("no items"), "unreadable"),
+            (ValueError("a bug"), "failed"),
+            (KeyError("a bug"), "failed"),
+        ],
+    )
+    def test_says_whether_a_retry_may_help(self, error, outcome):
+        assert classify(error) == outcome
+
+
+class TestProcessScan:
+    def test_a_reconciled_receipt_is_ready_and_its_push_is_queued(
+        self, store, pipeline, notify
+    ):
+        _process()
+
+        store.claim.assert_called_once_with(
+            OWNER,
+            SCAN_ID,
+            task_id="task-1",
+            fence=store.claim.call_args.kwargs["fence"],
+        )
+        fence = store.claim.call_args.kwargs["fence"]
+        assert len(fence) == 32
+        # An undated receipt is dated when the photo was taken, not when it was read.
+        pipeline.assert_awaited_once_with(
+            b"jpeg-bytes", "receipt.jpg", datetime.fromisoformat(CAPTURED_AT)
+        )
+        store.commit.assert_called_once_with(
+            OWNER,
+            SCAN_ID,
+            fence=fence,
+            status="ready",
+            receipt_json=_receipt().model_dump_json(),
+        )
+        notify.assert_called_once_with(OWNER, SCAN_ID)
+
+    @pytest.mark.parametrize("reconciliation", ["needs_review", "mismatch"])
+    def test_a_receipt_that_does_not_reconcile_needs_review(
+        self, store, pipeline, notify, reconciliation
+    ):
+        pipeline.return_value = _receipt(reconciliation)
+
+        _process()
+
+        assert store.commit.call_args.kwargs["status"] == "needs_review"
+        receipt = json.loads(store.commit.call_args.kwargs["receipt_json"])
+        assert receipt["reconciliation"]["status"] == reconciliation
+
+    def test_each_claim_gets_its_own_fence(self, store, pipeline, notify):
+        _process()
+        _process()
+
+        first, second = (call.kwargs["fence"] for call in store.claim.call_args_list)
+        assert first != second
+
+    def test_a_run_without_a_task_id_never_takes_over_another_claim(
+        self, store, pipeline, notify
+    ):
+        _process(task_id=None)
+        _process(task_id=None)
+
+        first, second = (call.kwargs["task_id"] for call in store.claim.call_args_list)
+        assert len(first) == len(second) == 32
+        assert first != second
+
+    def test_a_scan_this_task_still_holds_is_looked_at_again_at_its_deadline(
+        self, store, pipeline, notify
+    ):
+        """A redelivered copy of a message whose first delivery still runs, or
+        died: it never reads the scan while that claim lasts."""
+        store.claim.return_value = Held(seconds_left=42)
+
+        with (
+            patch.object(process_scan, "retry", side_effect=Retry()) as retry,
+            pytest.raises(Retry),
+        ):
+            _process()
+
+        retry.assert_called_once_with(countdown=43)
+        pipeline.assert_not_awaited()
+        store.commit.assert_not_called()
+        store.release.assert_not_called()
+
+    def test_a_scan_that_is_not_waiting_is_left_alone(self, store, pipeline, notify):
+        store.claim.return_value = None
+
+        _process()
+
+        pipeline.assert_not_awaited()
+        store.commit.assert_not_called()
+        notify.assert_not_called()
+
+    def test_a_scan_claimed_too_often_fails_without_another_read(
+        self, store, pipeline, notify, caplog
+    ):
+        store.claim.return_value = _claim(attempts=MAX_CLAIMS + 1)
+
+        with caplog.at_level(logging.ERROR, logger="receipts.tasks"):
+            _process()
+
+        pipeline.assert_not_awaited()
+        assert store.commit.call_args.kwargs["status"] == "failed"
+        assert store.commit.call_args.kwargs["receipt_json"] is None
+        assert "claimed 4 times" in caplog.text
+        notify.assert_called_once_with(OWNER, SCAN_ID)
+
+    def test_a_scan_without_its_photo_fails(self, store, pipeline, notify):
+        store.claim.return_value = _claim(photo=None)
+
+        _process()
+
+        pipeline.assert_not_awaited()
+        assert store.commit.call_args.kwargs["status"] == "failed"
+
+    @pytest.mark.parametrize(("attempts", "countdown"), [(1, 15), (2, 60)])
+    def test_a_temporary_failure_is_retried_with_backoff(
+        self, store, pipeline, notify, attempts, countdown, caplog
+    ):
+        store.claim.return_value = _claim(attempts=attempts)
+        error = ModelHTTPError(503, "model")
+        pipeline.side_effect = error
+
+        with (
+            patch.object(process_scan, "retry", side_effect=Retry()) as retry,
+            caplog.at_level(logging.WARNING, logger="receipts.tasks"),
+            pytest.raises(Retry),
+        ):
+            _process()
+
+        store.release.assert_called_once_with(
+            OWNER, SCAN_ID, fence=store.claim.call_args.kwargs["fence"]
+        )
+        retry.assert_called_once_with(countdown=countdown, exc=error)
+        store.commit.assert_not_called()
+        (record,) = caplog.records
+        assert record.exc_info[1] is error
+
+    def test_a_temporary_failure_on_the_last_claim_fails(
+        self, store, pipeline, notify, caplog
+    ):
+        store.claim.return_value = _claim(attempts=MAX_CLAIMS)
+        pipeline.side_effect = requests.ConnectionError("catbox down")
+
+        with (
+            patch.object(process_scan, "retry") as retry,
+            caplog.at_level(logging.ERROR, logger="receipts.tasks"),
+        ):
+            _process()
+
+        retry.assert_not_called()
+        store.release.assert_not_called()
+        assert store.commit.call_args.kwargs["status"] == "failed"
+        (record,) = caplog.records
+        assert record.getMessage() == (
+            f"Scan {SCAN_ID} failed: a temporary problem outlasted claim 3"
+        )
+        assert isinstance(record.exc_info[1], requests.ConnectionError)
+        notify.assert_called_once()
+
+    def test_a_retry_whose_claim_was_lost_stops(self, store, pipeline, notify):
+        store.release.return_value = False
+        pipeline.side_effect = ModelAPIError("model", "Connection error.")
+
+        with patch.object(process_scan, "retry") as retry:
+            _process()
+
+        retry.assert_not_called()
+        store.commit.assert_not_called()
+        notify.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("error", "reason"),
+        [
+            (
+                UnexpectedModelBehavior(
+                    "Exceeded maximum retries", body='{"choices": []}'
+                ),
+                "UnexpectedModelBehavior('Exceeded maximum retries')",
+            ),
+            (TranscriptionError("no items"), "TranscriptionError('no items')"),
+        ],
+    )
+    def test_a_photo_the_model_cannot_read_is_unreadable(
+        self, store, pipeline, notify, caplog, error, reason
+    ):
+        """A blurred photo, or not a receipt: the phone asks for another photo.
+
+        That is an outcome, not a fault, so it is one warning line with the
+        reason, without the traceback or the model's whole response.
+        """
+        pipeline.side_effect = error
+
+        with caplog.at_level(logging.INFO, logger="receipts.tasks"):
+            _process()
+
+        assert store.commit.call_args.kwargs["status"] == "unreadable"
+        assert store.commit.call_args.kwargs["receipt_json"] is None
+        (record,) = caplog.records
+        assert record.levelno == logging.WARNING
+        assert record.getMessage() == (
+            f"Scan {SCAN_ID} is unreadable (claim 1): {reason}"
+        )
+        assert record.exc_info is None
+        notify.assert_called_once()
+
+    def test_an_unexpected_error_fails_at_once(self, store, pipeline, notify, caplog):
+        pipeline.side_effect = ValueError("a bug")
+
+        with (
+            patch.object(process_scan, "retry") as retry,
+            caplog.at_level(logging.ERROR, logger="receipts.tasks"),
+        ):
+            _process()
+
+        retry.assert_not_called()
+        assert store.commit.call_args.kwargs["status"] == "failed"
+        (record,) = caplog.records
+        assert record.getMessage() == f"Scan {SCAN_ID} failed (claim 1)"
+        assert isinstance(record.exc_info[1], ValueError)
+
+    def test_an_outcome_the_claim_lost_is_dropped(self, store, pipeline, notify):
+        """Deleted while being read, or taken over: no outcome and no push."""
+        store.commit.return_value = False
+
+        _process()
+
+        store.commit.assert_called_once()
+        notify.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "error", [redis.ConnectionError("reset"), redis.TimeoutError("slow")]
+    )
+    @pytest.mark.parametrize("step", ["claim", "release", "commit"])
+    def test_a_redis_call_that_fails_retries_the_message_instead_of_ending_it(
+        self, store, pipeline, notify, step, error, caplog
+    ):
+        """Celery acknowledges a task that raised, which would strand the scan."""
+        if step == "release":
+            pipeline.side_effect = ModelHTTPError(503, "model")
+        getattr(store, step).side_effect = error
+
+        with (
+            patch.object(process_scan, "retry", side_effect=Retry()) as retry,
+            patch("receipts.tasks.time.sleep") as sleep,
+            caplog.at_level(logging.WARNING, logger="receipts.tasks"),
+            pytest.raises(Retry),
+        ):
+            _process()
+
+        retry.assert_called_once_with(countdown=tasks.REDIS_RETRY_COUNTDOWN, exc=error)
+        notify.assert_not_called()
+        assert caplog.records[-1].getMessage() == (
+            f"Scan {SCAN_ID} was interrupted outside the read; trying again in 30 s"
+        )
+        if step == "commit":
+            # The outcome is kept while the commit is tried again in this run.
+            assert store.commit.call_count == len(tasks.COMMIT_RETRY_PAUSES) + 1
+            assert [c.args for c in sleep.call_args_list] == [
+                (pause,) for pause in tasks.COMMIT_RETRY_PAUSES
+            ]
+            pipeline.assert_awaited_once()
+
+    def test_a_commit_that_fails_once_is_tried_again_with_the_same_fence(
+        self, store, pipeline, notify
+    ):
+        store.commit.side_effect = [redis.TimeoutError("slow"), True]
+
+        with patch("receipts.tasks.time.sleep") as sleep:
+            _process()
+
+        first, second = store.commit.call_args_list
+        assert first == second
+        sleep.assert_called_once_with(tasks.COMMIT_RETRY_PAUSES[0])
+        notify.assert_called_once_with(OWNER, SCAN_ID)
+
+    def test_the_soft_time_limit_outside_the_read_retries_the_message(
+        self, store, pipeline, notify
+    ):
+        error = SoftTimeLimitExceeded()
+        store.commit.side_effect = error
+
+        with (
+            patch.object(process_scan, "retry", side_effect=Retry()) as retry,
+            pytest.raises(Retry),
+        ):
+            _process()
+
+        retry.assert_called_once_with(countdown=tasks.REDIS_RETRY_COUNTDOWN, exc=error)
+        store.commit.assert_called_once()
+
+    def test_a_redis_error_that_is_not_transient_ends_the_task(
+        self, store, pipeline, notify
+    ):
+        store.claim.side_effect = redis.ResponseError("WRONGTYPE")
+
+        with (
+            patch.object(process_scan, "retry") as retry,
+            pytest.raises(redis.ResponseError),
+        ):
+            _process()
+
+        retry.assert_not_called()
+
+    def test_a_push_that_cannot_be_queued_is_logged(
+        self, store, pipeline, notify, caplog
+    ):
+        notify.side_effect = OperationalError("broker down")
+
+        with caplog.at_level(logging.ERROR, logger="receipts.tasks"):
+            _process()
+
+        store.commit.assert_called_once()
+        (record,) = caplog.records
+        assert "Could not queue the push" in record.getMessage()
+
+
+def _finished(status="ready", receipt=None) -> FinishedScan:
+    return FinishedScan(
+        status=status,
+        captured_at=CAPTURED_AT,
+        receipt_json=None if receipt is None else receipt.model_dump_json(),
+    )
+
+
+@pytest.fixture
+def push():
+    with patch("receipts.tasks.send_push", return_value="sent") as send_push:
+        yield send_push
+
+
+def _notify(retries: int = 0) -> None:
+    with _request(notify_scan, id="task-2", retries=retries):
+        notify_scan.run(OWNER, SCAN_ID)
+
+
+class TestNotifyScan:
+    def test_a_ready_scan_names_its_merchant(self, store, push):
+        store.claim_push.return_value = _finished("ready", _receipt())
+        store.push_token.return_value = "ExponentPushToken[abc]"
+
+        _notify()
+
+        store.push_token.assert_called_once_with(OWNER)
+        store.claim_push.assert_called_once_with(OWNER, SCAN_ID)
+        token, message = push.call_args.args
+        assert token == "ExponentPushToken[abc]"
+        assert message.title == "Receipt ready"
+        assert message.body == "Your Sample Mart receipt is ready to split."
+        assert message.data == {
+            "type": "scan-result",
+            "scanId": SCAN_ID,
+            "status": "ready",
+        }
+        store.forget_push_token.assert_not_called()
+        # Sent: the claim stays, so a duplicate message sends nothing.
+        store.release_push.assert_not_called()
+
+    def test_an_unreadable_scan_names_the_capture_time(self, store, push):
+        store.claim_push.return_value = _finished("unreadable")
+        store.push_token.return_value = "ExponentPushToken[abc]"
+
+        _notify()
+
+        _, message = push.call_args.args
+        assert message.body == (
+            "Your receipt from 19:05 needs another photo. Tap to retake it."
+        )
+
+    def test_the_push_shows_the_time_as_the_phone_does(self, store, push):
+        store.claim_push.return_value = FinishedScan(
+            status="failed",
+            captured_at=CAPTURED_AT,
+            receipt_json=None,
+            captured_label="7:05 PM",
+        )
+        store.push_token.return_value = "ExponentPushToken[abc]"
+
+        _notify()
+
+        _, message = push.call_args.args
+        assert (
+            message.body
+            == "Your receipt from 7:05 PM is still saved. Tap to try again."
+        )
+
+    def test_a_scan_that_is_gone_unfinished_or_already_pushed_gets_no_push(
+        self, store, push
+    ):
+        """The phone picked it up (deleted), it expired, or a duplicate message
+        (a redelivered copy) claimed its push first."""
+        store.push_token.return_value = "ExponentPushToken[abc]"
+        store.claim_push.return_value = None
+
+        _notify()
+
+        push.assert_not_called()
+
+    def test_an_owner_without_a_token_gets_no_push(self, store, push):
+        store.push_token.return_value = None
+
+        _notify()
+
+        store.claim_push.assert_not_called()
+        push.assert_not_called()
+
+    def test_a_token_expo_no_longer_knows_is_forgotten(self, store, push):
+        store.claim_push.return_value = _finished()
+        store.push_token.return_value = "ExponentPushToken[abc]"
+        push.return_value = "device_not_registered"
+
+        _notify()
+
+        store.forget_push_token.assert_called_once_with(OWNER, "ExponentPushToken[abc]")
+
+    def test_a_rejected_push_is_not_retried(self, store, push):
+        store.claim_push.return_value = _finished()
+        store.push_token.return_value = "ExponentPushToken[abc]"
+        push.return_value = "rejected"
+
+        with patch.object(notify_scan, "retry") as retry:
+            _notify()
+
+        retry.assert_not_called()
+        store.forget_push_token.assert_not_called()
+        store.release_push.assert_not_called()
+
+    @pytest.mark.parametrize(("retries", "countdown"), [(0, 30), (1, 120), (2, 300)])
+    def test_a_temporary_failure_is_retried_within_the_visibility_timeout(
+        self, store, push, retries, countdown, settings
+    ):
+        store.claim_push.return_value = _finished()
+        store.push_token.return_value = "ExponentPushToken[abc]"
+        error = PushTemporaryError("503")
+        push.side_effect = error
+
+        with (
+            patch.object(notify_scan, "retry", side_effect=Retry()) as retry,
+            pytest.raises(Retry),
+        ):
+            _notify(retries=retries)
+
+        # Given back first, so the retry can claim it again.
+        store.release_push.assert_called_once_with(OWNER, SCAN_ID)
+        retry.assert_called_once_with(countdown=countdown, exc=error)
+        visibility = settings.CELERY_BROKER_TRANSPORT_OPTIONS["visibility_timeout"]
+        assert countdown < visibility
+
+    @pytest.mark.parametrize(
+        "error", [redis.ConnectionError("reset"), redis.TimeoutError("slow")]
+    )
+    @pytest.mark.parametrize("step", ["push_token", "claim_push"])
+    def test_a_redis_call_that_fails_is_retried_like_a_temporary_failure(
+        self, store, push, step, error
+    ):
+        store.push_token.return_value = "ExponentPushToken[abc]"
+        getattr(store, step).side_effect = error
+
+        with (
+            patch.object(notify_scan, "retry", side_effect=Retry()) as retry,
+            pytest.raises(Retry),
+        ):
+            _notify(retries=1)
+
+        retry.assert_called_once_with(countdown=120, exc=error)
+        push.assert_not_called()
+
+    def test_gives_up_after_three_retries(self, store, push, caplog):
+        store.claim_push.return_value = _finished()
+        store.push_token.return_value = "ExponentPushToken[abc]"
+        push.side_effect = PushTemporaryError("503")
+
+        with (
+            patch.object(notify_scan, "retry") as retry,
+            caplog.at_level(logging.ERROR, logger="receipts.tasks"),
+        ):
+            _notify(retries=3)
+
+        retry.assert_not_called()
+        (record,) = caplog.records
+        assert "Gave up sending the push" in record.getMessage()
+        assert isinstance(record.exc_info[1], PushTemporaryError)
+
+
+class TestWorkerLoop:
+    def test_every_scan_in_a_process_runs_on_one_loop(self, worker_loop):
+        async def running_loop():
+            return asyncio.get_running_loop()
+
+        first = worker_loop.run(running_loop())
+        second = worker_loop.run(running_loop())
+
+        assert first is second
+        assert not first.is_closed()
+
+    def test_a_forked_child_starts_its_own_loop(self, worker_loop):
+        async def running_loop():
+            return asyncio.get_running_loop()
+
+        parent = worker_loop.run(running_loop())
+        with patch("receipts.tasks.os.getpid", return_value=os.getpid() + 1):
+            child = worker_loop.run(running_loop())
+
+        assert child is not parent
+
+    def test_a_closed_loop_is_replaced(self, worker_loop):
+        loop = worker_loop.get()
+        loop.close()
+
+        assert worker_loop.get() is not loop
+        assert not worker_loop.get().is_closed()
+
+    def test_an_error_inside_the_scan_propagates(self, worker_loop):
+        async def failing():
+            raise UnexpectedModelBehavior("Exceeded maximum retries")
+
+        with pytest.raises(UnexpectedModelBehavior):
+            worker_loop.run(failing())
+
+    def test_an_interrupted_loop_cancels_the_scan_before_the_error_propagates(
+        self, worker_loop
+    ):
+        """The soft time limit raises from a signal handler while the loop waits."""
+        cleaned_up = []
+
+        async def slow_scan():
+            try:
+                await asyncio.sleep(10)
+            finally:
+                cleaned_up.append(True)
+
+        def soft_time_limit(signum, frame):
+            raise SoftTimeLimitExceeded()
+
+        previous = signal.signal(signal.SIGALRM, soft_time_limit)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0.05)
+            with pytest.raises(SoftTimeLimitExceeded):
+                worker_loop.run(slow_scan())
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+
+        # The scan was cancelled and cleaned up, not left to resume later.
+        assert cleaned_up == [True]
+        assert asyncio.all_tasks(worker_loop.get()) == set()
+
+        async def next_scan():
+            return "next"
+
+        assert worker_loop.run(next_scan()) == "next"
+
+
+def test_tasks_have_stable_names():
+    """The web service publishes them by these names to an older worker too."""
+    assert process_scan.name == "receipts.process_scan"
+    assert notify_scan.name == "receipts.notify_scan"
+    assert tasks.MAX_CLAIMS == 3
+    assert tasks.RETRY_COUNTDOWNS == (15, 60)
