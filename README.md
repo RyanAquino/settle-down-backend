@@ -377,7 +377,7 @@ Upload a receipt photo to be scanned in the background (`multipart/form-data`).
 | Field | Type | Description |
 | --- | --- | --- |
 | `file` | File | The photo, at most `RECEIPT_IMAGE_MAX_BYTES` |
-| `captured_at` | `str` | When the photo was taken: ISO 8601 with the phone's UTC offset, such as `2026-11-28T19:05:42.123+09:00` (at most 64 characters) |
+| `captured_at` | `str` | When the photo was taken: ISO 8601 with the phone's UTC offset in whole minutes, such as `2026-11-28T19:05:42.123+09:00` (at most 64 characters) |
 | `captured_label` | `str` (optional) | The capture time as the phone shows it, such as `7:05 PM` or `19:05`, for the push (one line, at most 32 characters); a replay keeps the first one |
 
 - `202`: accepted, and safely on disk; the scan finishes even if the app closes.

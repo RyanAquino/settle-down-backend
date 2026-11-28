@@ -11,6 +11,7 @@ import json
 import logging
 import uuid
 from contextlib import contextmanager
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -242,6 +243,29 @@ class TestUpload:
         response = _put(client, captured_at=captured_at)
 
         assert response.status_code == 422
+        jobs.submit.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "captured_at",
+        [
+            "2026-11-28T19:05:42+09:00:30",
+            "2026-11-28T19:05:42+23:59:59",
+            "2026-11-28T19:05:42-23:59:59.999999",
+        ],
+    )
+    def test_the_capture_time_offset_is_in_whole_minutes(
+        self, client, jobs, captured_at
+    ):
+        """An ISO 8601 offset has no seconds, and a receipt cannot be dated by one.
+
+        Python reads such an offset, but a receipt dated by it keeps only its
+        minutes: the date moves, and ``-23:59:59.999999`` is stored as -24:00,
+        which cannot be read back, so the finished scan would answer failed.
+        """
+        response = _put(client, captured_at=captured_at)
+
+        assert response.status_code == 422
+        assert "whole minutes" in json.dumps(response.json())
         jobs.submit.assert_not_called()
 
     @pytest.mark.parametrize(
@@ -621,6 +645,28 @@ class TestOnRedis:
         assert client.get(SCAN_URL, **_headers()).status_code == 410
         assert _put(client).status_code == 410
         assert aof_redis.exists(f"scan:{OWNER}:{SCAN_ID}:photo") == 0
+
+    @pytest.mark.parametrize(
+        "captured_at",
+        [CAPTURED_AT, "2026-11-28T19:05:42+23:59", "2026-11-28T19:05:42-23:59"],
+    )
+    def test_an_undated_receipt_reads_back_dated_when_its_photo_was_taken(
+        self, client, aof_redis, published, model_and_hosts, captured_at
+    ):
+        """Any capture time the upload accepts dates the receipt, and reads back."""
+        undated = RECEIPT.model_copy(update={"receipt_date": None})
+        model_and_hosts.agent.run.return_value = SimpleNamespace(output=undated)
+        assert _put(client, captured_at=captured_at).status_code == 202
+
+        _run_worker()
+
+        body = client.get(SCAN_URL, **_headers()).json()
+        assert body["status"] == "ready"
+        receipt_date = datetime.fromisoformat(body["receipt"]["receipt_date"])
+        assert receipt_date == datetime.fromisoformat(captured_at)
+        assert (
+            receipt_date.utcoffset() == datetime.fromisoformat(captured_at).utcoffset()
+        )
 
     def test_another_installation_cannot_see_the_scan(
         self, client, aof_redis, published

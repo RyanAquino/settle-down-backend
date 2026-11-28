@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -194,18 +194,27 @@ ScanStatus = Literal[
 
 
 def _require_utc_offset(value: str) -> str:
-    """Accept an ISO 8601 timestamp that carries a UTC offset, unchanged."""
+    """Accept an ISO 8601 timestamp that carries a UTC offset, unchanged.
+
+    Python also reads an offset with seconds, which ISO 8601 does not allow: a
+    receipt dated by one is stored with the offset's minutes only, so its date
+    moves, and ``-23:59:59.999999`` is stored as -24:00, which cannot be read
+    back.
+    """
     try:
         moment = datetime.fromisoformat(value)
     except ValueError as error:
         raise ValueError("must be an ISO 8601 timestamp") from error
-    if moment.utcoffset() is None:
+    offset = moment.utcoffset()
+    if offset is None:
         raise ValueError("must carry a UTC offset, such as +09:00")
+    if offset % timedelta(minutes=1):
+        raise ValueError("must carry a UTC offset in whole minutes, such as +09:00")
     return value
 
 
-# When the photo was taken. Kept exactly as the phone sent it; parsed only to
-# word the push.
+# When the photo was taken. Kept exactly as the phone sent it; parsed to word
+# the push, and to date a receipt that has no printed date.
 CapturedAt = Annotated[str, Field(max_length=64), AfterValidator(_require_utc_offset)]
 
 # The capture time as the phone shows it ("12:13 AM", "0:13"), for the push: only
