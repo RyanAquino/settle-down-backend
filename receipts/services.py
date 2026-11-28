@@ -10,6 +10,8 @@ does not reconcile allocates nothing: every cost is 0 and the review step reads
 background worker both call it, so their results cannot drift.
 """
 
+from datetime import datetime
+
 from asgiref.sync import sync_to_async
 from django.utils import timezone
 
@@ -41,7 +43,9 @@ class ReceiptCorrectionError(Exception):
     """A person's choice of items cannot be applied to the receipt."""
 
 
-async def scan_receipt(photo: bytes, filename: str) -> OCRReceiptPostOut:
+async def scan_receipt(
+    photo: bytes, filename: str, captured_at: datetime | None = None
+) -> OCRReceiptPostOut:
     """Read a receipt photo, host it, and say what each line cost.
 
     The photo is hosted only after a usable read, so a failed scan uploads
@@ -49,13 +53,19 @@ async def scan_receipt(photo: bytes, filename: str) -> OCRReceiptPostOut:
     in a worker thread, off the event loop; once started it cannot be
     cancelled, which is the other reason it waits for the read.
 
+    A receipt with no printed date is dated when its photo was taken: the
+    ``captured_at`` a background scan was uploaded with, which can be long
+    before a worker reads it, or now for the synchronous route.
+
     Raises what ``read_receipt`` raises when no read was usable, and what
     ``upload_receipt_image`` raises when neither host took the photo.
     """
     scan = await read_receipt(photo)
     image_url = await sync_to_async(upload_receipt_image)(photo, filename)
     receipt, allocation = allocate_scan(scan)
-    return _scan_response(scan, receipt, allocation, image_url)
+    return _scan_response(
+        scan, receipt, allocation, image_url, captured_at or timezone.now()
+    )
 
 
 def recalculate_receipt(payload: ReceiptCorrectionIn) -> ReceiptAllocationOut:
@@ -207,6 +217,7 @@ def _scan_response(
     receipt: PrintedReceipt,
     allocation: Allocation,
     image_url: str,
+    captured_at: datetime,
 ) -> OCRReceiptPostOut:
     """Map an allocated scan onto the public scan response."""
     places = receipt.decimal_places
@@ -229,7 +240,7 @@ def _scan_response(
         jp_shop_name=scan.jp_shop_name,
         tax_percentage=float(allocation.tax_rate or 0),
         total_amount=from_minor_units(allocation.total, places),
-        receipt_date=scan.receipt_date or timezone.now(),
+        receipt_date=scan.receipt_date or captured_at,
         receipt_image_url=image_url,
         decimal_places=places,
         adjustments=adjustments_out(receipt, allocation),

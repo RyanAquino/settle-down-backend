@@ -35,6 +35,7 @@ import os
 import secrets
 import time
 from collections.abc import Coroutine
+from datetime import datetime
 from typing import Any, Literal
 
 import redis
@@ -181,7 +182,11 @@ def _process_scan(task: Task[[str, str], None], owner: str, scan_id: str) -> Non
         return
 
     try:
-        receipt = worker_loop.run(scan_receipt(claim.photo, claim.filename))
+        # Dated when the photo was taken, not when a worker got to it.
+        captured_at = datetime.fromisoformat(claim.captured_at)
+        receipt = worker_loop.run(
+            scan_receipt(claim.photo, claim.filename, captured_at)
+        )
     except Exception as error:
         outcome = classify(error)
         if outcome == "temporary" and claim.attempts < MAX_CLAIMS:

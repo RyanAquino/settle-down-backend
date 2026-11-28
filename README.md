@@ -265,7 +265,7 @@ Extract receipt items from an uploaded image using OCR via AI.
 | `jp_shop_name` | `str` | Shop name as printed |
 | `tax_percentage` | `float` | The printed non-zero tax rate (the one with the largest taxable base when several are printed), or 0 |
 | `total_amount` | `float` | What the group splits: the amount paid after every discount, coupon and points |
-| `receipt_date` | `datetime` | Receipt date |
+| `receipt_date` | `datetime` | The date printed on the receipt; without one, when the photo was taken (`captured_at` for a background scan, the request time for `POST /receipt-items/`) |
 | `receipt_image_url` | `str` | URL of the uploaded receipt image |
 
 `cost` is what each line cost after its share of every discount, coupon, points and surcharge, so the items add up to `total_amount`.

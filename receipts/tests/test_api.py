@@ -6,6 +6,7 @@ Only the outbound boundaries are mocked: the OCR agent and the image hosts,
 patched per test.
 """
 
+import asyncio
 import logging
 import threading
 from datetime import UTC, datetime
@@ -18,6 +19,7 @@ from django.test import override_settings
 from pydantic_ai import BinaryContent, UnexpectedModelBehavior
 
 from receipts.allocation import allocate_scan
+from receipts.services import scan_receipt
 from receipts.tests import client_gate, scans
 from receipts.transcription import ReceiptScan
 
@@ -371,6 +373,33 @@ class TestDiscountedReceipts:
             body = _scan_response(client, ocr_agent, undated)
 
         assert body["receipt_date"] == "2026-11-23T06:16:00Z"
+
+    @pytest.mark.parametrize("printed", [None, "2026-11-23T15:16:00"])
+    def test_a_background_scan_is_dated_when_its_photo_was_taken(
+        self, ocr_agent, printed
+    ):
+        """A worker may read the photo long after it was taken, even days later.
+
+        The receipt's printed date still wins over the capture time.
+        """
+        captured = datetime.fromisoformat("2026-11-28T00:17:42+09:00")
+        ocr_agent.run.return_value = SimpleNamespace(
+            output=scans.scan(scans.vector("sugi"), receipt_date=printed)
+        )
+        with (
+            patch(
+                "receipts.image_hosting.cloudinary_upload_file",
+                return_value="https://res.cloudinary.com/r.jpg",
+            ),
+            patch(
+                "receipts.services.timezone.now",
+                side_effect=AssertionError("dated when the worker read it"),
+            ),
+        ):
+            receipt = asyncio.run(scan_receipt(b"jpeg-bytes", "receipt.jpg", captured))
+
+        expected = captured if printed is None else datetime.fromisoformat(printed)
+        assert receipt.receipt_date == expected
 
 
 class TestSurcharges:

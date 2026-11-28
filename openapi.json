@@ -676,7 +676,7 @@
             "type": "number"
           },
           "receipt_date": {
-            "description": "The date of the receipt",
+            "description": "The date printed on the receipt; without one, when the photo was taken (a background scan's captured_at, or the time of this request)",
             "format": "date-time",
             "title": "Receipt Date",
             "type": "string"

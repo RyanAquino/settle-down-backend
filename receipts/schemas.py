@@ -106,7 +106,12 @@ class OCRReceiptPostOut(Schema):
             "and points. The costs add up to it, or do with tax_percentage added"
         )
     )
-    receipt_date: datetime = Field(description="The date of the receipt")
+    receipt_date: datetime = Field(
+        description=(
+            "The date printed on the receipt; without one, when the photo was "
+            "taken (a background scan's captured_at, or the time of this request)"
+        )
+    )
     receipt_image_url: str = Field(description="The url of the uploaded receipt image")
     decimal_places: int = Field(
         description="Decimal places of the receipt's currency: 0 for yen, 2 for cents"

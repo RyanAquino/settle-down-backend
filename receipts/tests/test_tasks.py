@@ -12,6 +12,7 @@ import logging
 import os
 import signal
 from contextlib import contextmanager
+from datetime import datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -160,7 +161,10 @@ class TestProcessScan:
         )
         fence = store.claim.call_args.kwargs["fence"]
         assert len(fence) == 32
-        pipeline.assert_awaited_once_with(b"jpeg-bytes", "receipt.jpg")
+        # An undated receipt is dated when the photo was taken, not when it was read.
+        pipeline.assert_awaited_once_with(
+            b"jpeg-bytes", "receipt.jpg", datetime.fromisoformat(CAPTURED_AT)
+        )
         store.commit.assert_called_once_with(
             OWNER,
             SCAN_ID,
