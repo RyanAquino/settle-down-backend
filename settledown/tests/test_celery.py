@@ -5,6 +5,12 @@ from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from kombu.transport.redis import Transport
 
+from receipts.scan_store import CLAIM_GRACE_SECONDS
+from receipts.tasks import (
+    PUSH_RETRY_COUNTDOWNS,
+    REDIS_RETRY_COUNTDOWN,
+    RETRY_COUNTDOWNS,
+)
 from settledown import celery_app
 from settledown.settings import redis_url_with_db
 
@@ -53,10 +59,33 @@ class TestWorkerConfiguration:
     def test_the_visibility_timeout_outlasts_the_hard_limit_and_every_countdown(
         self,
     ):
+        """A message is unacknowledged through its countdown and then its run.
+
+        With the Redis transport an ETA retry sits unacknowledged in the worker
+        from delivery, so the broker must not put it back before its countdown
+        and a whole run have passed, nor while the scan's claim still holds.
+        """
         conf = celery_app.conf
-        assert conf.task_soft_time_limit == 240
-        assert conf.task_time_limit == 300
-        assert conf.broker_transport_options["visibility_timeout"] == 900
+        visibility = conf.broker_transport_options["visibility_timeout"]
+        hold = conf.task_time_limit + CLAIM_GRACE_SECONDS
+        countdowns = (
+            *RETRY_COUNTDOWNS,
+            *PUSH_RETRY_COUNTDOWNS,
+            REDIS_RETRY_COUNTDOWN,
+            hold + 1,  # the longest a held claim waits before looking again
+        )
+
+        assert visibility > hold
+        assert visibility > max(countdowns) + conf.task_time_limit
+        # The soft limit interrupts a scan, so it can retry, before the hard
+        # limit kills its child.
+        assert conf.task_soft_time_limit < conf.task_time_limit
+        # The values the plan and the README give.
+        assert (conf.task_soft_time_limit, conf.task_time_limit, visibility) == (
+            240,
+            300,
+            900,
+        )
 
     def test_a_push_never_waits_behind_the_queued_scans(self):
         """Pushes have their own queue, which a worker checks first.
