@@ -697,11 +697,12 @@ Every job gets read-only repository access unless it needs more.
 | --- | --- | --- |
 | `ci.yml` | Every PR and push to `main` | **Lint** (ruff, actionlint), **Type check** (mypy), **Test** (pytest with the 100% coverage gate, with a `redis:8` service container and `REQUIRE_REDIS=1`), **Django checks** (`check`, `makemigrations --check`), and **CI passed**, which aggregates them all |
 | `security.yml` | Every PR, push to `main`, and weekly | **pip-audit** over the hash-locked dependency set |
-| `nightly.yml` | Daily | **Latest-dependencies canary**: `uv lock --upgrade`, then the tests and mypy |
+| `nightly.yml` | Daily | **Latest-dependencies canary**: `uv lock --upgrade`, then the tests (with the same Redis service and `REQUIRE_REDIS=1`, so the `redis` tests run on the newest redis-py, kombu and Celery) and mypy |
 
 Make **CI passed** the required status check for `main` in the branch protection settings: it is green only when every CI job passed.
 
-A service container cannot take a command, so the test job turns AOF on with `docker exec` and `redis-cli CONFIG SET appendonly yes` on the service (`job.services.redis.id`) and waits for the AOF rewrite before the tests run.
+A service container cannot take a command, so both jobs turn AOF on with `scripts/turn-on-redis-aof.sh`, which runs `redis-cli CONFIG SET appendonly yes` in the service (`job.services.redis.id`) and waits for the AOF rewrite before the tests run.
+The same script turns AOF on in a local Redis container that was started without it.
 The service is published on port 6380, never the app's default 6379, so the default `REDIS_URL` and broker stay unreachable in CI and a test that forgets to mock the cache or the broker fails there.
 
 ## Deployment

@@ -80,19 +80,7 @@ jobs:
       - name: Turn on AOF in the Redis service
         env:
           REDIS_CONTAINER: ${{ job.services.redis.id }}
-        run: |
-          docker exec "$REDIS_CONTAINER" redis-cli CONFIG SET appendonly yes
-          for _ in $(seq 1 30); do
-            persistence="$(docker exec "$REDIS_CONTAINER" redis-cli INFO persistence)"
-            if grep -q '^aof_rewrite_in_progress:0' <<<"$persistence" \
-              && grep -q '^aof_rewrite_scheduled:0' <<<"$persistence" \
-              && grep -q '^aof_last_bgrewrite_status:ok' <<<"$persistence"; then
-              exit 0
-            fi
-            sleep 1
-          done
-          echo "Redis did not finish turning AOF on" >&2
-          exit 1
+        run: scripts/turn-on-redis-aof.sh "$REDIS_CONTAINER"
       - uses: astral-sh/setup-uv@v10.3.3
       - run: uv sync
       # Coverage gate (fail_under = 100) lives in pyproject.toml.

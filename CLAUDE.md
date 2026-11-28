@@ -237,10 +237,10 @@ pytest is configured in `pyproject.toml` (`DJANGO_SETTINGS_MODULE=settledown.set
 `.github/workflows/` has three workflows (details in README → Continuous integration):
 
 - `ci.yml` (PRs and `main`): lint (ruff, actionlint), mypy, pytest with the coverage gate, Django `check` + `makemigrations --check`.
-  The test job has a `redis:8` service container (pinned by digest) on port 6380, never the app's default 6379, so an unmocked cache or broker call still fails in CI; a service container cannot take a command, so a step turns AOF on with `docker exec "$REDIS_CONTAINER" redis-cli CONFIG SET appendonly yes` (`job.services.redis.id`), and `REQUIRE_REDIS=1` makes the `redis` tests mandatory.
+  The test job has a `redis:8` service container (pinned by digest) on port 6380, never the app's default 6379, so an unmocked cache or broker call still fails in CI; a service container cannot take a command, so a step turns AOF on with `scripts/turn-on-redis-aof.sh "$REDIS_CONTAINER"` (`job.services.redis.id`), and `REQUIRE_REDIS=1` makes the `redis` tests mandatory.
   The `CI passed` job aggregates them for branch protection.
 - `security.yml` (PRs, `main`, weekly): pip-audit.
-- `nightly.yml`: latest-dependencies canary (`uv lock --upgrade`, then the tests and mypy).
+- `nightly.yml`: latest-dependencies canary (`uv lock --upgrade`, then the tests and mypy), with the same Redis service, AOF step and `REQUIRE_REDIS=1` as the test job, so the `redis` tests run on the newest redis-py, kombu and Celery; keep the two jobs' Redis setup in sync.
   Live OCR tests (`-m live`) run only locally.
 
 All actions are pinned to exact version tags (e.g. `astral-sh/setup-uv@v10.3.3`), not commit SHAs.
