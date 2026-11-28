@@ -3,6 +3,7 @@
 import pytest
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
+from kombu.transport.redis import Transport
 
 from settledown import celery_app
 from settledown.settings import redis_url_with_db
@@ -73,6 +74,16 @@ class TestWorkerConfiguration:
         assert list(celery_app.amqp.queues.consume_from) == ["push", "celery"]
         options = celery_app.conf.broker_transport_options
         assert options["queue_order_strategy"] == "priority"
+
+    def test_a_broker_that_is_down_or_hung_fails_a_publish_within_seconds(self):
+        """Without socket timeouts, a publish to a broker that drops packets or
+        stops answering held the upload request for minutes, or for good."""
+        options = celery_app.conf.broker_transport_options
+
+        assert options["socket_connect_timeout"] == 5
+        assert options["socket_timeout"] == 5
+        # Above the BRPOP timeout, so a worker's idle consumer never times out.
+        assert options["socket_timeout"] > Transport.brpop_timeout
 
     def test_messages_are_json_only_and_results_are_not_kept(self):
         conf = celery_app.conf

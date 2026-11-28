@@ -161,8 +161,9 @@ APP_AUTH = os.getenv("APP_AUTH")
 
 # The cache's Redis also holds the background scans (``scan:`` keys). Bounded
 # socket timeouts (seconds) make a Redis that is down or hung answer a scan
-# request with a 503 instead of holding it; the read timeout stays above
-# SCAN_WAITAOF_TIMEOUT_MS, which Redis spends waiting before it replies.
+# request with a 503 instead of holding it (the broker below has its own); the
+# read timeout stays above SCAN_WAITAOF_TIMEOUT_MS, which Redis spends waiting
+# before it replies.
 CACHES: dict[str, dict[str, Any]] = {
     "default": {
         "BACKEND": "django_redis.cache.RedisCache",
@@ -224,9 +225,17 @@ CELERY_TASK_TIME_LIMIT = 300
 # also waits unacknowledged for a free worker child, so under load a copy can
 # still come back while its first delivery waits or runs; the scan store makes
 # that harmless (a held claim, a claimed push), not this timeout.
+#
+# Bounded socket timeouts (seconds), as for the cache: without them a publish
+# to a broker that drops packets or stops answering (a restart, a failover, a
+# stale pooled connection) holds the upload request, or a worker's retry, for
+# minutes or for good, instead of failing into a 503 or a retry. The read
+# timeout stays above kombu's 1 s BRPOP timeout, so an idle consumer is fine.
 CELERY_BROKER_TRANSPORT_OPTIONS: dict[str, Any] = {
     "visibility_timeout": 900,
     "queue_order_strategy": "priority",
+    "socket_connect_timeout": 5,
+    "socket_timeout": 5,
 }
 
 # Photos accepted but not yet read are kept in Redis; past this many bytes in

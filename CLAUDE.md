@@ -198,6 +198,7 @@ A new module is unchecked until it is listed in its app's layers; a new pure mod
 - Live OCR tests read `OPENROUTER_API_KEY` from `.env`; they are deselected by default, so a stale local key no longer breaks `uv run pytest`.
 - **Multipart on PUT needs `ninja.compatibility.files.fix_request_files_middleware`** in `MIDDLEWARE`; without it, ninja refuses a `File` parameter on a PUT route at import.
 - **The cache's socket timeouts (5 s) must stay above `SCAN_WAITAOF_TIMEOUT_MS`**, which Redis spends before it replies; a test pins it.
+- **The broker has its own socket timeouts** (`socket_connect_timeout` and `socket_timeout`, 5 s, in `CELERY_BROKER_TRANSPORT_OPTIONS`): kombu's default is none, so a publish to a broker that drops packets or stops answering held an upload request for minutes or for good; the read timeout must stay above kombu's 1 s BRPOP timeout.
 - **Celery has no inline types:** `celery-types` (dev) provides them, and its `push_request` stub wrongly types the request fields as the task's parameters, so tests push requests through an untyped helper.
 
 ## Testing
