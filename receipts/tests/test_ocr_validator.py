@@ -5,6 +5,7 @@ transcription per request, so these tests pin how many model requests a scan
 costs and which transcription the run ends with. No network is touched.
 """
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -58,8 +59,10 @@ class Script:
 
 def _run(script):
     attempts = ScanAttempts()
-    result = _build_agent(FunctionModel(script.respond)).run_sync(
-        "here is the image receipt:", deps=attempts
+    result = asyncio.run(
+        _build_agent(FunctionModel(script.respond)).run(
+            "here is the image receipt:", deps=attempts
+        )
     )
     return result.output, attempts
 
@@ -152,8 +155,10 @@ class TestUnreadableTranscriptions:
         attempts = ScanAttempts()
 
         with pytest.raises(UnexpectedModelBehavior):
-            _build_agent(FunctionModel(script.respond)).run_sync(
-                "receipt", deps=attempts
+            asyncio.run(
+                _build_agent(FunctionModel(script.respond)).run(
+                    "receipt", deps=attempts
+                )
             )
 
         assert len(script.requests) == 3
@@ -164,8 +169,10 @@ class TestUnreadableTranscriptions:
         attempts = ScanAttempts()
 
         with pytest.raises(UnexpectedModelBehavior):
-            _build_agent(FunctionModel(script.respond)).run_sync(
-                "receipt", deps=attempts
+            asyncio.run(
+                _build_agent(FunctionModel(script.respond)).run(
+                    "receipt", deps=attempts
+                )
             )
 
         best = attempts.best()
