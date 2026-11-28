@@ -702,6 +702,7 @@ Every job gets read-only repository access unless it needs more.
 Make **CI passed** the required status check for `main` in the branch protection settings: it is green only when every CI job passed.
 
 A service container cannot take a command, so the test job turns AOF on with `docker exec` and `redis-cli CONFIG SET appendonly yes` on the service (`job.services.redis.id`) and waits for the AOF rewrite before the tests run.
+The service is published on port 6380, never the app's default 6379, so the default `REDIS_URL` and broker stay unreachable in CI and a test that forgets to mock the cache or the broker fails there.
 
 ## Deployment
 
