@@ -483,7 +483,24 @@ class TestNotifyScan:
 
         _, message = push.call_args.args
         assert message.body == (
-            "Couldn’t read your receipt from 19:05. Tap to retake the photo."
+            "Your receipt from 19:05 needs another photo. Tap to retake it."
+        )
+
+    def test_the_push_shows_the_time_as_the_phone_does(self, store, push):
+        store.claim_push.return_value = FinishedScan(
+            status="failed",
+            captured_at=CAPTURED_AT,
+            receipt_json=None,
+            captured_label="7:05 PM",
+        )
+        store.push_token.return_value = "ExponentPushToken[abc]"
+
+        _notify()
+
+        _, message = push.call_args.args
+        assert (
+            message.body
+            == "Your receipt from 7:05 PM is still saved. Tap to try again."
         )
 
     def test_a_scan_that_is_gone_unfinished_or_already_pushed_gets_no_push(

@@ -313,6 +313,7 @@ def _send_scan_push(owner: str, scan_id: str) -> None:
         scan_id=scan_id,
         status=record.status,
         captured_at=record.captured_at,
+        captured_label=record.captured_label,
         en_shop_name=shop.get("en_shop_name"),
         jp_shop_name=shop.get("jp_shop_name"),
     )

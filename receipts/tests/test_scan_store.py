@@ -143,7 +143,25 @@ class TestAcceptReplies:
             600_000,
             b"jpeg-bytes",
             1000,
+            "",
         ]
+
+    def test_a_new_scan_keeps_how_the_phone_shows_its_capture_time(self):
+        client = _client([b"accepted", 1, b"queued", CAPTURED_AT.encode(), None])
+
+        scan_store.accept(
+            client,
+            OWNER,
+            SCAN_ID,
+            photo=b"jpeg-bytes",
+            digest="digest-1",
+            filename="receipt.jpg",
+            captured_at=CAPTURED_AT,
+            captured_label="7:05 PM",
+        )
+
+        ((_, _, args),) = client.calls
+        assert args[-1] == "7:05 PM"
 
     def test_a_replay(self):
         client = _client(
@@ -338,11 +356,12 @@ class TestWorkerReplies:
         ("reply", "finished"),
         [
             (
-                [b"ready", CAPTURED_AT.encode(), b"{}"],
-                FinishedScan("ready", CAPTURED_AT, "{}"),
+                [b"ready", CAPTURED_AT.encode(), b"{}", b"7:05 PM"],
+                FinishedScan("ready", CAPTURED_AT, "{}", "7:05 PM"),
             ),
+            # Uploaded without the phone's time, or before it was kept.
             (
-                [b"failed", CAPTURED_AT.encode(), None],
+                [b"failed", CAPTURED_AT.encode(), None, None],
                 FinishedScan("failed", CAPTURED_AT, None),
             ),
             # Unknown, deleted, still going, or its push already claimed.
@@ -399,7 +418,7 @@ class TestPushTokenCommands:
 # Against a real Redis.
 
 
-def _accept_real(owner=OWNER, scan_id=SCAN_ID, photo=b"jpeg-bytes"):
+def _accept_real(owner=OWNER, scan_id=SCAN_ID, photo=b"jpeg-bytes", label=None):
     with scan_store.pinned() as client:
         return scan_store.accept(
             client,
@@ -409,6 +428,7 @@ def _accept_real(owner=OWNER, scan_id=SCAN_ID, photo=b"jpeg-bytes"):
             digest=f"digest-of-{photo!r}",
             filename="receipt.jpg",
             captured_at=CAPTURED_AT,
+            captured_label=label,
         )
 
 
@@ -443,6 +463,8 @@ class TestAcceptOnRedis:
         assert state[b"status"] == b"queued"
         assert state[b"captured_at"] == CAPTURED_AT.encode()
         assert state[b"filename"] == b"receipt.jpg"
+        # A phone that sent no capture time label gets no field for it.
+        assert b"captured_label" not in state
         # The photo and the scan expire together, after 7 days.
         assert redis_db.pexpiretime(PHOTO) == redis_db.pexpiretime(STATE)
         assert 0 < redis_db.ttl(STATE) <= 7 * 24 * 60 * 60
@@ -800,6 +822,19 @@ class TestPushClaimOnRedis:
         # A push Expo could not take yet is released for its retry.
         scan_store.release_push(OWNER, SCAN_ID)
         assert scan_store.claim_push(OWNER, SCAN_ID) == finished
+
+    def test_the_push_claim_carries_how_the_phone_shows_the_time(self, redis_db):
+        _accept_real(label="7:05 PM")
+        # A replay keeps the label the scan was first stored with.
+        _accept_real(label="19:05")
+        _claim()
+        scan_store.commit(
+            OWNER, SCAN_ID, fence="fence-1", status="failed", receipt_json=None
+        )
+
+        assert scan_store.claim_push(OWNER, SCAN_ID) == FinishedScan(
+            "failed", CAPTURED_AT, None, "7:05 PM"
+        )
 
     def test_a_scan_still_going_unknown_or_deleted_gives_no_push(self, redis_db):
         assert scan_store.claim_push(OWNER, SCAN_ID) is None

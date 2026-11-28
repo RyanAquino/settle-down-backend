@@ -19,6 +19,7 @@ from receipts.scan_jobs import (
 from receipts.scan_store import ScanConflictError, ScanDeletedError, ScanRecord
 from receipts.schemas import (
     CapturedAt,
+    CapturedLabel,
     ErrorOut,
     OCRReceiptPostOut,
     PushTokenIn,
@@ -142,6 +143,15 @@ def put_scan(
             )
         ),
     ],
+    captured_label: FormEx[
+        CapturedLabel | None,
+        P(
+            description=(
+                "The capture time as the phone shows it, e.g. 12:34 PM, for the "
+                "push; without it the push uses HH:MM of captured_at"
+            )
+        ),
+    ] = None,
 ) -> Status[ScanOut | ErrorOut]:
     """Upload a receipt photo to be scanned in the background.
 
@@ -165,6 +175,7 @@ def put_scan(
             photo=file.read(),
             filename=file.name or "receipt",
             captured_at=captured_at,
+            captured_label=captured_label,
         )
     except ScanConflictError:
         return Status(

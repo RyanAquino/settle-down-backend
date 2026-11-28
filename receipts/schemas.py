@@ -208,6 +208,10 @@ def _require_utc_offset(value: str) -> str:
 # word the push.
 CapturedAt = Annotated[str, Field(max_length=64), AfterValidator(_require_utc_offset)]
 
+# The capture time as the phone shows it ("12:13 AM", "0:13"), for the push: only
+# the phone knows whether it uses a 12- or 24-hour clock. One short line of text.
+CapturedLabel = Annotated[str, Field(max_length=32, pattern=r"^[^\x00-\x1f\x7f]*$")]
+
 
 class ScanOut(Schema):
     scan_id: UUID

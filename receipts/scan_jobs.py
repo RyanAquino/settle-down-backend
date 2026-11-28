@@ -73,7 +73,13 @@ def _check_aof(connection: redis.Redis, scan_id: str) -> None:
 
 
 def submit_scan(
-    owner: str, scan_id: str, *, photo: bytes, filename: str, captured_at: str
+    owner: str,
+    scan_id: str,
+    *,
+    photo: bytes,
+    filename: str,
+    captured_at: str,
+    captured_label: str | None = None,
 ) -> Submitted:
     """Accept a scan upload, or replay one, once it is safely on disk.
 
@@ -94,6 +100,7 @@ def submit_scan(
                 digest=digest,
                 filename=filename,
                 captured_at=captured_at,
+                captured_label=captured_label,
             )
             if accepted.needs_message:
                 _publish(owner, scan_id)

@@ -378,6 +378,7 @@ Upload a receipt photo to be scanned in the background (`multipart/form-data`).
 | --- | --- | --- |
 | `file` | File | The photo, at most `RECEIPT_IMAGE_MAX_BYTES` |
 | `captured_at` | `str` | When the photo was taken: ISO 8601 with the phone's UTC offset, such as `2026-11-28T19:05:42.123+09:00` (at most 64 characters) |
+| `captured_label` | `str` (optional) | The capture time as the phone shows it, such as `7:05 PM` or `19:05`, for the push (one line, at most 32 characters); a replay keeps the first one |
 
 - `202`: accepted, and safely on disk; the scan finishes even if the app closes.
 - `200`: this photo was already uploaded under this ID (same SHA-256), so this is a replay and the body is the scan's current state.
@@ -392,7 +393,8 @@ curl -X PUT "http://localhost:8000/api/v1/receipts/scans/0f8fad5b-d9cb-469f-a165
   -H "Authorization: Bearer <APP_AUTH_TOKEN>" \
   -H "X-Installation-Id: 8d1f2b8e-5f6a-4c47-9a39-0d6a3f0b7c11" \
   -F "file=@receipt.jpg" \
-  -F "captured_at=2026-11-28T19:05:42.123+09:00"
+  -F "captured_at=2026-11-28T19:05:42.123+09:00" \
+  -F "captured_label=7:05 PM"
 ```
 
 ```json
@@ -488,12 +490,14 @@ A `DeviceNotRegistered` ticket forgets the token; network errors, `429`, `5xx` a
 
 | Outcome | Title | Body with a shop name | Body without one |
 | --- | --- | --- | --- |
-| `ready` | Receipt ready | Your {merchant} receipt is ready to split. | Your receipt from {HH:MM} is ready to split. |
-| `needs_review` | Check the discounts | Check the discounts on your {merchant} receipt before splitting. | Check the discounts on your receipt from {HH:MM} before splitting. |
-| `unreadable` | Couldn’t read receipt | Couldn’t read your receipt from {HH:MM}. Tap to retake the photo. | (the same) |
-| `failed` | Couldn’t finish scanning | Couldn’t finish your receipt from {HH:MM}. Tap to try again. | (the same) |
+| `ready` | Receipt ready | Your {merchant} receipt is ready to split. | Your receipt from {time} is ready to split. |
+| `needs_review` | Check the discounts | Your {merchant} receipt has discounts to confirm before splitting. | Your receipt from {time} has discounts to confirm before splitting. |
+| `unreadable` | Couldn’t read receipt | Your receipt from {time} needs another photo. Tap to retake it. | (the same) |
+| `failed` | Couldn’t finish scanning | Your receipt from {time} is still saved. Tap to try again. | (the same) |
 
-`{merchant}` is `en_shop_name`, then `jp_shop_name`, and `{HH:MM}` is `captured_at` in its own UTC offset.
+`{merchant}` is `en_shop_name`, then `jp_shop_name`.
+`{time}` is the `captured_label` the phone sent, so it follows the phone's 12- or 24-hour clock, and otherwise `captured_at` as HH:MM in its own UTC offset.
+The body never repeats the title: it says which receipt, and what to do.
 
 ### `GET /api/v1/settle-up/groups/`
 

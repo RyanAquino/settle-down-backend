@@ -202,6 +202,20 @@
                     "maxLength": 64,
                     "title": "Captured At",
                     "type": "string"
+                  },
+                  "captured_label": {
+                    "anyOf": [
+                      {
+                        "maxLength": 32,
+                        "pattern": "^[^\\x00-\\x1f\\x7f]*$",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The capture time as the phone shows it, e.g. 12:34 PM, for the push; without it the push uses HH:MM of captured_at",
+                    "title": "Captured Label"
                   }
                 },
                 "required": [

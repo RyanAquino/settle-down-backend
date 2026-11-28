@@ -60,13 +60,14 @@ def steps():
         yield steps
 
 
-def _submit():
+def _submit(captured_label=None):
     return submit_scan(
         OWNER,
         SCAN_ID,
         photo=b"jpeg-bytes",
         filename="receipt.jpg",
         captured_at=CAPTURED_AT,
+        captured_label=captured_label,
     )
 
 
@@ -75,7 +76,7 @@ class TestSubmitScan:
         steps.accept.return_value = Accepted(QUEUED, created=True, needs_message=True)
         steps.confirm.return_value = QUEUED
 
-        submitted = _submit()
+        submitted = _submit(captured_label="7:05 PM")
 
         assert submitted == Submitted(record=QUEUED, created=True)
         connection = steps.connection
@@ -89,6 +90,7 @@ class TestSubmitScan:
                 digest=PHOTO_SHA256,
                 filename="receipt.jpg",
                 captured_at=CAPTURED_AT,
+                captured_label="7:05 PM",
             ),
             call.publish(OWNER, SCAN_ID),
             call.confirm(connection, OWNER, SCAN_ID, published=True),

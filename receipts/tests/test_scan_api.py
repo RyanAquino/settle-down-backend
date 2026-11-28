@@ -59,9 +59,18 @@ def _photo(data=b"jpeg-bytes"):
     return SimpleUploadedFile("receipt.jpg", data, content_type="image/jpeg")
 
 
-def _put(client, data=b"jpeg-bytes", captured_at=CAPTURED_AT, url=SCAN_URL, **kw):
+def _put(
+    client,
+    data=b"jpeg-bytes",
+    captured_at=CAPTURED_AT,
+    url=SCAN_URL,
+    captured_label=None,
+    **kw,
+):
     """PUT a multipart upload, which Django's test client only builds for POST."""
     fields = {"file": _photo(data), "captured_at": captured_at}
+    if captured_label is not None:
+        fields["captured_label"] = captured_label
     return client.put(
         url,
         encode_multipart("BoUnDaRy", fields),
@@ -139,7 +148,26 @@ class TestUpload:
             photo=b"jpeg-bytes",
             filename="receipt.jpg",
             captured_at=CAPTURED_AT,
+            captured_label=None,
         )
+
+    @pytest.mark.parametrize("label", ["12:05 AM", "0:05", "午前0:05", ""])
+    def test_the_phone_can_say_how_it_shows_the_capture_time(self, client, jobs, label):
+        jobs.submit.return_value = Submitted(record=QUEUED, created=True)
+
+        response = _put(client, captured_label=label)
+
+        assert response.status_code == 202
+        assert jobs.submit.call_args.kwargs["captured_label"] == label
+
+    @pytest.mark.parametrize("label", ["x" * 33, "12:05\nAM", "\x00"])
+    def test_a_capture_time_label_that_is_not_one_short_line_is_refused(
+        self, client, jobs, label
+    ):
+        response = _put(client, captured_label=label)
+
+        assert response.status_code == 422
+        jobs.submit.assert_not_called()
 
     def test_a_replay_answers_with_the_current_state(self, client, jobs):
         jobs.submit.return_value = Submitted(

@@ -176,7 +176,7 @@ end
 
 # KEYS: state, photo, pending total, pending sizes, pending expiry.
 # ARGV: member, digest, size, filename, captured_at, cap, ttl_ms,
-#       requeue_after_ms, photo, prune_limit.
+#       requeue_after_ms, photo, prune_limit, captured_label ('' for none).
 # Returns {outcome, needs_message, status, captured_at, result}.
 _ACCEPT = "#!lua\n" + _LUA_HELPERS + """
 local at = now()
@@ -208,6 +208,9 @@ redis.call('SET', KEYS[2], ARGV[9], 'PXAT', expires_at)
 redis.call('HSET', KEYS[1],
   'status', 'queued', 'digest', ARGV[2], 'size', size, 'filename', ARGV[4],
   'captured_at', ARGV[5], 'attempts', 0, 'created_ms', at)
+if ARGV[11] ~= '' then
+  redis.call('HSET', KEYS[1], 'captured_label', ARGV[11])
+end
 redis.call('PEXPIREAT', KEYS[1], expires_at)
 redis.call('INCRBY', KEYS[3], size)
 redis.call('HSET', KEYS[4], ARGV[1], size)
@@ -275,9 +278,9 @@ local meta = redis.call('HMGET', KEYS[1], 'filename', 'captured_at')
 return {1, attempts, photo, meta[1], meta[2]}
 """
 
-# KEYS: state. Returns {status, captured_at, result} once for a finished scan,
-# claiming its push, and nil when it is unknown, deleted, still going or its
-# push was claimed already.
+# KEYS: state. Returns {status, captured_at, result, captured_label} once for a
+# finished scan, claiming its push, and nil when it is unknown, deleted, still
+# going or its push was claimed already.
 _CLAIM_PUSH = _ALLOW_OOM + _LUA_HELPERS + """
 local status = redis.call('HGET', KEYS[1], 'status')
 if status ~= 'ready' and status ~= 'needs_review' and status ~= 'unreadable'
@@ -287,7 +290,9 @@ end
 if redis.call('HSETNX', KEYS[1], 'push_claimed_ms', now()) == 0 then
   return false
 end
-return record(KEYS[1])
+local r = record(KEYS[1])
+r[4] = redis.call('HGET', KEYS[1], 'captured_label')
+return r
 """
 
 # KEYS: state. ARGV: fence. Returns 1 when the scan went back to the queue.
@@ -416,8 +421,12 @@ def accept(
     digest: str,
     filename: str,
     captured_at: str,
+    captured_label: str | None = None,
 ) -> Accepted:
     """Store a new scan, or recognise a replay of one.
+
+    ``captured_label`` is the capture time as the phone shows it, for the push;
+    a replay keeps the one the scan was first stored with.
 
     Raises ``ScanDeletedError``, ``ScanConflictError`` (another photo under
     this ID) or ``ScanStoreFullError`` (the pending-bytes cap is reached).
@@ -438,6 +447,7 @@ def accept(
                 settings.SCAN_REQUEUE_AFTER * 1000,
                 photo,
                 _PRUNE_LIMIT,
+                captured_label or "",
             ),
         )
     )
@@ -596,6 +606,8 @@ class FinishedScan:
     status: FinishedStatus
     captured_at: str
     receipt_json: str | None
+    # The capture time as the phone shows it, when it sent one with the photo.
+    captured_label: str | None = None
 
 
 def claim_push(owner: str, scan_id: str) -> FinishedScan | None:
@@ -607,11 +619,13 @@ def claim_push(owner: str, scan_id: str) -> FinishedScan | None:
     reply = _run(_connection(), _CLAIM_PUSH, (_state_key(owner, scan_id),), ())
     if reply is None:
         return None
-    record = _record(*_reply(reply))
+    status, captured_at, result, label = _reply(reply)
+    record = _record(status, captured_at, result)
     return FinishedScan(
         status=cast(FinishedStatus, record.status),
         captured_at=record.captured_at,
         receipt_json=record.receipt_json,
+        captured_label=None if label is None else _text(label),
     )
 
 
