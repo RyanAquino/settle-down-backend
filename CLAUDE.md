@@ -172,6 +172,7 @@ Understand both before touching anything financial:
 - The float-`==` tax heuristic means a one-unit rounding drift can silently flip the entire tax decision.
   Be careful changing any rounding or the comparison.
 - Transactions are filed in the group's currency, but there is **no FX conversion**: a receipt denominated differently from its group is recorded unconverted.
+  A scan reports the currency it is printed in (`currency`, an ISO code or null, normalized in `services._currency_code`), so the app can start in a group with that currency and warn when the chosen group's differs; nothing server-side compares them.
   Because the group document is cached ~24h, a currency changed in Settle Up stays stale here for up to a day, and that staleness affects money, not just display.
 
 ### Architecture contracts (`[tool.importlinter]` in `pyproject.toml`)

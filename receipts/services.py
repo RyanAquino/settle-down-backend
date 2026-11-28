@@ -212,6 +212,12 @@ def _allocation_response(
     )
 
 
+def _currency_code(read: str | None) -> str | None:
+    """The currency the model read, as an ISO 4217 code, or None if it is not one."""
+    code = (read or "").strip().upper()
+    return code if len(code) == 3 and code.isascii() and code.isalpha() else None
+
+
 def _scan_response(
     scan: ReceiptScan,
     receipt: PrintedReceipt,
@@ -243,6 +249,7 @@ def _scan_response(
         receipt_date=scan.receipt_date or captured_at,
         receipt_image_url=image_url,
         decimal_places=places,
+        currency=_currency_code(scan.currency),
         adjustments=adjustments_out(receipt, allocation),
         tax_lines=[
             ReceiptTaxLineOut(

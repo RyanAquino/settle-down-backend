@@ -116,6 +116,16 @@ class OCRReceiptPostOut(Schema):
     decimal_places: int = Field(
         description="Decimal places of the receipt's currency: 0 for yen, 2 for cents"
     )
+    currency: str | None = Field(
+        default=None,
+        pattern=r"^[A-Z]{3}$",
+        description=(
+            "The ISO 4217 code of the currency the receipt is printed in, such as "
+            "JPY, or null when the scan could not tell. Settle Up records the "
+            "group's currency and nothing is converted. Absent from results stored "
+            "before it was added, which read as null"
+        ),
+    )
     adjustments: list[ReceiptAdjustmentOut] = Field(
         description="Every printed line that changed the amount to pay, in printed order"
     )

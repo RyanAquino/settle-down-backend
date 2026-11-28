@@ -691,6 +691,19 @@
             "title": "Decimal Places",
             "type": "integer"
           },
+          "currency": {
+            "anyOf": [
+              {
+                "pattern": "^[A-Z]{3}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The ISO 4217 code of the currency the receipt is printed in, such as JPY, or null when the scan could not tell. Settle Up records the group's currency and nothing is converted. Absent from results stored before it was added, which read as null",
+            "title": "Currency"
+          },
           "adjustments": {
             "description": "Every printed line that changed the amount to pay, in printed order",
             "items": {

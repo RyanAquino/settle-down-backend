@@ -60,6 +60,7 @@ RECEIPT = ReceiptScan.model_validate(
         # The model reports the receipt's JST wall time, without an offset.
         "receipt_date": "2026-05-30T12:34:56",
         "decimal_places": 0,
+        "currency": "JPY",
         "items": [
             {
                 "item_order": 1,
@@ -149,6 +150,7 @@ class TestReceiptEndpoint:
             if key not in LEGACY_RECEIPT_FIELDS and key != "receipt_items"
         } == {
             "decimal_places": 0,
+            "currency": "JPY",
             "adjustments": [],
             "tax_lines": [{"rate": 10.0, "taxable_amount": None, "tax_amount": 30.0}],
             "reconciliation": {"status": "reconciled", "difference": 0.0},
@@ -364,6 +366,27 @@ class TestDiscountedReceipts:
         assert body["tax_percentage"] == 8.25
         assert body["total_amount"] == 24.88
         assert _accepted_by_installed_app(body)
+
+    @pytest.mark.parametrize(
+        ("read", "currency"),
+        [
+            ("JPY", "JPY"),
+            (" usd ", "USD"),
+            ("¥", None),
+            ("YEN!", None),
+            ("", None),
+            (None, None),
+        ],
+    )
+    def test_the_currency_is_an_iso_code_or_null(
+        self, client, ocr_agent, read, currency
+    ):
+        """The app picks a group by it, so anything but a code reads as unknown."""
+        scan = scans.scan(scans.vector("sugi"), currency=read)
+
+        body = _scan_response(client, ocr_agent, scan)
+
+        assert body["currency"] == currency
 
     def test_a_receipt_without_a_date_is_dated_now(self, client, ocr_agent):
         now = datetime(2026, 11, 23, 6, 16, tzinfo=UTC)

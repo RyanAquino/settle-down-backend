@@ -91,6 +91,7 @@ STORED_RECEIPT = {
     "receipt_date": "2026-05-30T12:34:56",
     "receipt_image_url": "https://res.cloudinary.com/r.jpg",
     "decimal_places": 0,
+    "currency": "JPY",
     "adjustments": [],
     "tax_lines": [],
     "reconciliation": {"status": "reconciled", "difference": 0.0},
@@ -324,6 +325,18 @@ class TestStatus:
         assert response.status_code == 200
         assert response.json() == _scan_body(status, STORED_RECEIPT)
 
+    def test_a_receipt_stored_before_currency_was_read_answers_without_one(
+        self, client, jobs
+    ):
+        """An optional field added later keeps every stored result readable."""
+        before = {k: v for k, v in STORED_RECEIPT.items() if k != "currency"}
+        jobs.status.return_value = ScanRecord("ready", CAPTURED_AT, json.dumps(before))
+
+        response = client.get(SCAN_URL, **_headers())
+
+        assert response.status_code == 200
+        assert response.json() == _scan_body("ready", {**before, "currency": None})
+
     @pytest.mark.parametrize(
         "receipt_json",
         [
@@ -478,6 +491,7 @@ RECEIPT = ReceiptScan.model_validate(
         "en_shop_name": "Sample Mart",
         "receipt_date": "2026-05-30T12:34:56",
         "decimal_places": 0,
+        "currency": "JPY",
         "items": [
             {
                 "item_order": 1,
