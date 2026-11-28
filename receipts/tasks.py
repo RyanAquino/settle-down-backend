@@ -70,10 +70,10 @@ _INTERRUPTED = (*_REDIS_UNREACHABLE, SoftTimeLimitExceeded)
 
 Outcome = Literal["temporary", "unreadable", "failed"]
 
-# How a scan that raised ended, logged with its scan ID and claim count.
+# How a scan that failed ended, logged with its scan ID, claim count and
+# traceback. An unreadable one is logged as a warning, without one.
 _ENDINGS: dict[Outcome, str] = {
     "temporary": "Scan %s failed: a temporary problem outlasted claim %d",
-    "unreadable": "Scan %s is unreadable (claim %d)",
     "failed": "Scan %s failed (claim %d)",
 }
 
@@ -201,7 +201,15 @@ def _process_scan(task: Task[[str, str], None], owner: str, scan_id: str) -> Non
                     countdown=RETRY_COUNTDOWNS[claim.attempts - 1], exc=error
                 ) from error
             return
-        logger.exception(_ENDINGS[outcome], scan_id, claim.attempts)
+        if outcome == "unreadable":
+            # A blurred photo, or not a receipt: the phone asks for another
+            # one. An outcome, not a fault, so one line with the reason (its
+            # repr, without the model's whole response) and no traceback.
+            logger.warning(
+                "Scan %s is unreadable (claim %d): %r", scan_id, claim.attempts, error
+            )
+        else:
+            logger.exception(_ENDINGS[outcome], scan_id, claim.attempts)
         _finish(
             owner,
             scan_id,

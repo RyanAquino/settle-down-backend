@@ -308,19 +308,39 @@ class TestProcessScan:
         store.commit.assert_not_called()
         notify.assert_not_called()
 
+    @pytest.mark.parametrize(
+        ("error", "reason"),
+        [
+            (
+                UnexpectedModelBehavior(
+                    "Exceeded maximum retries", body='{"choices": []}'
+                ),
+                "UnexpectedModelBehavior('Exceeded maximum retries')",
+            ),
+            (TranscriptionError("no items"), "TranscriptionError('no items')"),
+        ],
+    )
     def test_a_photo_the_model_cannot_read_is_unreadable(
-        self, store, pipeline, notify, caplog
+        self, store, pipeline, notify, caplog, error, reason
     ):
-        pipeline.side_effect = UnexpectedModelBehavior("Exceeded maximum retries")
+        """A blurred photo, or not a receipt: the phone asks for another photo.
 
-        with caplog.at_level(logging.ERROR, logger="receipts.tasks"):
+        That is an outcome, not a fault, so it is one warning line with the
+        reason, without the traceback or the model's whole response.
+        """
+        pipeline.side_effect = error
+
+        with caplog.at_level(logging.INFO, logger="receipts.tasks"):
             _process()
 
         assert store.commit.call_args.kwargs["status"] == "unreadable"
         assert store.commit.call_args.kwargs["receipt_json"] is None
         (record,) = caplog.records
-        assert record.getMessage() == f"Scan {SCAN_ID} is unreadable (claim 1)"
-        assert isinstance(record.exc_info[1], UnexpectedModelBehavior)
+        assert record.levelno == logging.WARNING
+        assert record.getMessage() == (
+            f"Scan {SCAN_ID} is unreadable (claim 1): {reason}"
+        )
+        assert record.exc_info is None
         notify.assert_called_once()
 
     def test_an_unexpected_error_fails_at_once(self, store, pipeline, notify, caplog):
