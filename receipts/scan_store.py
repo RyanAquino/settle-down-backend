@@ -15,9 +15,11 @@ compare clocks.
   deleted.
 - ``claim`` moves a scan from ``queued`` to ``processing`` with a fresh fence
   token and a deadline (the hard time limit plus a minute), so a duplicate
-  message finds it taken. It also takes back a scan whose deadline has passed,
-  or whose message Celery redelivered after the worker running it died (the
-  same task ID). Every claim counts.
+  message finds it taken. It also takes back a scan whose deadline has passed.
+  A message whose own task holds the scan (the same task ID: a copy Celery put
+  back after the visibility timeout while the first delivery still waited or
+  ran, or a redelivery after its worker died) finds it ``held`` and looks
+  again at the deadline, so a live claim is never taken. Every claim counts.
 - ``commit`` records the outcome only while the fence still matches and the
   scan was not deleted, and drops the photo and its pending bytes. The same
   fence committing again is acknowledged and changes nothing, so a commit
@@ -25,6 +27,9 @@ compare clocks.
 - ``release`` gives a claimed scan back to the queue for a retry.
 - ``delete`` leaves a tombstone for ``SCAN_RESULT_TTL``, whether or not the
   scan existed, so a late upload of a discarded scan stays refused.
+- ``claim_push`` hands a finished scan to one push: a duplicate message finds
+  the push claimed and sends nothing. ``release_push`` gives it back for a
+  retry.
 - ``lookup`` says whether a scan is stuck: ``queued`` with no enqueue for
   ``SCAN_REQUEUE_AFTER``, or ``processing`` past its deadline. ``confirm``
   records a new enqueue after its message was published.
@@ -40,6 +45,7 @@ first makes sure this Redis can confirm them at all, so a Redis without AOF
 refuses the upload before it is stored.
 """
 
+import math
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -102,6 +108,18 @@ class Accepted:
     created: bool
     # True when the scan needs a new message: new, or stuck (see ``lookup``).
     needs_message: bool
+
+
+@dataclass(frozen=True)
+class Held:
+    """This message's own task holds the scan, and its claim has not ended.
+
+    A delivery of the same message still waits for a worker child or reads the
+    scan, or died while reading it; the claim's deadline settles which.
+    """
+
+    # Whole seconds until the claim's deadline.
+    seconds_left: int
 
 
 @dataclass(frozen=True)
@@ -234,14 +252,19 @@ return record(KEYS[1])
 """
 
 # KEYS: state, photo. ARGV: task_id, fence, hold_ms.
-# Returns {0, status} when the scan is not waiting to be read, else
-# {1, attempts, photo, filename, captured_at}.
+# Returns {1, attempts, photo, filename, captured_at} for a claim,
+# {0, 'held', ms_left} while this task holds the scan, and {0, status} when
+# the scan is not waiting to be read.
 _CLAIM = _ALLOW_OOM + _LUA_HELPERS + """
 local f = redis.call('HMGET', KEYS[1], 'status', 'deadline_ms', 'task_id')
 local at = now()
-local free = f[1] == 'queued' or (f[1] == 'processing' and (
-  f[3] == ARGV[1] or not f[2] or at >= tonumber(f[2])))
-if not free then
+if f[1] == 'processing' and f[2] and at < tonumber(f[2]) then
+  if f[3] == ARGV[1] then
+    return {0, 'held', tonumber(f[2]) - at}
+  end
+  return {0, f[1]}
+end
+if f[1] ~= 'queued' and f[1] ~= 'processing' then
   return {0, f[1]}
 end
 local attempts = redis.call('HINCRBY', KEYS[1], 'attempts', 1)
@@ -250,6 +273,21 @@ redis.call('HSET', KEYS[1], 'status', 'processing', 'fence', ARGV[2],
 local photo = redis.call('GET', KEYS[2])
 local meta = redis.call('HMGET', KEYS[1], 'filename', 'captured_at')
 return {1, attempts, photo, meta[1], meta[2]}
+"""
+
+# KEYS: state. Returns {status, captured_at, result} once for a finished scan,
+# claiming its push, and nil when it is unknown, deleted, still going or its
+# push was claimed already.
+_CLAIM_PUSH = _ALLOW_OOM + _LUA_HELPERS + """
+local status = redis.call('HGET', KEYS[1], 'status')
+if status ~= 'ready' and status ~= 'needs_review' and status ~= 'unreadable'
+    and status ~= 'failed' then
+  return false
+end
+if redis.call('HSETNX', KEYS[1], 'push_claimed_ms', now()) == 0 then
+  return false
+end
+return record(KEYS[1])
 """
 
 # KEYS: state. ARGV: fence. Returns 1 when the scan went back to the queue.
@@ -479,8 +517,12 @@ def wait_for_disk(client: redis.Redis) -> bool:
     return bool(local >= 1)
 
 
-def claim(owner: str, scan_id: str, *, task_id: str, fence: str) -> Claim | None:
-    """Take a scan for reading, or None when it is not waiting to be read."""
+def claim(owner: str, scan_id: str, *, task_id: str, fence: str) -> Claim | Held | None:
+    """Take a scan for reading.
+
+    ``Held`` while this task's own claim lasts (look again after it), and None
+    when the scan is not waiting to be read.
+    """
     hold_ms = (settings.CELERY_TASK_TIME_LIMIT + CLAIM_GRACE_SECONDS) * 1000
     reply = _reply(
         _run(
@@ -491,6 +533,8 @@ def claim(owner: str, scan_id: str, *, task_id: str, fence: str) -> Claim | None
         )
     )
     if reply[0] != 1:
+        if _text(reply[1]) == "held":
+            return Held(seconds_left=math.ceil(cast(int, reply[2]) / 1000))
         return None
     _, attempts, photo, filename, captured_at = reply
     return Claim(
@@ -554,20 +598,26 @@ class FinishedScan:
     receipt_json: str | None
 
 
-def finished_scan(owner: str, scan_id: str) -> FinishedScan | None:
-    """The scan if it has finished, else None (unknown, deleted or still going)."""
-    try:
-        record, _ = lookup(_connection(), owner, scan_id)
-    except KeyError, ScanDeletedError:
+def claim_push(owner: str, scan_id: str) -> FinishedScan | None:
+    """The finished scan, once: its push is claimed for the caller to send.
+
+    None when the scan is unknown, deleted or still going, or another message
+    claimed its push already, so a duplicate message sends nothing.
+    """
+    reply = _run(_connection(), _CLAIM_PUSH, (_state_key(owner, scan_id),), ())
+    if reply is None:
         return None
-    status = record.status
-    if status == "queued" or status == "processing":
-        return None
+    record = _record(*_reply(reply))
     return FinishedScan(
-        status=status,
+        status=cast(FinishedStatus, record.status),
         captured_at=record.captured_at,
         receipt_json=record.receipt_json,
     )
+
+
+def release_push(owner: str, scan_id: str) -> None:
+    """Give a claimed push back, so the message's retry can claim it again."""
+    _connection().hdel(_state_key(owner, scan_id), "push_claimed_ms")
 
 
 def set_push_token(owner: str, token: str) -> None:

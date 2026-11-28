@@ -25,7 +25,7 @@ from pydantic_ai.exceptions import ContentFilterError
 from receipts import tasks
 from receipts.allocation import TranscriptionError
 from receipts.expo_push import PushTemporaryError
-from receipts.scan_store import Claim, FinishedScan
+from receipts.scan_store import Claim, FinishedScan, Held
 from receipts.schemas import OCRReceiptPostOut
 from receipts.tasks import (
     MAX_CLAIMS,
@@ -198,6 +198,24 @@ class TestProcessScan:
         first, second = (call.kwargs["task_id"] for call in store.claim.call_args_list)
         assert len(first) == len(second) == 32
         assert first != second
+
+    def test_a_scan_this_task_still_holds_is_looked_at_again_at_its_deadline(
+        self, store, pipeline, notify
+    ):
+        """A redelivered copy of a message whose first delivery still runs, or
+        died: it never reads the scan while that claim lasts."""
+        store.claim.return_value = Held(seconds_left=42)
+
+        with (
+            patch.object(process_scan, "retry", side_effect=Retry()) as retry,
+            pytest.raises(Retry),
+        ):
+            _process()
+
+        retry.assert_called_once_with(countdown=43)
+        pipeline.assert_not_awaited()
+        store.commit.assert_not_called()
+        store.release.assert_not_called()
 
     def test_a_scan_that_is_not_waiting_is_left_alone(self, store, pipeline, notify):
         store.claim.return_value = None
@@ -433,13 +451,13 @@ def _notify(retries: int = 0) -> None:
 
 class TestNotifyScan:
     def test_a_ready_scan_names_its_merchant(self, store, push):
-        store.finished_scan.return_value = _finished("ready", _receipt())
+        store.claim_push.return_value = _finished("ready", _receipt())
         store.push_token.return_value = "ExponentPushToken[abc]"
 
         _notify()
 
-        store.finished_scan.assert_called_once_with(OWNER, SCAN_ID)
         store.push_token.assert_called_once_with(OWNER)
+        store.claim_push.assert_called_once_with(OWNER, SCAN_ID)
         token, message = push.call_args.args
         assert token == "ExponentPushToken[abc]"
         assert message.title == "Receipt ready"
@@ -450,9 +468,11 @@ class TestNotifyScan:
             "status": "ready",
         }
         store.forget_push_token.assert_not_called()
+        # Sent: the claim stays, so a duplicate message sends nothing.
+        store.release_push.assert_not_called()
 
     def test_an_unreadable_scan_names_the_capture_time(self, store, push):
-        store.finished_scan.return_value = _finished("unreadable")
+        store.claim_push.return_value = _finished("unreadable")
         store.push_token.return_value = "ExponentPushToken[abc]"
 
         _notify()
@@ -462,25 +482,28 @@ class TestNotifyScan:
             "Couldn’t read your receipt from 19:05. Tap to retake the photo."
         )
 
-    def test_a_scan_that_is_gone_or_unfinished_gets_no_push(self, store, push):
-        """The phone already picked it up (deleted), or it expired."""
-        store.finished_scan.return_value = None
+    def test_a_scan_that_is_gone_unfinished_or_already_pushed_gets_no_push(
+        self, store, push
+    ):
+        """The phone picked it up (deleted), it expired, or a duplicate message
+        (a redelivered copy) claimed its push first."""
+        store.push_token.return_value = "ExponentPushToken[abc]"
+        store.claim_push.return_value = None
 
         _notify()
 
-        store.push_token.assert_not_called()
         push.assert_not_called()
 
     def test_an_owner_without_a_token_gets_no_push(self, store, push):
-        store.finished_scan.return_value = _finished()
         store.push_token.return_value = None
 
         _notify()
 
+        store.claim_push.assert_not_called()
         push.assert_not_called()
 
     def test_a_token_expo_no_longer_knows_is_forgotten(self, store, push):
-        store.finished_scan.return_value = _finished()
+        store.claim_push.return_value = _finished()
         store.push_token.return_value = "ExponentPushToken[abc]"
         push.return_value = "device_not_registered"
 
@@ -489,7 +512,7 @@ class TestNotifyScan:
         store.forget_push_token.assert_called_once_with(OWNER, "ExponentPushToken[abc]")
 
     def test_a_rejected_push_is_not_retried(self, store, push):
-        store.finished_scan.return_value = _finished()
+        store.claim_push.return_value = _finished()
         store.push_token.return_value = "ExponentPushToken[abc]"
         push.return_value = "rejected"
 
@@ -498,12 +521,13 @@ class TestNotifyScan:
 
         retry.assert_not_called()
         store.forget_push_token.assert_not_called()
+        store.release_push.assert_not_called()
 
     @pytest.mark.parametrize(("retries", "countdown"), [(0, 30), (1, 120), (2, 300)])
     def test_a_temporary_failure_is_retried_within_the_visibility_timeout(
         self, store, push, retries, countdown, settings
     ):
-        store.finished_scan.return_value = _finished()
+        store.claim_push.return_value = _finished()
         store.push_token.return_value = "ExponentPushToken[abc]"
         error = PushTemporaryError("503")
         push.side_effect = error
@@ -514,6 +538,8 @@ class TestNotifyScan:
         ):
             _notify(retries=retries)
 
+        # Given back first, so the retry can claim it again.
+        store.release_push.assert_called_once_with(OWNER, SCAN_ID)
         retry.assert_called_once_with(countdown=countdown, exc=error)
         visibility = settings.CELERY_BROKER_TRANSPORT_OPTIONS["visibility_timeout"]
         assert countdown < visibility
@@ -521,10 +547,12 @@ class TestNotifyScan:
     @pytest.mark.parametrize(
         "error", [redis.ConnectionError("reset"), redis.TimeoutError("slow")]
     )
+    @pytest.mark.parametrize("step", ["push_token", "claim_push"])
     def test_a_redis_call_that_fails_is_retried_like_a_temporary_failure(
-        self, store, push, error
+        self, store, push, step, error
     ):
-        store.finished_scan.side_effect = error
+        store.push_token.return_value = "ExponentPushToken[abc]"
+        getattr(store, step).side_effect = error
 
         with (
             patch.object(notify_scan, "retry", side_effect=Retry()) as retry,
@@ -536,7 +564,7 @@ class TestNotifyScan:
         push.assert_not_called()
 
     def test_gives_up_after_three_retries(self, store, push, caplog):
-        store.finished_scan.return_value = _finished()
+        store.claim_push.return_value = _finished()
         store.push_token.return_value = "ExponentPushToken[abc]"
         push.side_effect = PushTemporaryError("503")
 

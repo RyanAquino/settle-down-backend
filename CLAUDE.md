@@ -91,7 +91,8 @@ The contract the app is built against is `openapi.json` plus the README's API re
   `WAITAOF` waits for the writes of the connection that sends it, and the `confirm` write after the publish puts the broker's message under it too.
   Every failure on the way (cap reached, Redis or broker down, 0 local fsyncs or a `WAITAOF` error) is `ScanUnavailableError`, a 503 with `Retry-After`; the phone retries with the same bytes, which is a replay (200), never a second scan.
 - **Fencing.** `claim` moves `queued` to `processing` with a fresh fence and a deadline (hard limit + 60 s); `commit` and `release` only apply while the fence matches, and `delete` replaces the hash with a tombstone, so a worker still reading a deleted scan loses.
-  A claim also takes back a scan past its deadline, or one whose message Celery redelivered (the same task ID) after its worker died.
+  A claim also takes back a scan past its deadline.
+  A message with the live claim's own task ID (a copy the visibility timeout put back while the first delivery still waited for a worker child, or a redelivery after its worker died) gets `scan_store.Held` and retries at the deadline, so a live claim is never taken.
 - **A failed scan store call never ends a task.** Celery acknowledges a task that raised, which would leave the scan stuck until the phone asks, with no push.
   `process_scan` retries its message on a dropped connection or a timeout (`redis.ConnectionError`, `redis.TimeoutError`) or the soft limit outside the read (`tasks.REDIS_RETRY_COUNTDOWN`), and `notify_scan` retries them like a temporary push failure; a `ResponseError` is a bug and still ends the task.
   A commit is first tried again within the run (`tasks.COMMIT_RETRY_PAUSES`), and `_COMMIT` stores `committed_fence` and acknowledges the same fence again, so a lost reply still queues the push.
@@ -103,7 +104,8 @@ The contract the app is built against is `openapi.json` plus the README's API re
 - **No periodic jobs.** `GET` and an upload replay re-queue a stuck scan (`queued` with no enqueue for `SCAN_REQUEUE_AFTER`, or `processing` past its deadline).
 - **Stored results outlive deploys.** A finished scan's receipt is stored as `OCRReceiptPostOut` JSON for `SCAN_RESULT_TTL` and validated again on every `GET` and replay (`api._scan_out`).
   A backward-incompatible `OCRReceiptPostOut` change (a new required field, a renamed or retyped one) turns every result stored before it into a `failed` scan, which the app uploads again under a new scan ID; deploy the worker before the web service, so new results already carry the change.
-- **The push** is its own task (`notify_scan`), so a push retry never reruns OCR; it checks the scan still exists, finished and was not deleted right before sending.
+- **The push** is its own task (`notify_scan`), so a push retry never reruns OCR; right before sending, `scan_store.claim_push` checks the scan still exists, finished and was not deleted, and claims its push (`HSETNX push_claimed_ms`), so a duplicate message sends nothing.
+  A temporary failure gives the claim back (`release_push`) for the retry; a worker that dies while sending loses that push.
   The copy is pure (`notifications.py`), uses the curly apostrophe (allowed in ruff's `allowed-confusables`), and tests pin every string.
 
 ### Celery (`settledown/celery.py`)
@@ -112,7 +114,8 @@ The contract the app is built against is `openapi.json` plus the README's API re
 - The broker is `REDIS_URL` with DB 2 (`redis_url_with_db`) unless `CELERY_BROKER_URL` is set.
 - `task_acks_late` + `task_reject_on_worker_lost` + `task_acks_on_timeout = False` redeliver a killed worker's scan.
   Don't set `task_acks_on_failure_or_timeout`: Celery 5.7 deprecates it with a `CPendingDeprecationWarning`, which fails the suite.
-- The broker's `visibility_timeout` (900 s) must stay above the hard time limit (300 s) and every retry countdown (push retries go up to 300 s), or a message runs twice.
+- The broker's `visibility_timeout` (900 s) must stay above the hard time limit (300 s) plus the longest countdown (a held claim looks again up to 361 s later), or every retry comes back twice; `test_celery.py` pins the relation.
+  An ETA retry still waits unacknowledged for a free worker child, so under load a copy can come back early anyway: the held claim and the push claim make it harmless, not the timeout.
 - **One event loop per worker process** (`tasks.worker_loop`, keyed by PID), never `asyncio.run` per task: the `lru_cache`d agent keeps an HTTP client bound to the first loop it ran on.
   When the soft time limit interrupts the loop itself, `worker_loop.run` cancels the scan before the error propagates.
 - On macOS, billiard spawns prefork children instead of forking them (Linux forks), so state set up in the parent before the pool starts is not inherited there.

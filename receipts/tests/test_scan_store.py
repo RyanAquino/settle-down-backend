@@ -21,6 +21,7 @@ from receipts.scan_store import (
     Accepted,
     Claim,
     FinishedScan,
+    Held,
     ScanConflictError,
     ScanDeletedError,
     ScanRecord,
@@ -274,11 +275,21 @@ class TestWorkerReplies:
         # Held for the hard time limit plus a minute.
         assert args == ["task-1", "fence-1", 360_000]
 
-    @pytest.mark.parametrize("reply", [[0, b"processing"], [0, None]])
+    @pytest.mark.parametrize("reply", [[0, b"processing"], [0, b"ready"], [0, None]])
     def test_a_scan_that_is_not_waiting(self, scripted, reply):
         scripted(reply)
 
         assert scan_store.claim(OWNER, SCAN_ID, task_id="t", fence="f") is None
+
+    @pytest.mark.parametrize(
+        ("ms_left", "seconds_left"), [(359_001, 360), (360_000, 360), (1, 1)]
+    )
+    def test_a_scan_this_task_already_holds(self, scripted, ms_left, seconds_left):
+        scripted([0, b"held", ms_left])
+
+        claim = scan_store.claim(OWNER, SCAN_ID, task_id="t", fence="f")
+
+        assert claim == Held(seconds_left=seconds_left)
 
     @pytest.mark.parametrize(("reply", "released"), [(1, True), (0, False)])
     def test_release(self, scripted, reply, released):
@@ -327,23 +338,31 @@ class TestWorkerReplies:
         ("reply", "finished"),
         [
             (
-                [b"ready", CAPTURED_AT.encode(), b"{}", 0],
+                [b"ready", CAPTURED_AT.encode(), b"{}"],
                 FinishedScan("ready", CAPTURED_AT, "{}"),
             ),
             (
-                [b"failed", CAPTURED_AT.encode(), None, 0],
+                [b"failed", CAPTURED_AT.encode(), None],
                 FinishedScan("failed", CAPTURED_AT, None),
             ),
-            ([b"queued", CAPTURED_AT.encode(), None, 1], None),
-            ([b"processing", CAPTURED_AT.encode(), None, 0], None),
-            ([b"deleted", None, None, 0], None),
-            ([None, None, None, 0], None),
+            # Unknown, deleted, still going, or its push already claimed.
+            (None, None),
         ],
     )
-    def test_finished_scan(self, scripted, reply, finished):
-        scripted(reply)
+    def test_claim_push(self, scripted, reply, finished):
+        client = scripted(reply)
 
-        assert scan_store.finished_scan(OWNER, SCAN_ID) == finished
+        assert scan_store.claim_push(OWNER, SCAN_ID) == finished
+        ((source, keys, args),) = client.calls
+        assert source is scan_store._CLAIM_PUSH
+        assert (keys, args) == ([STATE], [])
+
+    def test_release_push(self):
+        client = MagicMock()
+        with patch("receipts.scan_store.get_redis_connection", return_value=client):
+            scan_store.release_push(OWNER, SCAN_ID)
+
+        client.hdel.assert_called_once_with(STATE, "push_claimed_ms")
 
 
 class TestPushTokenCommands:
@@ -557,10 +576,33 @@ class TestFencingOnRedis:
     def test_an_unknown_scan_cannot_be_claimed(self, redis_db):
         assert _claim() is None
 
+    @override_settings(CELERY_TASK_TIME_LIMIT=300)
+    def test_a_redelivered_copy_never_takes_a_live_claim(self, redis_db):
+        """The same task ID: a copy the visibility timeout put back while the
+        first delivery still waited for a child or ran, or one whose worker
+        died. It looks again once the claim's deadline passes."""
+        _accept_real()
+        _claim(task_id="task-1", fence="fence-1")
+
+        copy = _claim(task_id="task-1", fence="fence-2")
+
+        assert isinstance(copy, Held)
+        # The hard time limit plus a minute, less the time this test took.
+        assert 355 <= copy.seconds_left <= 360
+        state = redis_db.hgetall(STATE)
+        assert (state[b"fence"], state[b"attempts"]) == (b"fence-1", b"1")
+        assert scan_store.commit(
+            OWNER, SCAN_ID, fence="fence-1", status="ready", receipt_json="{}"
+        )
+        # Looking again, the copy finds the scan finished.
+        assert _claim(task_id="task-1", fence="fence-3") is None
+
     def test_only_the_current_claim_commits(self, redis_db):
         _accept_real()
         _claim(task_id="task-1", fence="fence-1")
-        # The message is redelivered after its worker died: same task ID.
+        # The worker died and the claim's deadline passed: the redelivered
+        # message (the same task ID) takes the scan back.
+        redis_db.hset(STATE, "deadline_ms", 1)
         retaken = _claim(task_id="task-1", fence="fence-2")
         assert retaken is not None
         assert retaken.attempts == 2
@@ -651,7 +693,7 @@ class TestFencingOnRedis:
             _lookup_real()
         assert redis_db.exists(PHOTO) == 0
         assert _pending(redis_db) == (0, {})
-        assert scan_store.finished_scan(OWNER, SCAN_ID) is None
+        assert scan_store.claim_push(OWNER, SCAN_ID) is None
 
     def test_a_release_puts_the_scan_back_for_its_retry(self, redis_db):
         _accept_real()
@@ -739,6 +781,37 @@ class TestRequeueOnRedis:
         scan_store.delete(OWNER, SCAN_ID)
         with pytest.raises(ScanDeletedError):
             _confirm_real()
+
+
+@pytest.mark.redis
+class TestPushClaimOnRedis:
+    def test_a_finished_scan_gives_its_push_once(self, redis_db):
+        """A duplicate notify message (a redelivered copy) sends nothing."""
+        _accept_real()
+        _claim()
+        scan_store.commit(
+            OWNER, SCAN_ID, fence="fence-1", status="ready", receipt_json='{"a": 1}'
+        )
+        finished = FinishedScan("ready", CAPTURED_AT, '{"a": 1}')
+
+        assert scan_store.claim_push(OWNER, SCAN_ID) == finished
+        assert scan_store.claim_push(OWNER, SCAN_ID) is None
+
+        # A push Expo could not take yet is released for its retry.
+        scan_store.release_push(OWNER, SCAN_ID)
+        assert scan_store.claim_push(OWNER, SCAN_ID) == finished
+
+    def test_a_scan_still_going_unknown_or_deleted_gives_no_push(self, redis_db):
+        assert scan_store.claim_push(OWNER, SCAN_ID) is None
+        _accept_real()
+        assert scan_store.claim_push(OWNER, SCAN_ID) is None
+        _claim()
+        assert scan_store.claim_push(OWNER, SCAN_ID) is None
+        scan_store.delete(OWNER, SCAN_ID)
+        assert scan_store.claim_push(OWNER, SCAN_ID) is None
+
+        scan_store.release_push(OWNER, SCAN_ID)
+        assert redis_db.hgetall(STATE).keys() == {b"status", b"deleted_ms"}
 
 
 @pytest.mark.redis

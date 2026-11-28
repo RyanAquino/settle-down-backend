@@ -15,7 +15,10 @@ Outcomes:
   soft time limit) outlasted the retries, or something unexpected went wrong.
 
 A scan gets at most ``MAX_CLAIMS`` claims, counting the ones a dying worker
-lost, so a photo that keeps killing the worker cannot loop forever.
+lost, so a photo that keeps killing the worker cannot loop forever. A message
+whose own earlier delivery holds the scan (a copy the broker put back after
+the visibility timeout, or a redelivery after its worker died) waits for that
+claim's deadline before it looks again.
 
 Celery acknowledges a task that raised, so a scan store call that fails on a
 dropped connection or a timeout must not end the task: that would leave the
@@ -43,6 +46,7 @@ from receipts import scan_store
 from receipts.allocation import TranscriptionError
 from receipts.expo_push import PushTemporaryError, send_push
 from receipts.notifications import scan_result_message
+from receipts.scan_store import Held
 from receipts.services import scan_receipt
 
 logger = logging.getLogger(__name__)
@@ -144,10 +148,22 @@ def process_scan(self: Task[[str, str], None], owner: str, scan_id: str) -> None
 
 def _process_scan(task: Task[[str, str], None], owner: str, scan_id: str) -> None:
     fence = secrets.token_hex(16)
-    # A redelivered message keeps its task ID, which lets it take back the
-    # scan its dead worker held; a run without one never matches another.
+    # A redelivered message keeps its task ID, so it finds a scan its own
+    # earlier delivery holds; a run without one never matches another.
     task_id = task.request.id or secrets.token_hex(16)
     claim = scan_store.claim(owner, scan_id, task_id=task_id, fence=fence)
+    if isinstance(claim, Held):
+        # A copy the visibility timeout put back while the first delivery still
+        # waited or ran, or a redelivery after it died: look again once the
+        # claim has ended, never while it may still commit.
+        countdown = claim.seconds_left + 1
+        logger.info(
+            "Scan %s is held by an earlier delivery of this message; "
+            "looking again in %d s",
+            scan_id,
+            countdown,
+        )
+        raise task.retry(countdown=countdown)
     if claim is None:
         logger.info("Scan %s is not waiting to be read; nothing to do", scan_id)
         return
@@ -274,11 +290,16 @@ def notify_scan(self: Task[[str, str], None], owner: str, scan_id: str) -> None:
 
 
 def _send_scan_push(owner: str, scan_id: str) -> None:
-    record = scan_store.finished_scan(owner, scan_id)
-    if record is None:
-        return
+    """Send the push once: it is claimed first, so a duplicate message sends none.
+
+    A worker that dies while sending loses that push; the app still picks the
+    result up on launch and foreground.
+    """
     token = scan_store.push_token(owner)
     if token is None:
+        return
+    record = scan_store.claim_push(owner, scan_id)
+    if record is None:
         return
     shop: dict[str, Any] = {}
     if record.receipt_json is not None:
@@ -290,7 +311,11 @@ def _send_scan_push(owner: str, scan_id: str) -> None:
         en_shop_name=shop.get("en_shop_name"),
         jp_shop_name=shop.get("jp_shop_name"),
     )
-    delivery = send_push(token, message)
+    try:
+        delivery = send_push(token, message)
+    except PushTemporaryError:
+        scan_store.release_push(owner, scan_id)
+        raise
     if delivery == "device_not_registered":
         logger.info("The push token for scan %s is no longer valid", scan_id)
         scan_store.forget_push_token(owner, token)

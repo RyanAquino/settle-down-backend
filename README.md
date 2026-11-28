@@ -108,7 +108,7 @@ Steps 2 to 8 are one pipeline, `receipts.services.scan_receipt`, which backgroun
 ```
 
 The scan state in Redis is the source of truth, and a Celery message is only a hint to look at it.
-A worker that dies leaves its message to be redelivered, and the redelivered message takes the scan back.
+A worker that dies leaves its message to be redelivered, and the redelivered message takes the scan back once the claim's deadline (the hard time limit plus a minute) has passed; until then it never touches a claim that may still commit.
 A temporary failure (model provider, network, image hosting, the soft time limit) is retried twice, 15 and 60 seconds later; a scan gets at most three claims, then ends `failed`.
 A worker that cannot reach Redis to claim, release or commit a scan retries the message 30 seconds later instead of dropping it.
 A commit is first tried again within the run, and the scan store acknowledges the same fence committing twice, so a commit whose reply was lost still sends the push.
@@ -464,6 +464,7 @@ Forget the installation's push token: `204`, or `503` with `Retry-After`.
 
 When a scan finishes, a separate task posts one message to `https://exp.host/--/api/v2/push/send`, with `Authorization: Bearer <EXPO_ACCESS_TOKEN>` when that is set.
 It is sent only if the scan still exists, has finished and was not deleted, so a scan the app already picked up gets no push.
+The task claims the scan's push before sending it, so a duplicate message sends nothing; a worker that dies while sending loses that push, and the app still picks the result up on launch and foreground.
 A `DeviceNotRegistered` ticket forgets the token; network errors, `429`, `5xx` and `MessageRateExceeded` are retried up to 3 times (after 30, 120 and 300 seconds).
 
 ```json
@@ -715,7 +716,8 @@ Production runs on Railway, from the one image this repository builds:
   A full Redis refuses new uploads (`503`) but still lets workers finish scans and the app delete them, which frees memory; the broker on the same server, though, can neither publish nor deliver messages until it does.
 - **Optional:** `EXPO_ACCESS_TOKEN`, when Expo push security is enabled.
 
-The broker's visibility timeout (900 s) sits above the hard time limit (300 s) and every retry countdown, so a message is redelivered only when its worker is gone.
+The broker's visibility timeout (900 s) sits above the hard time limit (300 s) plus the longest retry countdown, so a message normally comes back only when its worker is gone.
+It can still come back while its first delivery waits unacknowledged for a free worker child, for example when many retries fall due at once; the copy then finds the scan held by that delivery and looks again at the claim's deadline, and a push is claimed before it is sent, so neither runs twice.
 
 ## Project Structure
 

@@ -214,7 +214,10 @@ CELERY_TASK_IGNORE_RESULT = True
 CELERY_TASK_SOFT_TIME_LIMIT = 240
 CELERY_TASK_TIME_LIMIT = 300
 # An unacknowledged message comes back after this many seconds, so it sits
-# above the hard time limit and every retry countdown.
+# above the hard time limit plus the longest retry countdown. An ETA retry
+# also waits unacknowledged for a free worker child, so under load a copy can
+# still come back while its first delivery waits or runs; the scan store makes
+# that harmless (a held claim, a claimed push), not this timeout.
 CELERY_BROKER_TRANSPORT_OPTIONS = {"visibility_timeout": 900}
 
 # Photos accepted but not yet read are kept in Redis; past this many bytes in
