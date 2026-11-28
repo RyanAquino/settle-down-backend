@@ -559,10 +559,48 @@ class TestFencingOnRedis:
         assert _pending(redis_db) == (0, {})
         assert (
             scan_store.commit(
-                OWNER, SCAN_ID, fence="fence-2", status="failed", receipt_json=None
+                OWNER, SCAN_ID, fence="fence-1", status="failed", receipt_json=None
             )
             is False
         )
+
+    def test_a_commit_tried_again_is_acknowledged_and_changes_nothing(self, redis_db):
+        """Its first reply was lost: the worker still queues the push."""
+        _accept_real()
+        _claim(task_id="task-1", fence="fence-1")
+        assert scan_store.commit(
+            OWNER, SCAN_ID, fence="fence-1", status="ready", receipt_json='{"a": 1}'
+        )
+
+        again = scan_store.commit(
+            OWNER, SCAN_ID, fence="fence-1", status="ready", receipt_json='{"a": 1}'
+        )
+
+        assert again is True
+        assert _lookup_real() == (
+            ScanRecord("ready", CAPTURED_AT, '{"a": 1}'),
+            False,
+        )
+        assert _pending(redis_db) == (0, {})
+
+    def test_a_commit_tried_again_after_the_phone_deleted_the_scan_loses(
+        self, redis_db
+    ):
+        _accept_real()
+        _claim(task_id="task-1", fence="fence-1")
+        assert scan_store.commit(
+            OWNER, SCAN_ID, fence="fence-1", status="ready", receipt_json="{}"
+        )
+        scan_store.delete(OWNER, SCAN_ID)
+
+        assert (
+            scan_store.commit(
+                OWNER, SCAN_ID, fence="fence-1", status="ready", receipt_json="{}"
+            )
+            is False
+        )
+        with pytest.raises(ScanDeletedError):
+            _lookup_real()
 
     @override_settings(SCAN_RESULT_TTL=60)
     def test_a_result_lives_for_the_result_ttl_from_its_commit(self, redis_db):

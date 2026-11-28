@@ -91,6 +91,9 @@ The contract the app is built against is `openapi.json` plus the README's API re
   Every failure on the way (cap reached, Redis or broker down, 0 local fsyncs or a `WAITAOF` error) is `ScanUnavailableError`, a 503 with `Retry-After`; the phone retries with the same bytes, which is a replay (200), never a second scan.
 - **Fencing.** `claim` moves `queued` to `processing` with a fresh fence and a deadline (hard limit + 60 s); `commit` and `release` only apply while the fence matches, and `delete` replaces the hash with a tombstone, so a worker still reading a deleted scan loses.
   A claim also takes back a scan past its deadline, or one whose message Celery redelivered (the same task ID) after its worker died.
+- **A failed scan store call never ends a task.** Celery acknowledges a task that raised, which would leave the scan stuck until the phone asks, with no push.
+  `process_scan` retries its message on a dropped connection or a timeout (`redis.ConnectionError`, `redis.TimeoutError`) or the soft limit outside the read (`tasks.REDIS_RETRY_COUNTDOWN`), and `notify_scan` retries them like a temporary push failure; a `ResponseError` is a bug and still ends the task.
+  A commit is first tried again within the run (`tasks.COMMIT_RETRY_PAUSES`), and `_COMMIT` stores `committed_fence` and acknowledges the same fence again, so a lost reply still queues the push.
 - **At most 3 claims** (`tasks.MAX_CLAIMS`), counting the ones killed workers lost; a temporary failure (`tasks.classify`) releases the scan and retries after 15 s, then 60 s.
   `unreadable` is a model run with no usable transcription (`UnexpectedModelBehavior`); anything unexpected, or a non-retryable provider 4xx, is `failed` at once.
 - **Only `accept` is refused when Redis is out of memory.** Every other script declares `#!lua flags=allow-oom` (`scan_store._ALLOW_OOM`): they write a few small fields, and ending a scan is what frees its photo, so a full Redis can still drain.

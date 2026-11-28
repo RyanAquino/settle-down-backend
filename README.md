@@ -110,6 +110,8 @@ Steps 2 to 8 are one pipeline, `receipts.services.scan_receipt`, which backgroun
 The scan state in Redis is the source of truth, and a Celery message is only a hint to look at it.
 A worker that dies leaves its message to be redelivered, and the redelivered message takes the scan back.
 A temporary failure (model provider, network, image hosting, the soft time limit) is retried twice, 15 and 60 seconds later; a scan gets at most three claims, then ends `failed`.
+A worker that cannot reach Redis to claim, release or commit a scan retries the message 30 seconds later instead of dropping it.
+A commit is first tried again within the run, and the scan store acknowledges the same fence committing twice, so a commit whose reply was lost still sends the push.
 There are no periodic jobs: a status check or an upload replay queues a stuck scan again (one `queued` for 10 minutes, or `processing` past its deadline).
 
 ## Tech Stack

@@ -16,6 +16,12 @@ Outcomes:
 
 A scan gets at most ``MAX_CLAIMS`` claims, counting the ones a dying worker
 lost, so a photo that keeps killing the worker cannot loop forever.
+
+Celery acknowledges a task that raised, so a scan store call that fails on a
+dropped connection or a timeout must not end the task: that would leave the
+scan stuck until the phone asks about it, with no push. The message is
+retried instead, and the next run finds in the scan store what is left to do.
+A commit is first tried again within the run, so the outcome is not lost.
 """
 
 import asyncio
@@ -24,9 +30,11 @@ import json
 import logging
 import os
 import secrets
+import time
 from collections.abc import Coroutine
 from typing import Any, Literal
 
+import redis
 from celery import Task, shared_task
 from celery.exceptions import OperationalError, SoftTimeLimitExceeded
 from pydantic_ai import ModelAPIError, ModelHTTPError, UnexpectedModelBehavior
@@ -44,6 +52,16 @@ MAX_CLAIMS = 3
 RETRY_COUNTDOWNS = (15, 60)
 # Seconds before each push retry; all below the broker's visibility timeout.
 PUSH_RETRY_COUNTDOWNS = (30, 120, 300)
+# Seconds before a scan whose scan store call failed is looked at again.
+REDIS_RETRY_COUNTDOWN = 30
+# Seconds between the tries of a commit whose call failed, within one run.
+COMMIT_RETRY_PAUSES = (0.5, 2.0)
+# A scan store call that may work when tried again: a dropped connection or a
+# timeout (a ``ResponseError`` is a bug, and ends the task).
+_REDIS_UNREACHABLE = (redis.ConnectionError, redis.TimeoutError)
+# What ends a run early outside the read itself: a scan store call that failed,
+# or the soft time limit striking just after the read.
+_INTERRUPTED = (*_REDIS_UNREACHABLE, SoftTimeLimitExceeded)
 
 Outcome = Literal["temporary", "unreadable", "failed"]
 
@@ -112,10 +130,23 @@ def classify(error: Exception) -> Outcome:
 @shared_task(bind=True, name="receipts.process_scan", max_retries=None)
 def process_scan(self: Task[[str, str], None], owner: str, scan_id: str) -> None:
     """Read one accepted scan's photo and record what came of it."""
+    try:
+        _process_scan(self, owner, scan_id)
+    except _INTERRUPTED as error:
+        logger.warning(
+            "Scan %s was interrupted outside the read; trying again in %d s",
+            scan_id,
+            REDIS_RETRY_COUNTDOWN,
+            exc_info=True,
+        )
+        raise self.retry(countdown=REDIS_RETRY_COUNTDOWN, exc=error) from error
+
+
+def _process_scan(task: Task[[str, str], None], owner: str, scan_id: str) -> None:
     fence = secrets.token_hex(16)
     # A redelivered message keeps its task ID, which lets it take back the
     # scan its dead worker held; a run without one never matches another.
-    task_id = self.request.id or secrets.token_hex(16)
+    task_id = task.request.id or secrets.token_hex(16)
     claim = scan_store.claim(owner, scan_id, task_id=task_id, fence=fence)
     if claim is None:
         logger.info("Scan %s is not waiting to be read; nothing to do", scan_id)
@@ -145,7 +176,7 @@ def process_scan(self: Task[[str, str], None], owner: str, scan_id: str) -> None
                 exc_info=True,
             )
             if scan_store.release(owner, scan_id, fence=fence):
-                raise self.retry(
+                raise task.retry(
                     countdown=RETRY_COUNTDOWNS[claim.attempts - 1], exc=error
                 ) from error
             return
@@ -173,9 +204,7 @@ def _finish(
     receipt_json: str | None,
 ) -> None:
     """Commit the outcome, then queue its push, unless the claim was lost."""
-    if not scan_store.commit(
-        owner, scan_id, fence=fence, status=status, receipt_json=receipt_json
-    ):
+    if not _commit(owner, scan_id, fence, status, receipt_json):
         logger.info(
             "Scan %s was deleted or claimed again; dropping its %s outcome",
             scan_id,
@@ -188,14 +217,63 @@ def _finish(
         logger.exception("Could not queue the push for scan %s", scan_id)
 
 
+def _commit(
+    owner: str,
+    scan_id: str,
+    fence: str,
+    status: scan_store.FinishedStatus,
+    receipt_json: str | None,
+) -> bool:
+    """``scan_store.commit``, tried again within the run when its call fails.
+
+    The scan store acknowledges the same fence committing again, so a try whose
+    reply was lost still reports the outcome as recorded. When every try fails,
+    the error ends the run and the message is retried; the scan is then read
+    again, since this run's outcome is gone.
+    """
+    for pause in COMMIT_RETRY_PAUSES:
+        try:
+            return scan_store.commit(
+                owner, scan_id, fence=fence, status=status, receipt_json=receipt_json
+            )
+        except _REDIS_UNREACHABLE:
+            logger.warning(
+                "Could not commit scan %s; trying again in %.1f s",
+                scan_id,
+                pause,
+                exc_info=True,
+            )
+            time.sleep(pause)
+    return scan_store.commit(
+        owner, scan_id, fence=fence, status=status, receipt_json=receipt_json
+    )
+
+
 @shared_task(
     bind=True, name="receipts.notify_scan", max_retries=len(PUSH_RETRY_COUNTDOWNS)
 )
 def notify_scan(self: Task[[str, str], None], owner: str, scan_id: str) -> None:
     """Tell the owner's phone that a scan finished, if it still wants to know.
 
-    A scan the phone already picked up was deleted, so it gets no push.
+    A scan the phone already picked up was deleted, so it gets no push. A push
+    Expo could not take yet, or a scan store call that failed, is retried.
     """
+    try:
+        _send_scan_push(owner, scan_id)
+    except (PushTemporaryError, *_REDIS_UNREACHABLE) as error:
+        if self.request.retries < len(PUSH_RETRY_COUNTDOWNS):
+            logger.warning(
+                "The push for scan %s could not be sent yet; trying again",
+                scan_id,
+                exc_info=True,
+            )
+            raise self.retry(
+                countdown=PUSH_RETRY_COUNTDOWNS[self.request.retries], exc=error
+            ) from error
+        logger.exception("Gave up sending the push for scan %s", scan_id)
+
+
+def _send_scan_push(owner: str, scan_id: str) -> None:
     record = scan_store.finished_scan(owner, scan_id)
     if record is None:
         return
@@ -212,20 +290,7 @@ def notify_scan(self: Task[[str, str], None], owner: str, scan_id: str) -> None:
         en_shop_name=shop.get("en_shop_name"),
         jp_shop_name=shop.get("jp_shop_name"),
     )
-    try:
-        delivery = send_push(token, message)
-    except PushTemporaryError as error:
-        if self.request.retries < len(PUSH_RETRY_COUNTDOWNS):
-            logger.warning(
-                "The push for scan %s could not be sent yet; trying again",
-                scan_id,
-                exc_info=True,
-            )
-            raise self.retry(
-                countdown=PUSH_RETRY_COUNTDOWNS[self.request.retries], exc=error
-            ) from error
-        logger.exception("Gave up sending the push for scan %s", scan_id)
-        return
+    delivery = send_push(token, message)
     if delivery == "device_not_registered":
         logger.info("The push token for scan %s is no longer valid", scan_id)
         scan_store.forget_push_token(owner, token)

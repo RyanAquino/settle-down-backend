@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from unittest.mock import AsyncMock, patch
 
 import pytest
+import redis
 import requests
 from billiard.exceptions import SoftTimeLimitExceeded
 from celery.exceptions import OperationalError, Retry
@@ -324,6 +325,80 @@ class TestProcessScan:
         store.commit.assert_called_once()
         notify.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "error", [redis.ConnectionError("reset"), redis.TimeoutError("slow")]
+    )
+    @pytest.mark.parametrize("step", ["claim", "release", "commit"])
+    def test_a_redis_call_that_fails_retries_the_message_instead_of_ending_it(
+        self, store, pipeline, notify, step, error, caplog
+    ):
+        """Celery acknowledges a task that raised, which would strand the scan."""
+        if step == "release":
+            pipeline.side_effect = ModelHTTPError(503, "model")
+        getattr(store, step).side_effect = error
+
+        with (
+            patch.object(process_scan, "retry", side_effect=Retry()) as retry,
+            patch("receipts.tasks.time.sleep") as sleep,
+            caplog.at_level(logging.WARNING, logger="receipts.tasks"),
+            pytest.raises(Retry),
+        ):
+            _process()
+
+        retry.assert_called_once_with(countdown=tasks.REDIS_RETRY_COUNTDOWN, exc=error)
+        notify.assert_not_called()
+        assert caplog.records[-1].getMessage() == (
+            f"Scan {SCAN_ID} was interrupted outside the read; trying again in 30 s"
+        )
+        if step == "commit":
+            # The outcome is kept while the commit is tried again in this run.
+            assert store.commit.call_count == len(tasks.COMMIT_RETRY_PAUSES) + 1
+            assert [c.args for c in sleep.call_args_list] == [
+                (pause,) for pause in tasks.COMMIT_RETRY_PAUSES
+            ]
+            pipeline.assert_awaited_once()
+
+    def test_a_commit_that_fails_once_is_tried_again_with_the_same_fence(
+        self, store, pipeline, notify
+    ):
+        store.commit.side_effect = [redis.TimeoutError("slow"), True]
+
+        with patch("receipts.tasks.time.sleep") as sleep:
+            _process()
+
+        first, second = store.commit.call_args_list
+        assert first == second
+        sleep.assert_called_once_with(tasks.COMMIT_RETRY_PAUSES[0])
+        notify.assert_called_once_with(OWNER, SCAN_ID)
+
+    def test_the_soft_time_limit_outside_the_read_retries_the_message(
+        self, store, pipeline, notify
+    ):
+        error = SoftTimeLimitExceeded()
+        store.commit.side_effect = error
+
+        with (
+            patch.object(process_scan, "retry", side_effect=Retry()) as retry,
+            pytest.raises(Retry),
+        ):
+            _process()
+
+        retry.assert_called_once_with(countdown=tasks.REDIS_RETRY_COUNTDOWN, exc=error)
+        store.commit.assert_called_once()
+
+    def test_a_redis_error_that_is_not_transient_ends_the_task(
+        self, store, pipeline, notify
+    ):
+        store.claim.side_effect = redis.ResponseError("WRONGTYPE")
+
+        with (
+            patch.object(process_scan, "retry") as retry,
+            pytest.raises(redis.ResponseError),
+        ):
+            _process()
+
+        retry.assert_not_called()
+
     def test_a_push_that_cannot_be_queued_is_logged(
         self, store, pipeline, notify, caplog
     ):
@@ -442,6 +517,23 @@ class TestNotifyScan:
         retry.assert_called_once_with(countdown=countdown, exc=error)
         visibility = settings.CELERY_BROKER_TRANSPORT_OPTIONS["visibility_timeout"]
         assert countdown < visibility
+
+    @pytest.mark.parametrize(
+        "error", [redis.ConnectionError("reset"), redis.TimeoutError("slow")]
+    )
+    def test_a_redis_call_that_fails_is_retried_like_a_temporary_failure(
+        self, store, push, error
+    ):
+        store.finished_scan.side_effect = error
+
+        with (
+            patch.object(notify_scan, "retry", side_effect=Retry()) as retry,
+            pytest.raises(Retry),
+        ):
+            _notify(retries=1)
+
+        retry.assert_called_once_with(countdown=120, exc=error)
+        push.assert_not_called()
 
     def test_gives_up_after_three_retries(self, store, push, caplog):
         store.finished_scan.return_value = _finished()

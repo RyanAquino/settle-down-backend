@@ -19,7 +19,9 @@ compare clocks.
   or whose message Celery redelivered after the worker running it died (the
   same task ID). Every claim counts.
 - ``commit`` records the outcome only while the fence still matches and the
-  scan was not deleted, and drops the photo and its pending bytes.
+  scan was not deleted, and drops the photo and its pending bytes. The same
+  fence committing again is acknowledged and changes nothing, so a commit
+  whose reply was lost can be tried again.
 - ``release`` gives a claimed scan back to the queue for a retry.
 - ``delete`` leaves a tombstone for ``SCAN_RESULT_TTL``, whether or not the
   scan existed, so a late upload of a discarded scan stays refused.
@@ -261,13 +263,18 @@ return 1
 
 # KEYS: state, photo, pending total, pending sizes, pending expiry.
 # ARGV: member, fence, status, result ('' for none), ttl_ms.
-# Returns 1 when the outcome was recorded.
+# Returns 1 when the outcome was recorded, now or by an earlier call with the
+# same fence (a commit tried again after its reply was lost).
 _COMMIT = _ALLOW_OOM + _LUA_HELPERS + """
-local f = redis.call('HMGET', KEYS[1], 'status', 'fence')
+local f = redis.call('HMGET', KEYS[1], 'status', 'fence', 'committed_fence')
+if f[3] == ARGV[2] then
+  return 1
+end
 if f[1] ~= 'processing' or f[2] ~= ARGV[2] then
   return 0
 end
-redis.call('HSET', KEYS[1], 'status', ARGV[3], 'finished_ms', now())
+redis.call('HSET', KEYS[1], 'status', ARGV[3], 'finished_ms', now(),
+  'committed_fence', ARGV[2])
 if ARGV[4] ~= '' then
   redis.call('HSET', KEYS[1], 'result', ARGV[4])
 end
@@ -495,7 +502,11 @@ def commit(
     status: FinishedStatus,
     receipt_json: str | None,
 ) -> bool:
-    """Record a scan's outcome; False when the claim was lost or it was deleted."""
+    """Record a scan's outcome; False when the claim was lost or it was deleted.
+
+    True again for the same fence once it committed, so a caller that lost the
+    reply can try again and still learn the outcome was recorded.
+    """
     return (
         _run(
             _connection(),
