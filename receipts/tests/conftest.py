@@ -11,7 +11,8 @@ Redis (the fixture refuses database 0 and any database the app's own
         redis:8 redis-server --appendonly yes
 
 When no Redis answers there, the tests skip with the reason; with
-``REQUIRE_REDIS=1`` (as in CI) they fail instead.
+``REQUIRE_REDIS=1`` (as in CI) they fail instead. A test that uploads a scan
+(or calls ``WAITAOF``) uses ``aof_redis`` and also needs ``appendonly yes``.
 """
 
 import asyncio
@@ -125,7 +126,11 @@ def redis_db(request: pytest.FixtureRequest) -> Iterator[redis.Redis]:
 
 @pytest.fixture
 def aof_redis(redis_db: redis.Redis) -> redis.Redis:
-    """The test database, on a Redis that writes an append-only file."""
+    """The test database, on a Redis that writes an append-only file.
+
+    Every test that uploads a scan needs it, since an upload is refused on a
+    Redis that cannot confirm its writes on disk; the others run without it.
+    """
     if redis_db.config_get("appendonly").get("appendonly") != "yes":
         _unusable(f"the Redis at {REDIS_TEST_URL} runs without appendonly yes")
     return redis_db

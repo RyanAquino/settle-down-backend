@@ -537,8 +537,11 @@ def _run_worker(owner=OWNER, scan_id=SCAN_ID, task_id="task-1"):
 @pytest.mark.redis
 @pytest.mark.usefixtures("worker_loop")
 class TestOnRedis:
+    """Every test that uploads a scan needs ``aof_redis``: an upload is refused
+    on a Redis that cannot confirm its writes on disk."""
+
     def test_a_scan_from_upload_to_pickup(
-        self, client, redis_db, published, model_and_hosts
+        self, client, aof_redis, published, model_and_hosts
     ):
         accepted = _put(client)
         assert accepted.status_code == 202
@@ -575,10 +578,10 @@ class TestOnRedis:
         assert client.delete(SCAN_URL, **_headers()).status_code == 204
         assert client.get(SCAN_URL, **_headers()).status_code == 410
         assert _put(client).status_code == 410
-        assert redis_db.exists(f"scan:{OWNER}:{SCAN_ID}:photo") == 0
+        assert aof_redis.exists(f"scan:{OWNER}:{SCAN_ID}:photo") == 0
 
     def test_another_installation_cannot_see_the_scan(
-        self, client, redis_db, published
+        self, client, aof_redis, published
     ):
         assert _put(client).status_code == 202
 
@@ -591,7 +594,7 @@ class TestOnRedis:
         assert client.get(SCAN_URL, **_headers()).status_code == 404
 
     def test_a_scan_deleted_while_it_is_read_is_never_finished(
-        self, client, redis_db, published, model_and_hosts
+        self, client, aof_redis, published, model_and_hosts
     ):
         assert _put(client).status_code == 202
 
@@ -606,12 +609,12 @@ class TestOnRedis:
         assert client.get(SCAN_URL, **_headers()).status_code == 410
 
     def test_a_stuck_scan_is_queued_again_by_a_status_check(
-        self, client, redis_db, published
+        self, client, aof_redis, published
     ):
         assert _put(client).status_code == 202
         assert scan_store.claim(OWNER, SCAN_ID, task_id="dead", fence="f")
         # Its worker died and the message was lost: the deadline passes.
-        redis_db.hset(f"scan:{OWNER}:{SCAN_ID}", "deadline_ms", 1)
+        aof_redis.hset(f"scan:{OWNER}:{SCAN_ID}", "deadline_ms", 1)
 
         response = client.get(SCAN_URL, **_headers())
 
@@ -619,7 +622,7 @@ class TestOnRedis:
         assert published.call_count == 2
 
     @override_settings(SCAN_PENDING_BYTES_MAX=15)
-    def test_a_full_store_asks_the_phone_to_wait(self, client, redis_db, published):
+    def test_a_full_store_asks_the_phone_to_wait(self, client, aof_redis, published):
         assert _put(client).status_code == 202
 
         other = f"/api/v1/receipts/scans/{uuid.uuid4()}"

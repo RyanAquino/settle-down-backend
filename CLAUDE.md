@@ -224,7 +224,7 @@ The mocked members endpoint returns exactly **Member 1 and Member 2** (`GROUP_ME
 
 - **Tests marked `redis`** (`test_scan_store.py`, `test_scan_api.py`) use the `redis_db` fixture (`receipts/tests/conftest.py`): a real Redis at `REDIS_TEST_URL` (default `redis://127.0.0.1:6380/15`), flushed before and after each test, also installed as the cache the scan store runs on.
   They skip with the reason when no Redis answers, and fail instead with `REQUIRE_REDIS=1` (CI); the fixture refuses database 0 and the app's own cache and broker databases, comparing servers by their `run_id` rather than URLs by text, so `127.0.0.1` for `localhost` or a `?db=` option cannot slip past it (`test_redis_guard.py`).
-  The `aof_redis` fixture also needs `appendonly yes`.
+  The `aof_redis` fixture also needs `appendonly yes`; every test that uploads a scan (or calls `WAITAOF`) uses it, since an upload is refused on a Redis without AOF, and the others run without it.
   Coverage reaches 100% without them: `scan_store.py`'s Python side has mocked tests too.
 - `receipts/tests/conftest.py` also fails any receipts test that would publish a real Celery message (the broker is the developer's own Redis); a test that queues a task patches `receipts.scan_jobs._publish` or the task's `delay`.
 - `test_tasks.py` runs the tasks through `.run` with a pushed request and `retry` patched, and the `worker_loop` fixture gives each test its own loop, closed afterwards (an unclosed loop is a `ResourceWarning`, which fails the suite).
