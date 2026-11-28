@@ -738,7 +738,7 @@ settledown/
 │   ├── celery.py               # The Celery app the scan worker runs (`celery -A settledown`)
 │   ├── middleware.py           # Parses a PUT's form or multipart body when a route reads it
 │   ├── urls.py                 # /api/ -> NinjaAPI
-│   ├── asgi.py                 # ASGI entrypoint (settledown.asgi:application)
+│   ├── asgi.py                 # ASGI entrypoint (settledown.asgi:application): Django, plus the lifespan protocol
 │   └── tests/                  # Bearer auth, OpenAPI snapshot, entrypoints
 ├── receipts/                   # App: /api/v1/receipts/
 │   ├── api.py                  # Router (routes only): /receipt-items/, /allocations/, /scans/{scan_id}, /push-token

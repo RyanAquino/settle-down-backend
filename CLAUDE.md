@@ -201,6 +201,8 @@ A new module is unchecked until it is listed in its app's layers; a new pure mod
   A multipart body that cannot be parsed is a 400 (`settledown/api.py`'s `MultiPartParserError` handler).
 - **The cache's socket timeouts (5 s) must stay above `SCAN_WAITAOF_TIMEOUT_MS`**, which Redis spends before it replies; a test pins it.
 - **The broker has its own socket timeouts** (`socket_connect_timeout` and `socket_timeout`, 5 s, in `CELERY_BROKER_TRANSPORT_OPTIONS`): kombu's default is none, so a publish to a broker that drops packets or stops answering held an upload request for minutes or for good; the read timeout must stay above kombu's 1 s BRPOP timeout.
+- **`settledown.asgi.application` answers the ASGI lifespan protocol itself** and passes every other scope to Django, which refuses lifespan; without it Hypercorn logs "ASGI Framework Lifespan error" at every start.
+  Nothing runs at startup or shutdown, so the wrapper only acknowledges both.
 - **Celery has no inline types:** `celery-types` (dev) provides them, and its `push_request` stub wrongly types the request fields as the task's parameters, so tests push requests through an untyped helper.
 
 ## Testing
