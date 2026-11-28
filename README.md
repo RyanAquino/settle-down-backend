@@ -706,8 +706,11 @@ Production runs on Railway, from the one image this repository builds:
 - **Web service:** the image's default command, Hypercorn.
 - **Worker service:** the same image, started with `uv run --no-sync celery -A settledown worker --pool prefork --concurrency 2`, with the same variables as the web service.
   Each prefork child runs one long-lived event loop for its scans.
-- **Redis:** 7.2 or later (`WAITAOF`), with `appendonly yes`, `appendfsync everysec`, `maxmemory-policy noeviction` and a volume, so an accepted scan survives a restart and a full Redis refuses uploads (`503`) instead of evicting scans.
+- **Redis:** 7.2 or later (`WAITAOF`), with `appendonly yes`, `appendfsync everysec`, `maxmemory-policy noeviction` and a volume, so an accepted scan survives a restart and is never evicted.
   The broker uses database 2 of the same Redis unless `CELERY_BROKER_URL` says otherwise.
+  `SCAN_PENDING_BYTES_MAX` is the admission control for photos, not `maxmemory`: without a `maxmemory` (the default), `noeviction` changes nothing.
+  If you set one, keep it well above `SCAN_PENDING_BYTES_MAX` plus the cache, the broker and 7 days of results.
+  A full Redis refuses new uploads (`503`) but still lets workers finish scans and the app delete them, which frees memory; the broker on the same server, though, can neither publish nor deliver messages until it does.
 - **Optional:** `EXPO_ACCESS_TOKEN`, when Expo push security is enabled.
 
 The broker's visibility timeout (900 s) sits above the hard time limit (300 s) and every retry countdown, so a message is redelivered only when its worker is gone.

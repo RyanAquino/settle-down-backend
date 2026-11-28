@@ -110,6 +110,14 @@ class Claim:
     captured_at: str
 
 
+# Every script but ``accept`` runs even when Redis is out of memory
+# (``maxmemory`` reached under ``noeviction``): they write a few small fields,
+# and ending a scan is what frees its photo. Without the flag Redis refuses the
+# whole script, so a full Redis could not end the scans that would empty it.
+# ``accept`` keeps the default and is refused, which makes it, with the
+# pending-bytes cap, the one place a full Redis turns uploads away.
+_ALLOW_OOM = "#!lua flags=allow-oom\n"
+
 # Shared by the scripts below. ``now()`` is Redis's clock in milliseconds.
 _LUA_HELPERS = """
 local function now()
@@ -196,7 +204,7 @@ return {r[1], r[2], r[3], again}
 
 # KEYS: state. ARGV: '1' when a message for the scan was just published.
 # Returns {status, captured_at, result}.
-_CONFIRM = "#!lua\n" + _LUA_HELPERS + """
+_CONFIRM = _ALLOW_OOM + _LUA_HELPERS + """
 local status = redis.call('HGET', KEYS[1], 'status')
 if not status or status == 'deleted' then
   return {status, false, false}
@@ -224,7 +232,7 @@ return record(KEYS[1])
 # KEYS: state, photo. ARGV: task_id, fence, hold_ms.
 # Returns {0, status} when the scan is not waiting to be read, else
 # {1, attempts, photo, filename, captured_at}.
-_CLAIM = "#!lua\n" + _LUA_HELPERS + """
+_CLAIM = _ALLOW_OOM + _LUA_HELPERS + """
 local f = redis.call('HMGET', KEYS[1], 'status', 'deadline_ms', 'task_id')
 local at = now()
 local free = f[1] == 'queued' or (f[1] == 'processing' and (
@@ -241,7 +249,7 @@ return {1, attempts, photo, meta[1], meta[2]}
 """
 
 # KEYS: state. ARGV: fence. Returns 1 when the scan went back to the queue.
-_RELEASE = "#!lua\n" + _LUA_HELPERS + """
+_RELEASE = _ALLOW_OOM + _LUA_HELPERS + """
 local f = redis.call('HMGET', KEYS[1], 'status', 'fence')
 if f[1] ~= 'processing' or f[2] ~= ARGV[1] then
   return 0
@@ -254,7 +262,7 @@ return 1
 # KEYS: state, photo, pending total, pending sizes, pending expiry.
 # ARGV: member, fence, status, result ('' for none), ttl_ms.
 # Returns 1 when the outcome was recorded.
-_COMMIT = "#!lua\n" + _LUA_HELPERS + """
+_COMMIT = _ALLOW_OOM + _LUA_HELPERS + """
 local f = redis.call('HMGET', KEYS[1], 'status', 'fence')
 if f[1] ~= 'processing' or f[2] ~= ARGV[2] then
   return 0
@@ -272,7 +280,7 @@ return 1
 
 # KEYS: state, photo, pending total, pending sizes, pending expiry.
 # ARGV: member, ttl_ms.
-_DELETE = "#!lua\n" + _LUA_HELPERS + """
+_DELETE = _ALLOW_OOM + _LUA_HELPERS + """
 redis.call('DEL', KEYS[1], KEYS[2])
 release_pending(KEYS[3], KEYS[4], KEYS[5], ARGV[1])
 redis.call('HSET', KEYS[1], 'status', 'deleted', 'deleted_ms', now())
@@ -281,7 +289,7 @@ return 1
 """
 
 # KEYS: push token. ARGV: token. Deletes the token only if it is still this one.
-_DELETE_IF_UNCHANGED = """#!lua
+_DELETE_IF_UNCHANGED = _ALLOW_OOM + """
 if redis.call('GET', KEYS[1]) == ARGV[1] then
   return redis.call('DEL', KEYS[1])
 end

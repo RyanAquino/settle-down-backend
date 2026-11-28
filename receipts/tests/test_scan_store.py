@@ -7,10 +7,12 @@ lazy requeueing and ``WAITAOF`` (see ``conftest.py`` for the Redis they need).
 """
 
 import time
+from contextlib import contextmanager
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+import redis
 from django.test import override_settings
 
 from receipts import scan_store
@@ -710,4 +712,62 @@ class TestDeleteAndTokensOnRedis:
 
         scan_store.forget_push_token(OWNER)
 
+        assert scan_store.push_token(OWNER) is None
+
+
+@contextmanager
+def _out_of_memory(redis_db):
+    """The test Redis full: ``noeviction``, and ``maxmemory`` below what it uses.
+
+    It changes the whole test server for the block, and loads every script
+    again under it, as a Redis that just restarted would.
+    """
+    before = redis_db.config_get("maxmemory", "maxmemory-policy")
+    # The policy first, so a maxmemory below the usage never evicts anything.
+    redis_db.config_set("maxmemory-policy", "noeviction")
+    redis_db.config_set("maxmemory", 1)
+    redis_db.script_flush()
+    try:
+        yield
+    finally:
+        redis_db.config_set("maxmemory", before["maxmemory"])
+        redis_db.config_set("maxmemory-policy", before["maxmemory-policy"])
+
+
+@pytest.mark.redis
+class TestOutOfMemoryOnRedis:
+    """A full Redis refuses new photos, and nothing else a scan needs to end.
+
+    Ending a scan is what frees memory, so a Redis that refused it would stay
+    full until the photos expired, days later.
+    """
+
+    def test_only_a_new_photo_is_refused(self, redis_db):
+        _accept_real(scan_id="scan-1")
+        _confirm_real(scan_id="scan-1")
+        _accept_real(scan_id="scan-2")
+        _accept_real(scan_id="scan-3")
+        scan_store.set_push_token(OWNER, "ExponentPushToken[a]")
+        assert scan_store.claim(OWNER, "scan-1", task_id="t-1", fence="f-1")
+
+        with _out_of_memory(redis_db):
+            with pytest.raises(redis.exceptions.OutOfMemoryError):
+                _accept_real(scan_id="scan-4", photo=b"more-bytes")
+            # A worker still claims, releases and commits; the phone still
+            # checks and deletes its scans.
+            assert scan_store.claim(OWNER, "scan-2", task_id="t-2", fence="f-2")
+            assert scan_store.release(OWNER, "scan-2", fence="f-2")
+            assert _confirm_real(scan_id="scan-2").status == "queued"
+            assert _lookup_real(scan_id="scan-2")[0].status == "queued"
+            assert scan_store.commit(
+                OWNER, "scan-1", fence="f-1", status="ready", receipt_json="{}"
+            )
+            scan_store.delete(OWNER, "scan-2")
+            scan_store.forget_push_token(OWNER, "ExponentPushToken[a]")
+
+        # The commit and the delete dropped their photos and pending bytes.
+        assert redis_db.exists(f"scan:{OWNER}:scan-1:photo") == 0
+        assert redis_db.exists(f"scan:{OWNER}:scan-2:photo") == 0
+        assert _pending(redis_db) == (10, {f"{OWNER}:scan-3".encode(): b"10"})
+        assert redis_db.exists(f"scan:{OWNER}:scan-4") == 0
         assert scan_store.push_token(OWNER) is None

@@ -93,6 +93,8 @@ The contract the app is built against is `openapi.json` plus the README's API re
   A claim also takes back a scan past its deadline, or one whose message Celery redelivered (the same task ID) after its worker died.
 - **At most 3 claims** (`tasks.MAX_CLAIMS`), counting the ones killed workers lost; a temporary failure (`tasks.classify`) releases the scan and retries after 15 s, then 60 s.
   `unreadable` is a model run with no usable transcription (`UnexpectedModelBehavior`); anything unexpected, or a non-retryable provider 4xx, is `failed` at once.
+- **Only `accept` is refused when Redis is out of memory.** Every other script declares `#!lua flags=allow-oom` (`scan_store._ALLOW_OOM`): they write a few small fields, and ending a scan is what frees its photo, so a full Redis can still drain.
+  A new script that ends or reads a scan needs the flag too; one that stores a photo must not have it.
 - **Pending bytes** are a counter with a size hash and an expiry sorted set beside it; every script that ends a photo releases its bytes, and `accept` first releases expired photos', so the counter cannot drift.
 - **No periodic jobs.** `GET` and an upload replay re-queue a stuck scan (`queued` with no enqueue for `SCAN_REQUEUE_AFTER`, or `processing` past its deadline).
 - **Stored results outlive deploys.** A finished scan's receipt is stored as `OCRReceiptPostOut` JSON for `SCAN_RESULT_TTL` and validated again on every `GET` and replay (`api._scan_out`).
