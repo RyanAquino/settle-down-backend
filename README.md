@@ -646,7 +646,7 @@ The suite is strict on purpose:
 - **Warnings are errors** (`filterwarnings = ["error"]`), so a deprecation fails the PR that introduces it instead of the upgrade that removes the API.
 - **HTTP tests go through the real stack**: each app's `tests/test_api.py` (and `settledown/tests/test_auth.py`) uses Django's test `Client`, so requests traverse the URL conf, middleware and bearer auth.
 - **Live tests are opt-in.** Tests marked `live` call paid APIs and are deselected by default; run them with `uv run pytest -m live` (see `test_ocr_agent_live.py` for the keys and receipt image they need).
-- **Redis tests use their own database.** Tests marked `redis` use `REDIS_TEST_URL` (default `redis://127.0.0.1:6380/15`, a port the app never uses) and refuse database 0 and the app's own cache and broker databases.
+- **Redis tests use their own database.** Tests marked `redis` use `REDIS_TEST_URL` (default `redis://127.0.0.1:6380/15`, a port the app never uses) and refuse database 0 and the app's own cache and broker databases, however their URLs write them (the servers are compared by identity).
   Coverage reaches 100% without them, so a run without Redis still passes the gate.
 
 ### API contract snapshot
