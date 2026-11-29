@@ -190,6 +190,8 @@ def discard_scan(owner: str, scan_id: str) -> None:
     A scan that had not finished has its photo destroyed. A finished one keeps
     it: a receipt's photo is the image the app files to Settle Up, and the
     worker already destroys the photo of a scan that ended without a receipt.
+    So does a scan an earlier Redis process stored, which the store gives no
+    ``photo_id``: a restart may have rolled it back from finished.
     """
     try:
         discarded = scan_store.delete(owner, scan_id)

@@ -78,12 +78,12 @@ def _receipt(reconciliation: str = "reconciled") -> OCRReceiptPostOut:
     )
 
 
-def _claim(attempts: int = 1) -> Claim:
+def _claim(attempts: int = 1, photo_id: str | None = PHOTO_ID) -> Claim:
     return Claim(
         fence="fence-1",
         attempts=attempts,
         photo_url=PHOTO_URL,
-        photo_id=PHOTO_ID,
+        photo_id=photo_id,
         captured_at=CAPTURED_AT,
     )
 
@@ -441,6 +441,22 @@ class TestProcessScan:
         assert record.exc_info is None
         notify.assert_called_once()
         destroy.assert_called_once_with(PHOTO_ID)
+
+    @pytest.mark.parametrize("error", [TranscriptionError("no items"), ValueError()])
+    def test_a_scan_an_earlier_redis_stored_keeps_its_photo(
+        self, store, pipeline, notify, destroy, error
+    ):
+        """Redis restarted since: its snapshot may have rolled back a scan whose
+        receipt the phone already filed with this photo, so the claim names no
+        photo to destroy. The scan still ends, with its push."""
+        store.claim.return_value = _claim(photo_id=None)
+        pipeline.side_effect = error
+
+        _process()
+
+        store.commit.assert_called_once()
+        notify.assert_called_once_with(OWNER, SCAN_ID)
+        destroy.assert_not_called()
 
     def test_an_unexpected_error_fails_at_once(
         self, store, pipeline, notify, destroy, caplog

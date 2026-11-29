@@ -130,8 +130,9 @@ A photo that never becomes a receipt is destroyed on Cloudinary, with its CDN co
 - the photo of a scan deleted while it was still `queued` or `processing`.
 
 A `ready` or `needs_review` scan's photo is never destroyed: it is the receipt's image, which the app files to Settle Up.
+Nor is the photo of a scan stored before Redis last started: a restart from an older snapshot can bring back as unfinished a scan the app already picked up, so only a scan the running Redis stored itself has its photo destroyed.
 A destroy task that cannot be queued is logged and never fails the upload, the delete or the scan.
-A photo stays on Cloudinary when the web service hosted it but could not store the scan (it crashed, or Redis failed after the reservation; the retry hosts the photo again), when a scan expires unfinished or Redis loses it, and when a destroy task cannot be queued or keeps failing.
+A photo stays on Cloudinary when the web service hosted it but could not store the scan (it crashed, or Redis failed after the reservation; the retry hosts the photo again), when a scan expires unfinished or Redis loses it, when a scan stored before Redis last started ends without a receipt or is deleted unfinished, and when a destroy task cannot be queued or keeps failing.
 
 Redis runs with its default configuration, which saves a snapshot now and then and does not write each change to disk as it happens.
 A graceful restart keeps every scan and push token when Redis can save its snapshot to a volume.
@@ -140,6 +141,7 @@ A crash loses what changed since the last snapshot, and a restart without a volu
 - A scan in flight is gone, and its status check is a `404`.
   The app keeps the photo until it has picked up the result, so it uploads the photo again under a new scan ID the next time it opens; the lost scan gets no push.
 - A scan can be read again and pushed twice when Redis comes back from a snapshot taken before it finished, which the app handles.
+  Its photo is kept whatever the second read finds, since the app may already have filed the receipt with it.
 - A lost push token comes back when the app next launches and registers it again.
 
 ## Tech Stack
@@ -477,7 +479,7 @@ A scan still going, or one that ended without a receipt, has `"receipt": null`, 
 Always `204` (or `503` with `Retry-After`).
 It drops the result, suppresses the push, and leaves a tombstone for `SCAN_RESULT_TTL`, so the ID is refused with `410` from then on, even if the scan was unknown.
 A worker still reading the scan discards what it finds.
-The photo of a scan that was still `queued` or `processing` is destroyed on Cloudinary; a `ready` or `needs_review` scan's photo stays, since it is the receipt's image, and an `unreadable` or `failed` scan's photo was already destroyed when it ended.
+The photo of a scan that was still `queued` or `processing` is destroyed on Cloudinary, unless Redis restarted since the scan was stored; a `ready` or `needs_review` scan's photo stays, since it is the receipt's image, and an `unreadable` or `failed` scan's photo was already destroyed when it ended.
 
 #### `PUT /api/v1/receipts/push-token`
 
@@ -819,7 +821,7 @@ settledown/
 - **A receipt image is required for a transaction** (the URL field is optional, but the OCR flow always provides it).
 - **LLM errors raise `ModelRetry`;** a failed translation is logged and the model translates the text itself, so a blocked translator never fails a scan.
 - **A Redis crash loses the scans in flight:** the app uploads them again the next time it opens, with no push for them, and a scan can be pushed twice when Redis comes back from an older snapshot (see [Flow 3](#flow-3---background-receipt-scans)).
-- **Some photos that never became a receipt stay on Cloudinary:** one hosted by an upload that could not store its scan, one whose scan expired unfinished or was lost by Redis, and one whose destroy task could not be queued or kept failing (see [Flow 3](#flow-3---background-receipt-scans)).
+- **Some photos that never became a receipt stay on Cloudinary:** one hosted by an upload that could not store its scan, one whose scan expired unfinished or was lost by Redis, one whose scan was stored before Redis last restarted, and one whose destroy task could not be queued or kept failing (see [Flow 3](#flow-3---background-receipt-scans)).
 - **A background scan upload waits for Cloudinary:** a new scan is answered only once its photo is hosted, a Cloudinary outage makes every new upload a `503`, and a photo over the Cloudinary plan's size limit is a `413`, although it is under `RECEIPT_IMAGE_MAX_BYTES`.
 - **Push receipts are not checked**, since there are no periodic jobs: a push Expo accepted but could not deliver goes unnoticed, and the app still picks the result up on launch and foreground.
 

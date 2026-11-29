@@ -10,6 +10,13 @@ Every change is one Lua script, so it is atomic, and every timestamp comes
 from Redis's own clock (``TIME``), so the web service and the worker never
 compare clocks.
 
+A scan keeps the run ID of the Redis process that stored it. Redis restarts
+from its last snapshot, which can hold a scan that finished since as still
+unfinished, and its photo may then be the image of a receipt the phone already
+filed to Settle Up. Only a scan the running Redis stored itself, whose state
+no restart can have rolled back, names its photo for destruction: ``claim``
+and ``delete`` leave ``photo_id`` out for any other.
+
 - ``recognise`` answers an upload under a known ID, before its photo is
   hosted: a replay when the photo digest matches, a conflict when it does not,
   and a deleted ID stays deleted. A new ID gets a brief reservation, a hash
@@ -116,13 +123,15 @@ class Claim:
 
     ``attempts`` counts the times the scan was claimed, this claim included.
     ``photo_url`` is where the upload hosted its photo, and ``photo_id`` the
-    photo's Cloudinary public ID.
+    photo's Cloudinary public ID, to destroy if the scan ends without a
+    receipt. It is None when an earlier Redis process stored the scan: a
+    restart may have rolled a finished scan back, so its photo is kept.
     """
 
     fence: str
     attempts: int
     photo_url: str
-    photo_id: str
+    photo_id: str | None
     captured_at: str
 
 
@@ -132,7 +141,7 @@ class Discarded:
 
     ``status`` is None for an unknown or expired scan, and ``deleted`` for one
     deleted already; ``photo_id`` is its photo's Cloudinary public ID, if it
-    had one.
+    had one and the running Redis process stored the scan.
     """
 
     status: str | None
@@ -160,6 +169,18 @@ local function stuck(key, at, requeue_after)
   return false
 end
 
+local function run_id()
+  return string.match(redis.call('INFO', 'server'), 'run_id:(%x+)')
+end
+
+local function disposable_photo(key)
+  local f = redis.call('HMGET', key, 'photo_id', 'redis_run_id')
+  if f[1] and f[2] == run_id() then
+    return f[1]
+  end
+  return false
+end
+
 local function known(key, digest, at, requeue_after)
   local status = redis.call('HGET', key, 'status')
   if not status then
@@ -176,8 +197,10 @@ local function known(key, digest, at, requeue_after)
   return {'replay', again, r[1], r[2], r[3]}
 end
 """
-"""Shared by the scripts below. ``now()`` is Redis's clock in milliseconds, and
-``known`` answers an upload under a known ID, or returns nil for a new one."""
+"""Shared by the scripts below. ``now()`` is Redis's clock in milliseconds,
+``run_id()`` the running Redis process's ID, ``disposable_photo`` a scan's
+photo ID only when that process stored the scan, and ``known`` answers an
+upload under a known ID, or returns nil for a new one."""
 
 _RECOGNISE = _LUA_HELPERS + """
 local key = KEYS[1]
@@ -209,7 +232,7 @@ redis.call('DEL', key)
 redis.call('HSET', key,
   'status', 'queued', 'digest', digest, 'photo_url', photo_url,
   'photo_id', photo_id, 'captured_at', captured_at, 'attempts', 0,
-  'created_ms', at)
+  'created_ms', at, 'redis_run_id', run_id())
 if captured_label ~= '' then
   redis.call('HSET', key, 'captured_label', captured_label)
 end
@@ -267,10 +290,11 @@ end
 local attempts = redis.call('HINCRBY', key, 'attempts', 1)
 redis.call('HSET', key, 'status', 'processing', 'fence', fence,
   'task_id', task_id, 'deadline_ms', at + hold_ms, 'started_ms', at)
-local meta = redis.call('HMGET', key, 'photo_url', 'photo_id', 'captured_at')
-return {1, attempts, meta[1], meta[2], meta[3]}
+local meta = redis.call('HMGET', key, 'photo_url', 'captured_at')
+return {1, attempts, meta[1], disposable_photo(key), meta[2]}
 """
 """Returns ``{1, attempts, photo_url, photo_id, captured_at}`` for a claim,
+with no ``photo_id`` for a scan an earlier Redis process stored,
 ``{0, 'held', ms_left}`` while this task holds the scan, and ``{0, status}``
 when the scan is not waiting to be read."""
 
@@ -328,13 +352,14 @@ _DELETE = _LUA_HELPERS + """
 local key = KEYS[1]
 local ttl_ms = ARGV[1]
 local at = now()
-local before = redis.call('HMGET', key, 'status', 'photo_id')
+local before = {redis.call('HGET', key, 'status'), disposable_photo(key)}
 redis.call('DEL', key)
 redis.call('HSET', key, 'status', 'deleted', 'deleted_ms', at)
 redis.call('PEXPIRE', key, ttl_ms)
 return before
 """
-"""Returns ``{status, photo_id}`` as the scan was before the delete."""
+"""Returns ``{status, photo_id}`` as the scan was before the delete, with no
+``photo_id`` for a scan an earlier Redis process stored."""
 
 # KEYS: push token. ARGV: token. Deletes the token only if it is still this one.
 _DELETE_IF_UNCHANGED = """
@@ -518,7 +543,7 @@ def claim(owner: str, scan_id: str, *, task_id: str, fence: str) -> Claim | Held
         fence=fence,
         attempts=cast(int, attempts),
         photo_url=_text(photo_url),
-        photo_id=_text(photo_id),
+        photo_id=None if photo_id is None else _text(photo_id),
         captured_at=_text(captured_at),
     )
 

@@ -103,6 +103,7 @@ The contract the app is built against is `openapi.json` plus the README's API re
 - **Redis runs with its default configuration**, so a crash loses what changed since its last snapshot (a graceful restart with a volume keeps everything).
   A lost scan's `GET` is a 404, and the app, which keeps the photo until it has the result, uploads it again under a new scan ID the next time it opens, with no push for the lost one.
   A scan can be read again and pushed twice when Redis comes back from a snapshot taken before it finished, which the app handles; a lost push token comes back when the app next launches.
+  Such a scan may already be a receipt the app filed with its photo, so a restart must never lead to that photo's destruction: `accept` stores the Redis `run_id` (`redis_run_id`, from `INFO server` inside the script), and `claim` and `delete` return `photo_id` only when it matches the running Redis (`disposable_photo` in `_LUA_HELPERS`), since no restart can have rolled back a scan the running process stored itself.
 - **The minimum Redis is 6.0**, set by the client: redis-py 8 speaks RESP3 by default, which needs `HELLO` (6.0); the scripts use nothing newer, and they declare no shebang flags (a 7.0 feature).
   A command or script feature newer than that raises the minimum in the README and here.
 - **Fencing.** `claim` moves `queued` to `processing` with a fresh fence and a deadline (hard limit + 60 s); `commit` and `release` only apply while the fence matches, and `delete` replaces the hash with a tombstone, so a worker still reading a deleted scan loses.
@@ -115,7 +116,8 @@ The contract the app is built against is `openapi.json` plus the README's API re
   `unreadable` is a model run with no usable transcription (`UnexpectedModelBehavior`); anything unexpected, or a non-retryable provider 4xx, is `failed` at once.
 - **A photo that never becomes a receipt is destroyed** by `tasks.destroy_photo` (`receipts.destroy_photo`, on the default `celery` queue): `cloudinary.uploader.destroy` with the credentials per call and `invalidate=True`; any Cloudinary error is retried 3 times (`tasks.DESTROY_RETRY_COUNTDOWNS`), then logged.
   **Never destroy a `ready` or `needs_review` photo**: the app's pickup deletes those scans, and the photo is the receipt image it files to Settle Up.
-  Known leftovers stay on Cloudinary: a photo hosted when the web service crashed or Redis failed between the reservation and the accept, a scan that expires unfinished or that a Redis crash loses, and a destroy that cannot be queued or keeps failing.
+  A status alone cannot promise that after a restart from an older snapshot, so a scan an earlier Redis process stored never names its photo (see the `run_id` above).
+  Known leftovers stay on Cloudinary: a photo hosted when the web service crashed or Redis failed between the reservation and the accept, a scan that expires unfinished or that a Redis crash loses, a scan stored before Redis last started that ends without a receipt or is deleted unfinished, and a destroy that cannot be queued or keeps failing.
   A destroy is queued through `tasks.destroy_later`, which logs a publish that fails and never fails the request or the scan:
   - by the upload, for the photo it just hosted, when `accept` finds the ID taken since `recognise` (a concurrent upload or a delete);
   - by the worker, after it commits `unreadable` or `failed` (`MAX_CLAIMS` included), never after `ready` or `needs_review`, and never when the commit lost its claim (the delete destroys it, or another claim still reads it);

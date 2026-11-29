@@ -814,6 +814,40 @@ class TestOnRedis:
         assert client.delete(SCAN_URL, **_headers()).status_code == 204
         destroyed.assert_called_once()
 
+    @pytest.mark.parametrize("after_the_restart", ["re-read", "delete"])
+    def test_a_scan_redis_rolled_back_never_destroys_its_photo(
+        self,
+        client,
+        redis_db,
+        published,
+        model_and_hosts,
+        destroyed,
+        after_the_restart,
+    ):
+        """Redis came back from a snapshot taken before the scan finished.
+
+        The phone already picked the receipt up and may have filed it to
+        Settle Up with this photo as its image, so neither a re-read that ends
+        without a receipt nor a delete that finds the scan unfinished destroys
+        the photo.
+        """
+        key = f"scan:{OWNER}:{SCAN_ID}"
+        assert _put(client).status_code == 202
+        snapshot = redis_db.dump(key)
+        _run_worker()
+        picked_up = client.get(SCAN_URL, **_headers()).json()
+        assert picked_up["receipt"]["receipt_image_url"] == HOSTED.url
+
+        redis_db.restore(key, 0, snapshot, replace=True)
+        redis_db.hset(key, "redis_run_id", "0" * 40)
+        if after_the_restart == "re-read":
+            model_and_hosts.agent.run.side_effect = UnexpectedModelBehavior("blurred")
+            _run_worker()
+            assert client.get(SCAN_URL, **_headers()).json()["status"] == "unreadable"
+        assert client.delete(SCAN_URL, **_headers()).status_code == 204
+
+        destroyed.assert_not_called()
+
     def test_a_photo_gone_from_its_host_fails_the_scan(
         self, client, redis_db, published, model_and_hosts, destroyed
     ):

@@ -252,12 +252,13 @@ def _finish(
     status: scan_store.FinishedStatus,
     receipt_json: str | None,
     *,
-    photo_id: str,
+    photo_id: str | None,
 ) -> None:
     """Commit the outcome, then queue its push, unless the claim was lost.
 
-    A scan that ended without a receipt also has its photo destroyed. A lost
-    claim leaves the photo alone: the scan was deleted, and its delete
+    A scan that ended without a receipt also has its photo destroyed, unless
+    the claim gave no ``photo_id`` (an earlier Redis process stored the scan).
+    A lost claim leaves the photo alone: the scan was deleted, and its delete
     destroys the photo, or another claim still has to read it.
     """
     if not _commit(owner, scan_id, fence, status, receipt_json):
@@ -271,7 +272,7 @@ def _finish(
         notify_scan.delay(owner, scan_id)
     except OperationalError:
         logger.exception("Could not queue the push for scan %s", scan_id)
-    if status in {"unreadable", "failed"}:
+    if status in {"unreadable", "failed"} and photo_id is not None:
         destroy_later(photo_id)
 
 

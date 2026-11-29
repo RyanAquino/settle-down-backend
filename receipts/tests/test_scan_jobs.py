@@ -330,10 +330,19 @@ class TestDiscard:
             Discarded("needs_review", "r"),
             Discarded("unreadable", "r"),
             Discarded("failed", "r"),
+            Discarded("processing", None),
             Discarded("deleted", None),
             Discarded(None, None),
         ],
-        ids=["ready", "needs_review", "unreadable", "failed", "deleted", "unknown"],
+        ids=[
+            "ready",
+            "needs_review",
+            "unreadable",
+            "failed",
+            "stored-by-an-earlier-redis",
+            "deleted",
+            "unknown",
+        ],
     )
     def test_any_other_scan_keeps_its_photo(self, discarded):
         """A receipt's photo is the image the app files to Settle Up, and the

@@ -256,6 +256,21 @@ class TestWorkerReplies:
         assert keys == [STATE]
         assert args == ["task-1", "fence-1", 360_000]
 
+    def test_a_claim_of_a_scan_stored_before_redis_last_started(self, scripted):
+        """Its photo may be a filed receipt's image, so the claim gives no
+        public ID to destroy."""
+        scripted([1, 1, PHOTO_URL.encode(), None, CAPTURED_AT.encode()])
+
+        claim = scan_store.claim(OWNER, SCAN_ID, task_id="task-1", fence="fence-1")
+
+        assert claim == Claim(
+            fence="fence-1",
+            attempts=1,
+            photo_url=PHOTO_URL,
+            photo_id=None,
+            captured_at=CAPTURED_AT,
+        )
+
     @pytest.mark.parametrize("reply", [[0, b"processing"], [0, b"ready"], [0, None]])
     def test_a_scan_that_is_not_waiting(self, scripted, reply):
         scripted(reply)
@@ -844,3 +859,32 @@ class TestDeleteAndTokensOnRedis:
         scan_store.forget_push_token(OWNER)
 
         assert scan_store.push_token(OWNER) is None
+
+
+@pytest.mark.redis
+class TestRestartOnRedis:
+    """A scan stored by an earlier Redis process never gives its photo away.
+
+    Redis restarts from its last snapshot, which can hold a scan that finished
+    since as still unfinished: its photo may already be the image of a receipt
+    the phone filed to Settle Up, so neither the claim nor the delete names it
+    for destruction. The scan keeps the run ID of the Redis that stored it.
+    """
+
+    def test_a_scan_remembers_the_redis_that_stored_it(self, redis_db):
+        _accept_real()
+
+        stored = redis_db.hget(STATE, "redis_run_id")
+
+        assert stored == redis_db.info("server")["run_id"].encode()
+        assert _claim().photo_id == PHOTO_ID
+
+    def test_a_scan_stored_before_redis_last_started_gives_no_photo(self, redis_db):
+        _accept_real()
+        redis_db.hset(STATE, "redis_run_id", "0" * 40)
+
+        claim = _claim()
+
+        assert claim is not None
+        assert (claim.photo_url, claim.photo_id) == (PHOTO_URL, None)
+        assert scan_store.delete(OWNER, SCAN_ID) == Discarded("processing", None)
