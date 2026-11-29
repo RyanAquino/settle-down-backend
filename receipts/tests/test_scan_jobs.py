@@ -11,9 +11,11 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 import redis
 from celery.exceptions import OperationalError
+from cloudinary.exceptions import AuthorizationRequired, GeneralError, RateLimited
+from cloudinary.exceptions import Error as CloudinaryError
 
 from receipts import scan_jobs
-from receipts.image_hosting import HostedPhoto
+from receipts.image_hosting import HostedPhoto, PhotoRefusedError
 from receipts.scan_jobs import (
     RETRY_AFTER_HOSTING,
     RETRY_AFTER_UNAVAILABLE,
@@ -179,7 +181,15 @@ class TestSubmitScan:
             _submit()
 
     @pytest.mark.parametrize(
-        "error", [RuntimeError("Cloudinary is down"), ValueError("Must supply api_key")]
+        "error",
+        [
+            CloudinaryError("Socket error: timed out"),
+            GeneralError("down"),
+            RateLimited("slow down"),
+            AuthorizationRequired("Invalid Signature"),
+            RuntimeError("Cloudinary is down"),
+            ValueError("Must supply api_key"),
+        ],
     )
     def test_a_host_that_fails_asks_to_wait_longer(self, steps, error, caplog):
         """Every retry sends the whole photo again, so not too soon."""
@@ -198,6 +208,29 @@ class TestSubmitScan:
         (record,) = caplog.records
         assert record.getMessage() == f"Could not host the photo of scan {SCAN_ID}"
         assert record.exc_info[1] is error
+
+    def test_a_photo_the_host_refuses_is_refused_without_a_retry(self, steps, caplog):
+        """No retry of the same bytes can be hosted, so the phone must not wait
+        and send them again: it asks for another photo."""
+        error = PhotoRefusedError("File size too large")
+        steps.host.side_effect = error
+
+        with (
+            caplog.at_level(logging.WARNING, logger="receipts.scan_jobs"),
+            pytest.raises(PhotoRefusedError) as raised,
+        ):
+            _submit()
+
+        assert raised.value is error
+        steps.accept.assert_not_called()
+        steps.publish.assert_not_called()
+        steps.destroy.assert_not_called()
+        (record,) = caplog.records
+        assert record.levelno == logging.WARNING
+        assert record.getMessage() == (
+            f"Cloudinary refused the photo of scan {SCAN_ID}: File size too large"
+        )
+        assert record.exc_info is None
 
     @pytest.mark.parametrize(
         ("step", "error"),

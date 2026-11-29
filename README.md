@@ -93,6 +93,7 @@ Background scans (Flow 3) run the same read, allocation and response (`receipts.
    A new scan's photo is hosted on Cloudinary, and one Lua script stores a `queued` scan with the photo's URL and public ID; Redis never holds the photo itself.
    The web service then publishes a Celery message, stamps the scan with the time it was queued, and answers `202`.
    Anything short of that is a `503` with `Retry-After`, and the app uploads the same photo again, which is a replay rather than a second scan.
+   A photo Cloudinary refuses (over the plan's size limit, or not an image it can read) is a `413` instead, since no upload of it can succeed, and the app asks for another photo.
 3. A worker claims the scan (`queued` to `processing`, with a fresh fence token and a deadline), downloads the photo from Cloudinary, reads and allocates it as Flow 1 does, and commits `ready`, `needs_review`, `unreadable` or `failed`.
    The receipt's image is the photo the upload hosted, so nothing is uploaded again.
    The commit only applies while the fence still matches and the scan was not deleted.
@@ -405,8 +406,9 @@ Upload a receipt photo to be scanned in the background (`multipart/form-data`).
 - `200`: this photo was already uploaded under this ID (same SHA-256), so this is a replay and the body is the scan's current state.
 - `409`: a different photo was uploaded under this ID.
 - `410`: the scan was deleted.
-- `413`: the photo is larger than `RECEIPT_IMAGE_MAX_BYTES`; it is refused before it is hosted or stored.
-- `503`: try again after `Retry-After`: Cloudinary did not take the photo (`Retry-After: 30`, since every retry sends the whole photo again), or Redis or the broker cannot be reached (`Retry-After: 5`).
+- `413`: the photo is larger than `RECEIPT_IMAGE_MAX_BYTES`, and refused before it is hosted or stored, or Cloudinary refused it (a `400`: over the plan's size limit, or not an image it can read), and nothing was stored.
+  No upload of this photo can succeed: take another one.
+- `503`: try again after `Retry-After`: Cloudinary did not take the photo for a reason that may pass (it could not be reached, a `5xx`, a rate limit, or the credentials; `Retry-After: 30`, since every retry sends the whole photo again), or Redis or the broker cannot be reached (`Retry-After: 5`).
   Retry with the same photo and scan ID.
 
 A replay, a conflict and a deleted scan are answered from Redis before anything is hosted.
@@ -817,7 +819,7 @@ settledown/
 - **LLM errors raise `ModelRetry`;** a failed translation is logged and the model translates the text itself, so a blocked translator never fails a scan.
 - **A Redis crash loses the scans in flight:** the app uploads them again the next time it opens, with no push for them, and a scan can be pushed twice when Redis comes back from an older snapshot (see [Flow 3](#flow-3---background-receipt-scans)).
 - **Some photos that never became a receipt stay on Cloudinary:** one hosted by an upload that could not store its scan, one whose scan expired unfinished or was lost by Redis, and one whose destroy task could not be queued or kept failing (see [Flow 3](#flow-3---background-receipt-scans)).
-- **A background scan upload waits for Cloudinary:** a new scan is answered only once its photo is hosted, and a Cloudinary outage makes every new upload a `503`.
+- **A background scan upload waits for Cloudinary:** a new scan is answered only once its photo is hosted, a Cloudinary outage makes every new upload a `503`, and a photo over the Cloudinary plan's size limit is a `413`, although it is under `RECEIPT_IMAGE_MAX_BYTES`.
 - **Push receipts are not checked**, since there are no periodic jobs: a push Expo accepted but could not deliver goes unnoticed, and the app still picks the result up on launch and foreground.
 
 ---

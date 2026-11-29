@@ -26,7 +26,11 @@ from pydantic import ValidationError
 from pydantic_ai import UnexpectedModelBehavior
 
 from receipts import scan_store
-from receipts.image_hosting import HostedPhoto
+from receipts.image_hosting import (
+    HostedPhoto,
+    PhotoRefusedError,
+    cloudinary_upload_file,
+)
 from receipts.scan_jobs import ScanUnavailableError, Submitted
 from receipts.scan_store import ScanConflictError, ScanDeletedError, ScanRecord
 from receipts.tasks import notify_scan, process_scan
@@ -223,6 +227,17 @@ class TestUpload:
         assert response.status_code == 503
         assert response["Retry-After"] == str(retry_after)
         assert response.json() == {"detail": "Scans cannot be accepted right now."}
+
+    def test_a_photo_the_host_refuses_is_too_large_for_good(self, client, jobs):
+        """413 is the answer the phone already treats as final: it asks for
+        another photo instead of sending the same bytes again."""
+        jobs.submit.side_effect = PhotoRefusedError("File size too large")
+
+        response = _put(client)
+
+        assert response.status_code == 413
+        assert response.json() == {"detail": "The photo host refused this photo."}
+        assert "Retry-After" not in response
 
     @override_settings(RECEIPT_IMAGE_MAX_BYTES=len(b"jpeg-bytes") - 1)
     def test_a_photo_over_the_size_limit_is_refused_before_it_is_stored(
@@ -841,6 +856,36 @@ class TestOnRedis:
 
         model_and_hosts.cloudinary.side_effect = None
         assert _put(client).status_code == 202
+
+    @override_settings(
+        CLOUDINARY_CLOUD_NAME="cloud",
+        CLOUDINARY_API_KEY="key",
+        CLOUDINARY_API_SECRET="secret",
+    )
+    def test_a_photo_cloudinary_refuses_is_final_on_every_retry(
+        self, client, redis_db, published, model_and_hosts, destroyed
+    ):
+        """The real SDK: Cloudinary answers 400 for a photo over the plan's
+        size limit, so every upload of it is a 413, never a 503 to wait out."""
+        model_and_hosts.cloudinary.side_effect = cloudinary_upload_file
+        refusal = SimpleNamespace(
+            status=400,
+            data=b'{"error": {"message": "File size too large. Got 11534336. '
+            b'Maximum is 10485760."}}',
+            headers={},
+        )
+
+        with patch("cloudinary.uploader._http.request", return_value=refusal) as sdk:
+            first = _put(client)
+            again = _put(client)
+
+        assert (first.status_code, again.status_code) == (413, 413)
+        assert first.json() == {"detail": "The photo host refused this photo."}
+        assert "Retry-After" not in first
+        assert sdk.call_count == 2
+        assert client.get(SCAN_URL, **_headers()).status_code == 404
+        published.assert_not_called()
+        destroyed.assert_not_called()
 
     def test_an_upload_that_lost_the_race_destroys_its_photo(
         self, client, redis_db, published, model_and_hosts, destroyed

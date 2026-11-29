@@ -5,7 +5,8 @@ with the photo's reference and publishes its message. An upload under a known
 ID is answered from Redis before anything is hosted: a retry with the same
 photo replays the upload instead of creating a second scan. Until a new scan
 is stored and published the answer is "try again later"
-(``ScanUnavailableError``).
+(``ScanUnavailableError``), unless Cloudinary refused the photo itself
+(``PhotoRefusedError``), which no retry of it can change.
 
 A status check or an upload replay also queues a stuck scan again (see
 ``receipts.scan_store.lookup``), which is how a scan recovers from a lost
@@ -25,7 +26,7 @@ import redis
 from celery.exceptions import OperationalError
 
 from receipts import image_hosting, scan_store
-from receipts.image_hosting import HostedPhoto
+from receipts.image_hosting import HostedPhoto, PhotoRefusedError
 from receipts.scan_store import Accepted, ScanRecord
 from receipts.tasks import destroy_later, process_scan
 
@@ -71,9 +72,10 @@ def submit_scan(
     """Accept a scan upload, or replay one.
 
     Raises ``ScanDeletedError`` for a deleted scan, ``ScanConflictError`` for a
-    different photo under a known ID, and ``ScanUnavailableError`` when the
-    photo host, Redis or the broker cannot be reached, or the scan expired
-    before its message was recorded (a ``KeyError`` from ``confirm``).
+    different photo under a known ID, ``PhotoRefusedError`` for a photo the
+    host refuses, and ``ScanUnavailableError`` when the photo host, Redis or
+    the broker cannot be reached, or the scan expired before its message was
+    recorded (a ``KeyError`` from ``confirm``).
     """
     digest = hashlib.sha256(photo).hexdigest()
     try:
@@ -101,14 +103,20 @@ def submit_scan(
 
 
 def _host(scan_id: str, photo: bytes, filename: str) -> HostedPhoto:
-    """Host a new scan's photo on Cloudinary, or raise ``ScanUnavailableError``.
+    """Host a new scan's photo on Cloudinary.
 
-    No catbox fallback: a photo that never becomes a receipt is destroyed, and
-    a catbox upload is public and permanent. The SDK blocks, which is fine in
-    this synchronous view: Django runs it in a worker thread of its own.
+    Raises ``PhotoRefusedError`` when Cloudinary refuses the photo itself,
+    which no retry can change, and ``ScanUnavailableError`` for any other
+    failure, which may pass. No catbox fallback: a photo that never becomes a
+    receipt is destroyed, and a catbox upload is public and permanent. The SDK
+    blocks, which is fine in this synchronous view: Django runs it in a worker
+    thread of its own.
     """
     try:
         return image_hosting.cloudinary_upload_file(photo, filename)
+    except PhotoRefusedError as error:
+        logger.warning("Cloudinary refused the photo of scan %s: %s", scan_id, error)
+        raise
     except Exception as error:
         logger.exception("Could not host the photo of scan %s", scan_id)
         raise ScanUnavailableError(

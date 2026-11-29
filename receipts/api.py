@@ -8,6 +8,7 @@ from ninja.errors import HttpError
 from ninja.params import FormEx, HeaderEx, P
 from pydantic import ValidationError
 
+from receipts.image_hosting import PhotoRefusedError
 from receipts.scan_jobs import (
     ScanUnavailableError,
     discard_scan,
@@ -158,9 +159,11 @@ def put_scan(
     202: accepted; the scan finishes even if the app closes. 200: this photo
     was already uploaded under this ID, so this is its current state. 409: a
     different photo was uploaded under this ID. 410: the scan was deleted.
-    413: the photo is larger than ``RECEIPT_IMAGE_MAX_BYTES``. 503: the photo
-    host (Retry-After: 30), Redis or the broker (Retry-After: 5) cannot take
-    the upload now; send the same photo again after ``Retry-After`` seconds.
+    413: the photo is larger than ``RECEIPT_IMAGE_MAX_BYTES``, or the photo
+    host refused it (over its own size limit, or not an image it can read), so
+    no upload of this photo can succeed. 503: the photo host (Retry-After: 30),
+    Redis or the broker (Retry-After: 5) cannot take the upload now; send the
+    same photo again after ``Retry-After`` seconds.
     """
     if file.size is None or file.size > settings.RECEIPT_IMAGE_MAX_BYTES:
         return Status(
@@ -185,6 +188,8 @@ def put_scan(
         )
     except ScanDeletedError:
         return Status(410, ErrorOut(detail="This scan was deleted."))
+    except PhotoRefusedError:
+        return Status(413, ErrorOut(detail="The photo host refused this photo."))
     except ScanUnavailableError as error:
         return Status(503, _retry_later(response, error))
     return Status(

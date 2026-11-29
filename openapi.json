@@ -183,7 +183,7 @@
             }
           }
         },
-        "description": "Upload a receipt photo to be scanned in the background.\n\n202: accepted; the scan finishes even if the app closes. 200: this photo\nwas already uploaded under this ID, so this is its current state. 409: a\ndifferent photo was uploaded under this ID. 410: the scan was deleted.\n413: the photo is larger than ``RECEIPT_IMAGE_MAX_BYTES``. 503: the photo\nhost (Retry-After: 30), Redis or the broker (Retry-After: 5) cannot take\nthe upload now; send the same photo again after ``Retry-After`` seconds.",
+        "description": "Upload a receipt photo to be scanned in the background.\n\n202: accepted; the scan finishes even if the app closes. 200: this photo\nwas already uploaded under this ID, so this is its current state. 409: a\ndifferent photo was uploaded under this ID. 410: the scan was deleted.\n413: the photo is larger than ``RECEIPT_IMAGE_MAX_BYTES``, or the photo\nhost refused it (over its own size limit, or not an image it can read), so\nno upload of this photo can succeed. 503: the photo host (Retry-After: 30),\nRedis or the broker (Retry-After: 5) cannot take the upload now; send the\nsame photo again after ``Retry-After`` seconds.",
         "tags": [
           "receipts"
         ],

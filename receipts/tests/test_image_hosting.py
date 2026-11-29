@@ -10,6 +10,13 @@ from unittest.mock import patch
 
 import pytest
 import requests
+from cloudinary.exceptions import (
+    AuthorizationRequired,
+    BadRequest,
+    GeneralError,
+    NotAllowed,
+    RateLimited,
+)
 from cloudinary.exceptions import Error as CloudinaryError
 from django.conf import settings
 from django.test import override_settings
@@ -17,6 +24,7 @@ from django.test import override_settings
 from receipts.image_hosting import (
     HostedPhoto,
     PhotoGoneError,
+    PhotoRefusedError,
     catbox_upload_file,
     cloudinary_destroy_file,
     cloudinary_upload_file,
@@ -97,6 +105,78 @@ def test_cloudinary_sends_raw_bytes_as_a_file_part_named_after_the_upload():
     assert "filename" not in {key for key, _ in fields}
 
 
+def _cloudinary_answer(status, body):
+    return SimpleNamespace(status=status, data=body, headers={})
+
+
+@CREDENTIALS
+@pytest.mark.parametrize(
+    "message",
+    [
+        "File size too large. Got 11534336. Maximum is 10485760.",
+        "Invalid image file",
+    ],
+)
+def test_a_photo_cloudinary_refuses_is_refused_for_good(message):
+    """A 400 is about the photo itself: over the plan's size limit, or not an
+    image Cloudinary can read. The same bytes are refused on every retry."""
+    body = f'{{"error": {{"message": "{message}"}}}}'.encode()
+    with (
+        patch(
+            "cloudinary.uploader._http.request",
+            return_value=_cloudinary_answer(400, body),
+        ),
+        pytest.raises(PhotoRefusedError, match=message) as raised,
+    ):
+        cloudinary_upload_file(b"jpeg-bytes", "receipt.jpg")
+
+    assert isinstance(raised.value.__cause__, BadRequest)
+
+
+@CREDENTIALS
+@pytest.mark.parametrize(
+    ("status", "error"),
+    [
+        (401, AuthorizationRequired),
+        (403, NotAllowed),
+        (420, RateLimited),
+        (429, RateLimited),
+        (500, GeneralError),
+        (503, GeneralError),
+    ],
+)
+def test_a_cloudinary_failure_that_may_pass_keeps_the_sdk_error(status, error):
+    """Credentials, the account, a rate limit or an outage: nothing about the
+    photo, so a later retry of the same bytes may succeed."""
+    with (
+        patch(
+            "cloudinary.uploader._http.request",
+            return_value=_cloudinary_answer(status, b'{"error": {"message": "no"}}'),
+        ),
+        pytest.raises(error) as raised,
+    ):
+        cloudinary_upload_file(b"jpeg-bytes", "receipt.jpg")
+
+    assert not isinstance(raised.value, PhotoRefusedError)
+
+
+def test_a_photo_cloudinary_refuses_is_hosted_on_catbox_by_a_synchronous_scan():
+    with (
+        patch(
+            "receipts.image_hosting.cloudinary_upload_file",
+            side_effect=PhotoRefusedError("File size too large"),
+        ),
+        patch(
+            "receipts.image_hosting.catbox_upload_file",
+            return_value="https://files.catbox.moe/abc.jpg",
+        ) as catbox,
+    ):
+        url = upload_receipt_image(b"jpeg-bytes", "receipt.jpg")
+
+    assert url == "https://files.catbox.moe/abc.jpg"
+    catbox.assert_called_once_with(b"jpeg-bytes", "receipt.jpg")
+
+
 def test_both_hosts_failing_raises_the_catbox_error(caplog):
     with (
         patch(
@@ -146,10 +226,6 @@ def test_a_destroy_signs_each_call_and_clears_the_cdn_copy():
         api_secret="secret",
         timeout=settings.UPSTREAM_HTTP_TIMEOUT,
     )
-
-
-def _cloudinary_answer(status, body):
-    return SimpleNamespace(status=status, data=body, headers={})
 
 
 @CREDENTIALS

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 import cloudinary
 import cloudinary.uploader
 import requests
+from cloudinary.exceptions import BadRequest
 from django.conf import settings
 
 logger = logging.getLogger(__name__)
@@ -22,6 +23,14 @@ logger = logging.getLogger(__name__)
 
 class PhotoGoneError(Exception):
     """The host no longer has the photo: it answered with a 4xx."""
+
+
+class PhotoRefusedError(Exception):
+    """Cloudinary refused the photo itself, so no retry of the same bytes can succeed.
+
+    It answered 400: the photo is over the plan's size limit, or not an image
+    it can read.
+    """
 
 
 @dataclass(frozen=True)
@@ -49,15 +58,21 @@ def cloudinary_upload_file(data: bytes, filename: str) -> HostedPhoto:
 
     The credentials go with each call instead of into the SDK's global config,
     so uploads running in parallel threads share no mutable state.
+
+    Raises ``PhotoRefusedError`` when Cloudinary refuses the photo itself, and
+    the SDK's own errors for anything that may pass.
     """
-    upload_result = cloudinary.uploader.upload(
-        data,
-        filename=filename,
-        cloud_name=settings.CLOUDINARY_CLOUD_NAME,
-        api_key=settings.CLOUDINARY_API_KEY,
-        api_secret=settings.CLOUDINARY_API_SECRET,
-        timeout=settings.UPSTREAM_HTTP_TIMEOUT,
-    )
+    try:
+        upload_result = cloudinary.uploader.upload(
+            data,
+            filename=filename,
+            cloud_name=settings.CLOUDINARY_CLOUD_NAME,
+            api_key=settings.CLOUDINARY_API_KEY,
+            api_secret=settings.CLOUDINARY_API_SECRET,
+            timeout=settings.UPSTREAM_HTTP_TIMEOUT,
+        )
+    except BadRequest as error:
+        raise PhotoRefusedError(str(error)) from error
     return HostedPhoto(
         url=upload_result["secure_url"], public_id=upload_result["public_id"]
     )
