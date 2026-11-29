@@ -14,8 +14,7 @@ message without any periodic job.
 
 A photo that will never become a receipt is destroyed: one hosted for an
 upload whose ID another request took first, and the photo of a scan deleted
-before it finished. A finished scan's photo is the receipt's image, so a
-delete keeps it.
+without a receipt. A receipt's photo is its image, so a delete keeps it.
 """
 
 import hashlib
@@ -37,7 +36,8 @@ RETRY_AFTER_HOSTING = 30
 RETRY_AFTER_UNAVAILABLE = 5
 """Seconds to wait after Redis or the broker failed."""
 
-_UNFINISHED = frozenset({"queued", "processing"})
+_RECEIPTS = frozenset({"ready", "needs_review"})
+"""The statuses of a scan whose photo is a receipt's image, which is never destroyed."""
 
 
 class ScanUnavailableError(Exception):
@@ -187,11 +187,13 @@ def scan_status(owner: str, scan_id: str) -> ScanRecord:
 def discard_scan(owner: str, scan_id: str) -> None:
     """Delete a scan, or tombstone an unknown one; raises ``ScanUnavailableError``.
 
-    A scan that had not finished has its photo destroyed. A finished one keeps
-    it: a receipt's photo is the image the app files to Settle Up, and the
-    worker already destroys the photo of a scan that ended without a receipt.
-    So does a scan an earlier Redis process stored, which the store gives no
-    ``photo_id``: a restart may have rolled it back from finished.
+    A scan without a receipt has its photo destroyed: one that had not
+    finished, and one that ended ``unreadable`` or ``failed``, whose photo the
+    worker destroyed already unless its run ended right after the commit
+    (destroying it again changes nothing). A receipt's photo is kept, since it
+    is the image the app files to Settle Up, and so is the photo of a scan an
+    earlier Redis process stored, which the store gives no ``photo_id``: a
+    restart may have rolled it back from finished.
     """
     try:
         discarded = scan_store.delete(owner, scan_id)
@@ -201,7 +203,7 @@ def discard_scan(owner: str, scan_id: str) -> None:
             "Scans cannot be deleted right now.",
             retry_after=RETRY_AFTER_UNAVAILABLE,
         ) from error
-    if discarded.status in _UNFINISHED and discarded.photo_id is not None:
+    if discarded.photo_id is not None and discarded.status not in _RECEIPTS:
         destroy_later(discarded.photo_id)
 
 

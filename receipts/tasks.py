@@ -19,6 +19,12 @@ Outcomes:
 A scan that ends ``unreadable`` or ``failed`` has its photo destroyed by
 ``destroy_photo``, since no receipt will show it.
 
+A message that finds its scan already finished queues the push again, and for
+a scan without a receipt the destroy: the run that finished it may have ended
+right after its commit, before it queued them. A push is claimed before it is
+sent, and Cloudinary answers "not found" for a photo already destroyed, so the
+repeats are harmless.
+
 A scan gets at most ``MAX_CLAIMS`` claims, counting the ones a dying worker
 lost, so a photo that keeps killing the worker cannot loop forever. A message
 whose own earlier delivery holds the scan (a copy the broker put back after
@@ -54,7 +60,7 @@ from receipts.allocation import TranscriptionError
 from receipts.expo_push import PushTemporaryError, send_push
 from receipts.image_hosting import cloudinary_destroy_file, download_receipt_image
 from receipts.notifications import scan_result_message
-from receipts.scan_store import Held
+from receipts.scan_store import AlreadyFinished, Held
 from receipts.services import scan_hosted_receipt
 
 logger = logging.getLogger(__name__)
@@ -180,6 +186,14 @@ def _process_scan(task: Task[[str, str], None], owner: str, scan_id: str) -> Non
             countdown,
         )
         raise task.retry(countdown=countdown)
+    if isinstance(claim, AlreadyFinished):
+        logger.info(
+            "Scan %s already ended %s; queuing its push and destroy again",
+            scan_id,
+            claim.status,
+        )
+        _queue_ending(owner, scan_id, claim.status, claim.photo_id)
+        return
     if claim is None:
         logger.info("Scan %s is not waiting to be read; nothing to do", scan_id)
         return
@@ -268,6 +282,17 @@ def _finish(
             status,
         )
         return
+    _queue_ending(owner, scan_id, status, photo_id)
+
+
+def _queue_ending(
+    owner: str,
+    scan_id: str,
+    status: scan_store.FinishedStatus,
+    photo_id: str | None,
+) -> None:
+    """Queue what a finished scan needs: its push, and for one without a
+    receipt the destroy of its photo, when the claim named it."""
     try:
         notify_scan.delay(owner, scan_id)
     except OperationalError:
@@ -287,8 +312,8 @@ def _commit(
 
     The scan store acknowledges the same fence committing again, so a try whose
     reply was lost still reports the outcome as recorded. When every try fails,
-    the error ends the run and the message is retried; the scan is then read
-    again, since this run's outcome is gone.
+    the error ends the run and the message is retried: the retry reads the scan
+    again if no try applied, and queues the push and destroy if one did.
     """
     for pause in COMMIT_RETRY_PAUSES:
         try:

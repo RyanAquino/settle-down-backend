@@ -233,8 +233,8 @@ def delete_scan(
     """Delete a scan and its result, and suppress its push.
 
     Always 204, even for an unknown scan: the ID is refused from then on. A
-    worker still reading the scan discards what it finds. A scan that had not
-    finished has its photo destroyed; a ready or needs_review scan keeps it,
+    worker still reading the scan discards what it finds. A scan without a
+    receipt has its photo destroyed; a ready or needs_review scan keeps it,
     since that photo is the receipt's image.
     """
     try:

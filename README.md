@@ -121,13 +121,14 @@ A temporary failure (model provider, network, a photo download that timed out or
 A photo download that gets any other `4xx` means the photo is gone from Cloudinary, and the scan ends `failed` at once.
 A worker that cannot reach Redis to claim, release or commit a scan retries the message 30 seconds later instead of dropping it.
 A commit is first tried again within the run, and the scan store acknowledges the same fence committing twice, so a commit whose reply was lost still sends the push.
+A run that ends after its commit applied (every reply to it lost, or the soft time limit) leaves the push and the destroy to the retried message, which finds the scan finished and queues them.
 There are no periodic jobs: a status check or an upload replay queues a stuck scan again (one `queued` for 10 minutes, or `processing` past its deadline).
 
 A photo that never becomes a receipt is destroyed on Cloudinary, with its CDN copy, by a `destroy_photo` task (a failure is retried three times, after 30, 120 and 300 seconds, then logged):
 
 - the photo an upload hosted when another request took its scan ID first (a concurrent upload, or a delete);
-- the photo of a scan that ended `unreadable` or `failed`, once the worker has recorded that;
-- the photo of a scan deleted while it was still `queued` or `processing`.
+- the photo of a scan that ended `unreadable` or `failed`, once the worker has recorded that, and again by any later message for the scan;
+- the photo of a scan deleted without a receipt: still `queued` or `processing`, or `unreadable` or `failed` (whose photo is usually gone already; destroying it again changes nothing).
 
 A `ready` or `needs_review` scan's photo is never destroyed: it is the receipt's image, which the app files to Settle Up.
 Nor is the photo of a scan stored before Redis last started: a restart from an older snapshot can bring back as unfinished a scan the app already picked up, so only a scan the running Redis stored itself has its photo destroyed.
@@ -479,7 +480,7 @@ A scan still going, or one that ended without a receipt, has `"receipt": null`, 
 Always `204` (or `503` with `Retry-After`).
 It drops the result, suppresses the push, and leaves a tombstone for `SCAN_RESULT_TTL`, so the ID is refused with `410` from then on, even if the scan was unknown.
 A worker still reading the scan discards what it finds.
-The photo of a scan that was still `queued` or `processing` is destroyed on Cloudinary, unless Redis restarted since the scan was stored; a `ready` or `needs_review` scan's photo stays, since it is the receipt's image, and an `unreadable` or `failed` scan's photo was already destroyed when it ended.
+The photo of a scan without a receipt (`queued`, `processing`, `unreadable` or `failed`) is destroyed on Cloudinary, unless Redis restarted since the scan was stored; a `ready` or `needs_review` scan's photo stays, since it is the receipt's image.
 
 #### `PUT /api/v1/receipts/push-token`
 

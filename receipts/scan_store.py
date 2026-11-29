@@ -33,14 +33,17 @@ and ``delete`` leave ``photo_id`` out for any other.
   back after the visibility timeout while the first delivery still waited or
   ran, or a redelivery after its worker died) finds it ``held`` and looks
   again at the deadline, so a live claim is never taken. Every claim counts.
+  A message that finds the scan finished learns its status (and the photo of
+  one without a receipt), so it can queue what the run that finished it may
+  not have.
 - ``commit`` records the outcome only while the fence still matches and the
   scan was not deleted. The same fence committing again is acknowledged and
   changes nothing, so a commit whose reply was lost can be tried again.
 - ``release`` gives a claimed scan back to the queue for a retry.
 - ``delete`` leaves a tombstone for ``SCAN_RESULT_TTL``, whether or not the
   scan existed, so a late upload of a discarded scan stays refused. It says
-  what the scan was, so the caller can destroy the photo of one that never
-  finished.
+  what the scan was, so the caller can destroy the photo of one without a
+  receipt.
 - ``claim_push`` hands a finished scan to one push: a duplicate message finds
   the push claimed and sends nothing. ``release_push`` gives it back for a
   retry.
@@ -52,7 +55,7 @@ and ``delete`` leave ``photo_id`` out for any other.
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, cast
+from typing import Literal, cast, get_args
 
 import redis
 from django.conf import settings
@@ -70,6 +73,7 @@ SCAN_STATUSES: tuple[ScanStatus, ...] = (
     "failed",
 )
 FinishedStatus = Literal["ready", "needs_review", "unreadable", "failed"]
+FINISHED_STATUSES: tuple[FinishedStatus, ...] = get_args(FinishedStatus)
 
 PUSH_TOKEN_TTL_SECONDS = 90 * 24 * 60 * 60
 RESERVATION_SECONDS = 60
@@ -133,6 +137,21 @@ class Claim:
     photo_url: str
     photo_id: str | None
     captured_at: str
+
+
+@dataclass(frozen=True)
+class AlreadyFinished:
+    """A scan an earlier run already finished, as a later message finds it.
+
+    That run may have ended between its commit and what it queues next (every
+    reply to the commit lost, or the soft time limit), so its push, and for a
+    scan without a receipt the destroy of ``photo_id``, may still be due.
+    ``photo_id`` is None for a receipt's photo, and for a scan an earlier Redis
+    process stored.
+    """
+
+    status: FinishedStatus
+    photo_id: str | None
 
 
 @dataclass(frozen=True)
@@ -282,10 +301,13 @@ if f[1] == 'processing' and f[2] and at < tonumber(f[2]) then
   if f[3] == task_id then
     return {0, 'held', tonumber(f[2]) - at}
   end
-  return {0, f[1]}
+  return {0, f[1], false}
+end
+if f[1] == 'unreadable' or f[1] == 'failed' then
+  return {0, f[1], disposable_photo(key)}
 end
 if f[1] ~= 'queued' and f[1] ~= 'processing' then
-  return {0, f[1]}
+  return {0, f[1], false}
 end
 local attempts = redis.call('HINCRBY', key, 'attempts', 1)
 redis.call('HSET', key, 'status', 'processing', 'fence', fence,
@@ -295,8 +317,9 @@ return {1, attempts, meta[1], disposable_photo(key), meta[2]}
 """
 """Returns ``{1, attempts, photo_url, photo_id, captured_at}`` for a claim,
 with no ``photo_id`` for a scan an earlier Redis process stored,
-``{0, 'held', ms_left}`` while this task holds the scan, and ``{0, status}``
-when the scan is not waiting to be read."""
+``{0, 'held', ms_left}`` while this task holds the scan, and ``{0, status,
+photo_id}`` when the scan is not waiting to be read, with a ``photo_id`` only
+for an ``unreadable`` or ``failed`` scan the running Redis stored."""
 
 # KEYS: state. Returns {status, captured_at, result, captured_label} once for a
 # finished scan, claiming its push, and nil when it is unknown, deleted, still
@@ -524,19 +547,28 @@ def confirm(owner: str, scan_id: str) -> ScanRecord:
     return _record(status, captured_at, result)
 
 
-def claim(owner: str, scan_id: str, *, task_id: str, fence: str) -> Claim | Held | None:
+def claim(
+    owner: str, scan_id: str, *, task_id: str, fence: str
+) -> Claim | Held | AlreadyFinished | None:
     """Take a scan for reading.
 
-    ``Held`` while this task's own claim lasts (look again after it), and None
-    when the scan is not waiting to be read.
+    ``Held`` while this task's own claim lasts (look again after it),
+    ``AlreadyFinished`` for a scan an earlier run finished, and None when the
+    scan is unknown, deleted, or held by another message.
     """
     hold_ms = (settings.CELERY_TASK_TIME_LIMIT + CLAIM_GRACE_SECONDS) * 1000
     reply = _reply(
         _run(_CLAIM, (_state_key(owner, scan_id),), (task_id, fence, hold_ms))
     )
     if reply[0] != 1:
-        if _text(reply[1]) == "held":
+        status = None if reply[1] is None else _text(reply[1])
+        if status == "held":
             return Held(seconds_left=math.ceil(cast(int, reply[2]) / 1000))
+        if status in FINISHED_STATUSES:
+            return AlreadyFinished(
+                status=status,
+                photo_id=None if reply[2] is None else _text(reply[2]),
+            )
         return None
     _, attempts, photo_url, photo_id, captured_at = reply
     return Claim(

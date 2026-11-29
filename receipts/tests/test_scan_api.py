@@ -14,10 +14,13 @@ import logging
 from contextlib import contextmanager
 from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+import redis
 import requests
+from billiard.exceptions import SoftTimeLimitExceeded
+from celery.exceptions import Retry
 from django.conf import settings
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
@@ -799,11 +802,12 @@ class TestOnRedis:
         assert client.delete(SCAN_URL, **_headers()).status_code == 204
         destroyed.assert_not_called()
 
-    def test_a_scan_without_a_receipt_has_its_photo_destroyed_once(
+    def test_a_scan_without_a_receipt_has_its_photo_destroyed(
         self, client, redis_db, published, model_and_hosts, destroyed
     ):
-        """The worker destroys it when the scan ends; the pickup's delete does
-        not again."""
+        """The worker destroys it when the scan ends, and the pickup's delete
+        again, in case that run ended before its destroy: Cloudinary answers
+        "not found" to the second."""
         model_and_hosts.agent.run.side_effect = UnexpectedModelBehavior("blurred")
         assert _put(client).status_code == 202
 
@@ -812,7 +816,77 @@ class TestOnRedis:
         assert client.get(SCAN_URL, **_headers()).json()["status"] == "unreadable"
         destroyed.assert_called_once_with("r")
         assert client.delete(SCAN_URL, **_headers()).status_code == 204
-        destroyed.assert_called_once()
+        assert destroyed.call_args_list == [call("r"), call("r")]
+
+    @pytest.mark.parametrize("interruption", ["commit-replies-lost", "soft-limit"])
+    def test_a_run_that_ended_after_its_commit_leaves_the_retry_to_finish(
+        self, client, redis_db, published, model_and_hosts, destroyed, interruption
+    ):
+        """Redis applied the commit, but the run ended before the push and the
+        destroy: every reply to the commit was lost, or the soft time limit
+        struck. The retried message finds the scan finished and queues both."""
+        model_and_hosts.agent.run.side_effect = UnexpectedModelBehavior("blurred")
+        assert _put(client).status_code == 202
+        commit = scan_store.commit
+
+        def applied_but_lost(*args, **kwargs):
+            commit(*args, **kwargs)
+            raise redis.ConnectionError("reset")
+
+        ending = (
+            patch("receipts.tasks.scan_store.commit", side_effect=applied_but_lost)
+            if interruption == "commit-replies-lost"
+            else patch.object(notify_scan, "delay", side_effect=SoftTimeLimitExceeded)
+        )
+        with (
+            _delivered(process_scan, id="task-1", retries=0),
+            ending,
+            patch("receipts.tasks.time.sleep"),
+            patch.object(process_scan, "retry", side_effect=Retry()) as retry,
+            pytest.raises(Retry),
+        ):
+            process_scan.run(OWNER, SCAN_ID)
+
+        assert retry.call_args.kwargs["countdown"] == 30
+        assert client.get(SCAN_URL, **_headers()).json()["status"] == "unreadable"
+        destroyed.assert_not_called()
+
+        notify = _run_worker()
+
+        notify.assert_called_once_with(OWNER, SCAN_ID)
+        destroyed.assert_called_once_with("r")
+        model_and_hosts.agent.run.assert_awaited_once()
+
+    def test_a_delete_while_a_lost_commit_reply_is_tried_again_destroys_the_photo(
+        self, client, redis_db, published, model_and_hosts, destroyed
+    ):
+        """The first commit applied but its reply was lost; the phone picked the
+        result up and deleted the scan during the pause, so the commit tried
+        again loses and the run queues nothing. The delete destroys it."""
+        model_and_hosts.agent.run.side_effect = UnexpectedModelBehavior("blurred")
+        assert _put(client).status_code == 202
+        commit = scan_store.commit
+        replies: list[bool] = []
+
+        def first_reply_lost(*args, **kwargs):
+            committed = commit(*args, **kwargs)
+            if not replies:
+                replies.append(committed)
+                raise redis.ConnectionError("reset")
+            return committed
+
+        def phone_picks_up_and_deletes(pause):
+            assert client.get(SCAN_URL, **_headers()).json()["status"] == "unreadable"
+            assert client.delete(SCAN_URL, **_headers()).status_code == 204
+
+        with (
+            patch("receipts.tasks.scan_store.commit", side_effect=first_reply_lost),
+            patch("receipts.tasks.time.sleep", side_effect=phone_picks_up_and_deletes),
+        ):
+            notify = _run_worker()
+
+        notify.assert_not_called()
+        destroyed.assert_called_once_with("r")
 
     @pytest.mark.parametrize("after_the_restart", ["re-read", "delete"])
     def test_a_scan_redis_rolled_back_never_destroys_its_photo(

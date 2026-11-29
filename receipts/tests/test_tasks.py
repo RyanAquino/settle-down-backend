@@ -29,7 +29,7 @@ from receipts import tasks
 from receipts.allocation import TranscriptionError
 from receipts.expo_push import PushTemporaryError
 from receipts.image_hosting import PhotoGoneError, download_receipt_image
-from receipts.scan_store import Claim, FinishedScan, Held
+from receipts.scan_store import AlreadyFinished, Claim, FinishedScan, Held
 from receipts.schemas import OCRReceiptPostOut
 from receipts.tasks import (
     DESTROY_RETRY_COUNTDOWNS,
@@ -261,6 +261,33 @@ class TestProcessScan:
         pipeline.assert_not_awaited()
         store.commit.assert_not_called()
         notify.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("finished", "destroyed"),
+        [
+            (AlreadyFinished("unreadable", PHOTO_ID), [PHOTO_ID]),
+            (AlreadyFinished("failed", PHOTO_ID), [PHOTO_ID]),
+            (AlreadyFinished("failed", None), []),
+            (AlreadyFinished("ready", None), []),
+            (AlreadyFinished("needs_review", None), []),
+        ],
+    )
+    def test_a_scan_an_earlier_run_finished_gets_what_its_end_queues(
+        self, store, download, pipeline, notify, destroy, finished, destroyed
+    ):
+        """That run may have ended right after its commit (every reply lost, or
+        the soft time limit), before it queued the push and the destroy. The
+        push is claimed before it is sent and a photo already destroyed is
+        "not found", so queuing them again is harmless."""
+        store.claim.return_value = finished
+
+        _process()
+
+        download.assert_not_called()
+        pipeline.assert_not_awaited()
+        store.commit.assert_not_called()
+        notify.assert_called_once_with(OWNER, SCAN_ID)
+        assert [c.args[0] for c in destroy.call_args_list] == destroyed
 
     def test_a_scan_claimed_too_often_fails_without_another_read(
         self, store, download, pipeline, notify, destroy, caplog

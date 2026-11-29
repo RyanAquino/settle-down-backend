@@ -16,6 +16,7 @@ from receipts import scan_store
 from receipts.scan_store import (
     PUSH_TOKEN_TTL_SECONDS,
     Accepted,
+    AlreadyFinished,
     Claim,
     Discarded,
     FinishedScan,
@@ -271,11 +272,34 @@ class TestWorkerReplies:
             captured_at=CAPTURED_AT,
         )
 
-    @pytest.mark.parametrize("reply", [[0, b"processing"], [0, b"ready"], [0, None]])
+    @pytest.mark.parametrize(
+        "reply", [[0, b"processing", None], [0, b"deleted", None], [0, None, None]]
+    )
     def test_a_scan_that_is_not_waiting(self, scripted, reply):
         scripted(reply)
 
         assert scan_store.claim(OWNER, SCAN_ID, task_id="t", fence="f") is None
+
+    @pytest.mark.parametrize(
+        ("reply", "finished"),
+        [
+            (
+                [0, b"unreadable", PHOTO_ID.encode()],
+                AlreadyFinished("unreadable", PHOTO_ID),
+            ),
+            ([0, b"failed", PHOTO_ID.encode()], AlreadyFinished("failed", PHOTO_ID)),
+            ([0, b"failed", None], AlreadyFinished("failed", None)),
+            ([0, b"ready", None], AlreadyFinished("ready", None)),
+            ([0, b"needs_review", None], AlreadyFinished("needs_review", None)),
+        ],
+    )
+    def test_a_scan_an_earlier_run_finished(self, scripted, reply, finished):
+        """That run may have ended between its commit and what it queues next."""
+        scripted(reply)
+
+        claim = scan_store.claim(OWNER, SCAN_ID, task_id="t", fence="f")
+
+        assert claim == finished
 
     @pytest.mark.parametrize(
         ("ms_left", "seconds_left"), [(359_001, 360), (360_000, 360), (1, 1)]
@@ -584,7 +608,35 @@ class TestFencingOnRedis:
             OWNER, SCAN_ID, fence="fence-1", status="ready", receipt_json="{}"
         )
         # Looking again, the copy finds the scan finished.
-        assert _claim(task_id="task-1", fence="fence-3") is None
+        assert _claim(task_id="task-1", fence="fence-3") == AlreadyFinished(
+            "ready", None
+        )
+
+    @pytest.mark.parametrize(
+        ("status", "photo_id"),
+        [
+            ("unreadable", PHOTO_ID),
+            ("failed", PHOTO_ID),
+            ("ready", None),
+            ("needs_review", None),
+        ],
+    )
+    def test_a_finished_scan_names_the_photo_it_still_may_destroy(
+        self, redis_db, status, photo_id
+    ):
+        """The run that finished it may have ended right after its commit, so
+        a later message queues what that run did not: a receipt's photo is
+        never named."""
+        _accept_real()
+        _claim(task_id="task-1", fence="fence-1")
+        assert scan_store.commit(
+            OWNER, SCAN_ID, fence="fence-1", status=status, receipt_json=None
+        )
+
+        again = _claim(task_id="task-1", fence="fence-2")
+
+        assert again == AlreadyFinished(status, photo_id)
+        assert redis_db.hget(STATE, "attempts") == b"1"
 
     def test_only_the_current_claim_commits(self, redis_db):
         _accept_real()
@@ -885,6 +937,10 @@ class TestRestartOnRedis:
 
         claim = _claim()
 
-        assert claim is not None
+        assert isinstance(claim, Claim)
         assert (claim.photo_url, claim.photo_id) == (PHOTO_URL, None)
-        assert scan_store.delete(OWNER, SCAN_ID) == Discarded("processing", None)
+        assert scan_store.commit(
+            OWNER, SCAN_ID, fence="fence-1", status="failed", receipt_json=None
+        )
+        assert _claim(task_id="task-2") == AlreadyFinished("failed", None)
+        assert scan_store.delete(OWNER, SCAN_ID) == Discarded("failed", None)

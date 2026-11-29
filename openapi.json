@@ -356,7 +356,7 @@
             }
           }
         },
-        "description": "Delete a scan and its result, and suppress its push.\n\nAlways 204, even for an unknown scan: the ID is refused from then on. A\nworker still reading the scan discards what it finds. A scan that had not\nfinished has its photo destroyed; a ready or needs_review scan keeps it,\nsince that photo is the receipt's image.",
+        "description": "Delete a scan and its result, and suppress its push.\n\nAlways 204, even for an unknown scan: the ID is refused from then on. A\nworker still reading the scan discards what it finds. A scan without a\nreceipt has its photo destroyed; a ready or needs_review scan keeps it,\nsince that photo is the receipt's image.",
         "tags": [
           "receipts"
         ],

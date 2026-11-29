@@ -309,8 +309,11 @@ class TestScanStatus:
 
 
 class TestDiscard:
-    @pytest.mark.parametrize("status", ["queued", "processing"])
-    def test_a_scan_that_had_not_finished_has_its_photo_destroyed(self, status):
+    @pytest.mark.parametrize("status", ["queued", "processing", "unreadable", "failed"])
+    def test_a_scan_without_a_receipt_has_its_photo_destroyed(self, status):
+        """An unfinished scan's photo never becomes a receipt. An unreadable or
+        failed one's was destroyed when it ended, unless that run ended between
+        its commit and the destroy: destroying it again changes nothing."""
         with (
             patch(
                 "receipts.scan_jobs.scan_store.delete",
@@ -328,25 +331,23 @@ class TestDiscard:
         [
             Discarded("ready", "r"),
             Discarded("needs_review", "r"),
-            Discarded("unreadable", "r"),
-            Discarded("failed", "r"),
             Discarded("processing", None),
+            Discarded("failed", None),
             Discarded("deleted", None),
             Discarded(None, None),
         ],
         ids=[
             "ready",
             "needs_review",
-            "unreadable",
-            "failed",
             "stored-by-an-earlier-redis",
+            "failed-stored-by-an-earlier-redis",
             "deleted",
             "unknown",
         ],
     )
     def test_any_other_scan_keeps_its_photo(self, discarded):
         """A receipt's photo is the image the app files to Settle Up, and the
-        worker already destroys the photo of a scan without a receipt."""
+        store names no photo for a scan an earlier Redis process stored."""
         with (
             patch("receipts.scan_jobs.scan_store.delete", return_value=discarded),
             patch("receipts.scan_jobs.destroy_later") as destroy,
