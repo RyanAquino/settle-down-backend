@@ -168,9 +168,7 @@ APP_AUTH = os.getenv("APP_AUTH")
 
 # The cache's Redis also holds the background scans (``scan:`` keys). Bounded
 # socket timeouts (seconds) make a Redis that is down or hung answer a scan
-# request with a 503 instead of holding it (the broker below has its own); the
-# read timeout stays above SCAN_WAITAOF_TIMEOUT_MS, which Redis spends waiting
-# before it replies.
+# request with a 503 instead of holding it (the broker below has its own).
 CACHES: dict[str, dict[str, Any]] = {
     "default": {
         "BACKEND": "django_redis.cache.RedisCache",
@@ -252,7 +250,5 @@ SCAN_PENDING_BYTES_MAX = int(os.getenv("SCAN_PENDING_BYTES_MAX", str(200 * 2**20
 SCAN_RESULT_TTL = int(os.getenv("SCAN_RESULT_TTL", str(7 * 24 * 60 * 60)))
 # Seconds after which a status check or upload replay queues a queued scan again.
 SCAN_REQUEUE_AFTER = int(os.getenv("SCAN_REQUEUE_AFTER", "600"))
-# Milliseconds an upload waits for Redis to confirm its writes are on disk.
-SCAN_WAITAOF_TIMEOUT_MS = int(os.getenv("SCAN_WAITAOF_TIMEOUT_MS", "2000"))
 # Optional: sent as a bearer token when Expo push security is enabled.
 EXPO_ACCESS_TOKEN = os.getenv("EXPO_ACCESS_TOKEN") or None

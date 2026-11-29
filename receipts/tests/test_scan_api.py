@@ -603,11 +603,8 @@ def _run_worker(owner=OWNER, scan_id=SCAN_ID, task_id="task-1"):
 @pytest.mark.redis
 @pytest.mark.usefixtures("worker_loop")
 class TestOnRedis:
-    """Every test that uploads a scan needs ``aof_redis``: an upload is refused
-    on a Redis that cannot confirm its writes on disk."""
-
     def test_a_scan_from_upload_to_pickup(
-        self, client, aof_redis, published, model_and_hosts
+        self, client, redis_db, published, model_and_hosts
     ):
         accepted = _put(client)
         assert accepted.status_code == 202
@@ -644,14 +641,14 @@ class TestOnRedis:
         assert client.delete(SCAN_URL, **_headers()).status_code == 204
         assert client.get(SCAN_URL, **_headers()).status_code == 410
         assert _put(client).status_code == 410
-        assert aof_redis.exists(f"scan:{OWNER}:{SCAN_ID}:photo") == 0
+        assert redis_db.exists(f"scan:{OWNER}:{SCAN_ID}:photo") == 0
 
     @pytest.mark.parametrize(
         "captured_at",
         [CAPTURED_AT, "2026-11-28T19:05:42+23:59", "2026-11-28T19:05:42-23:59"],
     )
     def test_an_undated_receipt_reads_back_dated_when_its_photo_was_taken(
-        self, client, aof_redis, published, model_and_hosts, captured_at
+        self, client, redis_db, published, model_and_hosts, captured_at
     ):
         """Any capture time the upload accepts dates the receipt, and reads back."""
         undated = RECEIPT.model_copy(update={"receipt_date": None})
@@ -669,7 +666,7 @@ class TestOnRedis:
         )
 
     def test_another_installation_cannot_see_the_scan(
-        self, client, aof_redis, published
+        self, client, redis_db, published
     ):
         assert _put(client).status_code == 202
 
@@ -682,7 +679,7 @@ class TestOnRedis:
         assert client.get(SCAN_URL, **_headers()).status_code == 404
 
     def test_a_scan_deleted_while_it_is_read_is_never_finished(
-        self, client, aof_redis, published, model_and_hosts
+        self, client, redis_db, published, model_and_hosts
     ):
         assert _put(client).status_code == 202
 
@@ -697,12 +694,12 @@ class TestOnRedis:
         assert client.get(SCAN_URL, **_headers()).status_code == 410
 
     def test_a_stuck_scan_is_queued_again_by_a_status_check(
-        self, client, aof_redis, published
+        self, client, redis_db, published
     ):
         assert _put(client).status_code == 202
         assert scan_store.claim(OWNER, SCAN_ID, task_id="dead", fence="f")
         # Its worker died and the message was lost: the deadline passes.
-        aof_redis.hset(f"scan:{OWNER}:{SCAN_ID}", "deadline_ms", 1)
+        redis_db.hset(f"scan:{OWNER}:{SCAN_ID}", "deadline_ms", 1)
 
         response = client.get(SCAN_URL, **_headers())
 
@@ -710,7 +707,7 @@ class TestOnRedis:
         assert published.call_count == 2
 
     @override_settings(SCAN_PENDING_BYTES_MAX=15)
-    def test_a_full_store_asks_the_phone_to_wait(self, client, aof_redis, published):
+    def test_a_full_store_asks_the_phone_to_wait(self, client, redis_db, published):
         assert _put(client).status_code == 202
 
         other = f"/api/v1/receipts/scans/{uuid.uuid4()}"
@@ -718,17 +715,6 @@ class TestOnRedis:
 
         assert response.status_code == 503
         assert response["Retry-After"] == "30"
-
-    def test_an_upload_is_confirmed_on_disk(self, client, aof_redis, published):
-        with patch(
-            "receipts.scan_jobs.scan_store.wait_for_disk",
-            wraps=scan_store.wait_for_disk,
-        ) as wait_for_disk:
-            response = _put(client)
-
-        # WAITAOF confirmed the writes: unconfirmed, the answer is a 503.
-        assert response.status_code == 202
-        wait_for_disk.assert_called_once()
 
     def test_push_tokens(self, client, redis_db):
         assert _put_token(client, "ExponentPushToken[a]").status_code == 204

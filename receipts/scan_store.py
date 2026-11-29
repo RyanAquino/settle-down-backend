@@ -37,17 +37,10 @@ compare clocks.
 The pending bytes are a counter with each photo's size and expiry beside it.
 Every script that ends a photo releases its bytes, and ``accept`` first
 releases those of photos that expired, so the counter cannot drift.
-
-A scan upload is only accepted once its writes are on disk: ``pinned`` holds
-one connection for ``accept``, ``confirm`` and ``wait_for_disk``, because
-``WAITAOF`` waits for the writes of the connection that sends it. ``check_aof``
-first makes sure this Redis can confirm them at all, so a Redis without AOF
-refuses the upload before it is stored.
 """
 
 import math
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, cast
 
@@ -132,14 +125,6 @@ class Claim:
     captured_at: str
 
 
-# Every script but ``accept`` runs even when Redis is out of memory
-# (``maxmemory`` reached under ``noeviction``): they write a few small fields,
-# and ending a scan is what frees its photo. Without the flag Redis refuses the
-# whole script, so a full Redis could not end the scans that would empty it.
-# ``accept`` keeps the default and is refused, which makes it, with the
-# pending-bytes cap, the one place a full Redis turns uploads away.
-_ALLOW_OOM = "#!lua flags=allow-oom\n"
-
 # Shared by the scripts below. ``now()`` is Redis's clock in milliseconds.
 _LUA_HELPERS = """
 local function now()
@@ -178,7 +163,7 @@ end
 # ARGV: member, digest, size, filename, captured_at, cap, ttl_ms,
 #       requeue_after_ms, photo, prune_limit, captured_label ('' for none).
 # Returns {outcome, needs_message, status, captured_at, result}.
-_ACCEPT = "#!lua\n" + _LUA_HELPERS + """
+_ACCEPT = _LUA_HELPERS + """
 local at = now()
 local status = redis.call('HGET', KEYS[1], 'status')
 if status == 'deleted' then
@@ -221,36 +206,31 @@ return {'accepted', 1, r[1], r[2], r[3]}
 
 # KEYS: state. ARGV: requeue_after_ms.
 # Returns {status, captured_at, result, needs_message}.
-_LOOKUP = "#!lua flags=no-writes\n" + _LUA_HELPERS + """
+_LOOKUP = _LUA_HELPERS + """
 local r = record(KEYS[1])
 local again = stuck(KEYS[1], now(), tonumber(ARGV[1])) and 1 or 0
 return {r[1], r[2], r[3], again}
 """
 
-# KEYS: state. ARGV: '1' when a message for the scan was just published.
+# KEYS: state.
 # Returns {status, captured_at, result}.
-_CONFIRM = _ALLOW_OOM + _LUA_HELPERS + """
+_CONFIRM = _LUA_HELPERS + """
 local status = redis.call('HGET', KEYS[1], 'status')
 if not status or status == 'deleted' then
   return {status, false, false}
 end
 local at = now()
-if ARGV[1] == '1' then
-  if status == 'processing' then
-    local deadline = redis.call('HGET', KEYS[1], 'deadline_ms')
-    if not deadline or at >= tonumber(deadline) then
-      redis.call('HSET', KEYS[1], 'status', 'queued')
-      redis.call('HDEL', KEYS[1], 'fence', 'deadline_ms', 'task_id')
-      status = 'queued'
-    end
-  end
-  if status == 'queued' then
-    redis.call('HSET', KEYS[1], 'enqueued_ms', at)
+if status == 'processing' then
+  local deadline = redis.call('HGET', KEYS[1], 'deadline_ms')
+  if not deadline or at >= tonumber(deadline) then
+    redis.call('HSET', KEYS[1], 'status', 'queued')
+    redis.call('HDEL', KEYS[1], 'fence', 'deadline_ms', 'task_id')
+    status = 'queued'
   end
 end
--- Always a write: WAITAOF on this connection then covers it and every write
--- before it, the published message included.
-redis.call('HSET', KEYS[1], 'confirmed_ms', at)
+if status == 'queued' then
+  redis.call('HSET', KEYS[1], 'enqueued_ms', at)
+end
 return record(KEYS[1])
 """
 
@@ -258,7 +238,7 @@ return record(KEYS[1])
 # Returns {1, attempts, photo, filename, captured_at} for a claim,
 # {0, 'held', ms_left} while this task holds the scan, and {0, status} when
 # the scan is not waiting to be read.
-_CLAIM = _ALLOW_OOM + _LUA_HELPERS + """
+_CLAIM = _LUA_HELPERS + """
 local f = redis.call('HMGET', KEYS[1], 'status', 'deadline_ms', 'task_id')
 local at = now()
 if f[1] == 'processing' and f[2] and at < tonumber(f[2]) then
@@ -281,7 +261,7 @@ return {1, attempts, photo, meta[1], meta[2]}
 # KEYS: state. Returns {status, captured_at, result, captured_label} once for a
 # finished scan, claiming its push, and nil when it is unknown, deleted, still
 # going or its push was claimed already.
-_CLAIM_PUSH = _ALLOW_OOM + _LUA_HELPERS + """
+_CLAIM_PUSH = _LUA_HELPERS + """
 local status = redis.call('HGET', KEYS[1], 'status')
 if status ~= 'ready' and status ~= 'needs_review' and status ~= 'unreadable'
     and status ~= 'failed' then
@@ -296,7 +276,7 @@ return r
 """
 
 # KEYS: state. ARGV: fence. Returns 1 when the scan went back to the queue.
-_RELEASE = _ALLOW_OOM + _LUA_HELPERS + """
+_RELEASE = _LUA_HELPERS + """
 local f = redis.call('HMGET', KEYS[1], 'status', 'fence')
 if f[1] ~= 'processing' or f[2] ~= ARGV[1] then
   return 0
@@ -310,7 +290,7 @@ return 1
 # ARGV: member, fence, status, result ('' for none), ttl_ms.
 # Returns 1 when the outcome was recorded, now or by an earlier call with the
 # same fence (a commit tried again after its reply was lost).
-_COMMIT = _ALLOW_OOM + _LUA_HELPERS + """
+_COMMIT = _LUA_HELPERS + """
 local f = redis.call('HMGET', KEYS[1], 'status', 'fence', 'committed_fence')
 if f[3] == ARGV[2] then
   return 1
@@ -332,7 +312,7 @@ return 1
 
 # KEYS: state, photo, pending total, pending sizes, pending expiry.
 # ARGV: member, ttl_ms.
-_DELETE = _ALLOW_OOM + _LUA_HELPERS + """
+_DELETE = _LUA_HELPERS + """
 redis.call('DEL', KEYS[1], KEYS[2])
 release_pending(KEYS[3], KEYS[4], KEYS[5], ARGV[1])
 redis.call('HSET', KEYS[1], 'status', 'deleted', 'deleted_ms', now())
@@ -341,7 +321,7 @@ return 1
 """
 
 # KEYS: push token. ARGV: token. Deletes the token only if it is still this one.
-_DELETE_IF_UNCHANGED = _ALLOW_OOM + """
+_DELETE_IF_UNCHANGED = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then
   return redis.call('DEL', KEYS[1])
 end
@@ -351,18 +331,6 @@ return 0
 
 def _connection() -> redis.Redis:
     return cast(redis.Redis, get_redis_connection("default"))
-
-
-@contextmanager
-def pinned() -> Iterator[redis.Redis]:
-    """One connection of the cache's pool, held until the block ends."""
-    client = redis.Redis(
-        connection_pool=_connection().connection_pool, single_connection_client=True
-    )
-    try:
-        yield client
-    finally:
-        client.close()
 
 
 def _state_key(owner: str, scan_id: str) -> str:
@@ -381,13 +349,8 @@ def _push_token_key(owner: str) -> str:
     return f"push-token:{owner}"
 
 
-def _run(
-    client: redis.Redis,
-    script: str,
-    keys: Sequence[str],
-    args: Sequence[str | int | bytes],
-) -> object:
-    return client.register_script(script)(keys=list(keys), args=list(args))
+def _run(script: str, keys: Sequence[str], args: Sequence[str | int | bytes]) -> object:
+    return _connection().register_script(script)(keys=list(keys), args=list(args))
 
 
 def _text(value: object) -> str:
@@ -413,7 +376,6 @@ def _reply(value: object) -> list[object]:
 
 
 def accept(
-    client: redis.Redis,
     owner: str,
     scan_id: str,
     *,
@@ -433,7 +395,6 @@ def accept(
     """
     reply = _reply(
         _run(
-            client,
             _ACCEPT,
             (_state_key(owner, scan_id), _photo_key(owner, scan_id), *_PENDING_KEYS),
             (
@@ -465,7 +426,7 @@ def accept(
     )
 
 
-def lookup(client: redis.Redis, owner: str, scan_id: str) -> tuple[ScanRecord, bool]:
+def lookup(owner: str, scan_id: str) -> tuple[ScanRecord, bool]:
     """A scan and whether it needs a new message, because it is stuck.
 
     Raises ``KeyError`` for an unknown or expired scan and ``ScanDeletedError``
@@ -473,7 +434,6 @@ def lookup(client: redis.Redis, owner: str, scan_id: str) -> tuple[ScanRecord, b
     """
     status, captured_at, result, stuck = _reply(
         _run(
-            client,
             _LOOKUP,
             (_state_key(owner, scan_id),),
             (settings.SCAN_REQUEUE_AFTER * 1000,),
@@ -484,47 +444,19 @@ def lookup(client: redis.Redis, owner: str, scan_id: str) -> tuple[ScanRecord, b
     return _record(status, captured_at, result), stuck == 1
 
 
-def confirm(
-    client: redis.Redis, owner: str, scan_id: str, *, published: bool
-) -> ScanRecord:
-    """Record that a message was published, and write once for ``wait_for_disk``.
+def confirm(owner: str, scan_id: str) -> ScanRecord:
+    """Record that a message for the scan was just published.
 
     A stuck ``processing`` scan goes back to ``queued`` for the new message.
     Raises ``KeyError`` for an unknown or expired scan and ``ScanDeletedError``
     for a deleted one.
     """
-    reply = _reply(
-        _run(
-            client,
-            _CONFIRM,
-            (_state_key(owner, scan_id),),
-            ("1" if published else "0",),
-        )
+    status, captured_at, result = _reply(
+        _run(_CONFIRM, (_state_key(owner, scan_id),), ())
     )
-    status, captured_at, result = reply
     if status is None:
         raise KeyError(scan_id)
     return _record(status, captured_at, result)
-
-
-def check_aof(client: redis.Redis) -> None:
-    """Raise ``redis.ResponseError`` unless this Redis can confirm writes on disk.
-
-    ``WAITAOF`` fails at once on a Redis without AOF, or one older than 7.2 (an
-    unknown command), so an upload is refused before anything is stored. Only
-    the error matters: no write of the upload comes before it, so its count
-    says nothing, and the shortest timeout (0 would wait forever) bounds it.
-    """
-    client.waitaof(1, 0, 1)
-
-
-def wait_for_disk(client: redis.Redis) -> bool:
-    """Whether this connection's writes reached the local AOF on disk in time.
-
-    Raises ``redis.ResponseError`` when Redis runs without AOF.
-    """
-    local, _replicas = client.waitaof(1, 0, settings.SCAN_WAITAOF_TIMEOUT_MS)
-    return bool(local >= 1)
 
 
 def claim(owner: str, scan_id: str, *, task_id: str, fence: str) -> Claim | Held | None:
@@ -536,7 +468,6 @@ def claim(owner: str, scan_id: str, *, task_id: str, fence: str) -> Claim | Held
     hold_ms = (settings.CELERY_TASK_TIME_LIMIT + CLAIM_GRACE_SECONDS) * 1000
     reply = _reply(
         _run(
-            _connection(),
             _CLAIM,
             (_state_key(owner, scan_id), _photo_key(owner, scan_id)),
             (task_id, fence, hold_ms),
@@ -558,7 +489,7 @@ def claim(owner: str, scan_id: str, *, task_id: str, fence: str) -> Claim | Held
 
 def release(owner: str, scan_id: str, *, fence: str) -> bool:
     """Put a claimed scan back in the queue; False when the claim was lost."""
-    return _run(_connection(), _RELEASE, (_state_key(owner, scan_id),), (fence,)) == 1
+    return _run(_RELEASE, (_state_key(owner, scan_id),), (fence,)) == 1
 
 
 def commit(
@@ -576,7 +507,6 @@ def commit(
     """
     return (
         _run(
-            _connection(),
             _COMMIT,
             (_state_key(owner, scan_id), _photo_key(owner, scan_id), *_PENDING_KEYS),
             (
@@ -594,7 +524,6 @@ def commit(
 def delete(owner: str, scan_id: str) -> None:
     """Leave a tombstone in place of the scan, and drop its photo and result."""
     _run(
-        _connection(),
         _DELETE,
         (_state_key(owner, scan_id), _photo_key(owner, scan_id), *_PENDING_KEYS),
         (_member(owner, scan_id), settings.SCAN_RESULT_TTL * 1000),
@@ -616,7 +545,7 @@ def claim_push(owner: str, scan_id: str) -> FinishedScan | None:
     None when the scan is unknown, deleted or still going, or another message
     claimed its push already, so a duplicate message sends nothing.
     """
-    reply = _run(_connection(), _CLAIM_PUSH, (_state_key(owner, scan_id),), ())
+    reply = _run(_CLAIM_PUSH, (_state_key(owner, scan_id),), ())
     if reply is None:
         return None
     status, captured_at, result, label = _reply(reply)
@@ -648,4 +577,4 @@ def forget_push_token(owner: str, token: str | None = None) -> None:
     if token is None:
         _connection().delete(_push_token_key(owner))
     else:
-        _run(_connection(), _DELETE_IF_UNCHANGED, (_push_token_key(owner),), (token,))
+        _run(_DELETE_IF_UNCHANGED, (_push_token_key(owner),), (token,))

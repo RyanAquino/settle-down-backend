@@ -119,9 +119,3 @@ class TestWorkerConfiguration:
         assert conf.task_serializer == "json"
         assert list(conf.accept_content) == ["json"]
         assert conf.task_ignore_result is True
-
-
-def test_an_upload_waits_for_the_disk_less_long_than_a_redis_read_may_take():
-    socket_timeout = settings.CACHES["default"]["OPTIONS"]["SOCKET_TIMEOUT"]
-
-    assert socket_timeout * 1000 > settings.SCAN_WAITAOF_TIMEOUT_MS

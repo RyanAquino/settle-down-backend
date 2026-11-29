@@ -46,8 +46,8 @@ UPDATE_OPENAPI_SNAPSHOT=1 uv run pytest settledown/tests/test_openapi_schema.py 
 
 `uv run python manage.py migrate` is **optional**: there are no app models or migrations, only Django's built-ins.
 The running app **does** require Redis (`django_redis` cache backend) and the env vars documented in `README.md`; the tests do not, except the ones marked `redis`.
-Background scans also need the worker and a Redis 7.2+ with AOF on: `docker compose up redis` runs one; a compose Redis created before AOF was added keeps running without it until `docker compose up -d --force-recreate redis`, and every scan upload is a 503 until then.
-For the `redis` tests, start a throwaway one: `docker run -d --rm --name settledown-test-redis -p 127.0.0.1:6380:6379 redis:8 redis-server --appendonly yes`.
+Background scans also need the worker and Redis 6.2 or later: `docker compose up redis` runs one.
+For the `redis` tests, start a throwaway one: `docker run -d --rm --name settledown-test-redis -p 127.0.0.1:6380:6379 redis:8`.
 
 ## Architecture
 
@@ -86,10 +86,14 @@ The contract the app is built against is `openapi.json` plus the README's API re
 
 - **The Redis state is the source of truth; a Celery message is only a hint.**
   Every state change is one Lua script in `scan_store.py`, with Redis's own `TIME`, on keys that name the owner (`scan:{owner}:{scan_id}`, `...:photo`), so another owner's scan is never found.
-- **Check, then accept, then publish, then confirm, then `WAITAOF`, on one pinned connection** (`scan_store.pinned()`), in `scan_jobs.submit_scan`.
-  `check_aof` sends `WAITAOF 1 0 1` first, which fails at once without AOF (or before Redis 7.2), so such a Redis refuses the upload before it is stored, published or read.
-  `WAITAOF` waits for the writes of the connection that sends it, and the `confirm` write after the publish puts the broker's message under it too.
-  Every failure on the way (cap reached, Redis or broker down, 0 local fsyncs or a `WAITAOF` error) is `ScanUnavailableError`, a 503 with `Retry-After`; the phone retries with the same bytes, which is a replay (200), never a second scan.
+- **Accept, then publish, then confirm**, in `scan_jobs.submit_scan`: `accept` stores the photo and a `queued` scan, the publish queues `process_scan`, and `confirm` records the enqueue (`enqueued_ms`).
+  A replay that needs no message is answered with what `accept` read.
+  Every failure on the way (cap reached, Redis or broker down) is `ScanUnavailableError`, a 503 with `Retry-After`; the phone retries with the same bytes, which is a replay (200), never a second scan.
+- **Redis runs with its default configuration**, so a crash loses what changed since its last snapshot (a graceful restart with a volume keeps everything).
+  A lost scan's `GET` is a 404, and the app, which keeps the photo until it has the result, uploads it again under a new scan ID the next time it opens, with no push for the lost one.
+  A scan can be read again and pushed twice when Redis comes back from a snapshot taken before it finished, which the app handles; a lost push token comes back when the app next launches.
+- **The minimum Redis is 6.2**: `accept` uses `SET ... PXAT` and `ZRANGE ... BYSCORE LIMIT`, and the scripts declare no shebang flags (a 7.0 feature).
+  A command or script feature newer than that raises the minimum in the README and here.
 - **Fencing.** `claim` moves `queued` to `processing` with a fresh fence and a deadline (hard limit + 60 s); `commit` and `release` only apply while the fence matches, and `delete` replaces the hash with a tombstone, so a worker still reading a deleted scan loses.
   A claim also takes back a scan past its deadline.
   A message with the live claim's own task ID (a copy the visibility timeout put back while the first delivery still waited for a worker child, or a redelivery after its worker died) gets `scan_store.Held` and retries at the deadline, so a live claim is never taken.
@@ -98,8 +102,6 @@ The contract the app is built against is `openapi.json` plus the README's API re
   A commit is first tried again within the run (`tasks.COMMIT_RETRY_PAUSES`), and `_COMMIT` stores `committed_fence` and acknowledges the same fence again, so a lost reply still queues the push.
 - **At most 3 claims** (`tasks.MAX_CLAIMS`), counting the ones killed workers lost; a temporary failure (`tasks.classify`) releases the scan and retries after 15 s, then 60 s.
   `unreadable` is a model run with no usable transcription (`UnexpectedModelBehavior`); anything unexpected, or a non-retryable provider 4xx, is `failed` at once.
-- **Only `accept` is refused when Redis is out of memory.** Every other script declares `#!lua flags=allow-oom` (`scan_store._ALLOW_OOM`): they write a few small fields, and ending a scan is what frees its photo, so a full Redis can still drain.
-  A new script that ends or reads a scan needs the flag too; one that stores a photo must not have it.
 - **Pending bytes** are a counter with a size hash and an expiry sorted set beside it; every script that ends a photo releases its bytes, and `accept` first releases expired photos', so the counter cannot drift.
 - **No periodic jobs.** `GET` and an upload replay re-queue a stuck scan (`queued` with no enqueue for `SCAN_REQUEUE_AFTER`, or `processing` past its deadline).
 - **Stored results outlive deploys.** A finished scan's receipt is stored as `OCRReceiptPostOut` JSON for `SCAN_RESULT_TTL` and validated again on every `GET` and replay (`api._scan_out`).
@@ -202,7 +204,6 @@ A new module is unchecked until it is listed in its app's layers; a new pure mod
 - **Multipart on PUT goes through `settledown.middleware.put_form_bodies`**, which makes `request.POST` and `request.FILES` parse a PUT body as Django parses a POST's, on first read: by ninja's form and file parameters, after the bearer check.
   ninja's own `fix_request_files_middleware` is off (`NINJA_FIX_REQUEST_FILES_METHODS = set()`, which also stops ninja requiring it for a `File` on PUT): it parsed every non-JSON PUT, PATCH and DELETE body before routing and auth, so a multipart body sent to a JSON route was a 500.
   A multipart body that cannot be parsed is a 400 (`settledown/api.py`'s `MultiPartParserError` handler).
-- **The cache's socket timeouts (5 s) must stay above `SCAN_WAITAOF_TIMEOUT_MS`**, which Redis spends before it replies; a test pins it.
 - **The broker has its own socket timeouts** (`socket_connect_timeout` and `socket_timeout`, 5 s, in `CELERY_BROKER_TRANSPORT_OPTIONS`): kombu's default is none, so a publish to a broker that drops packets or stops answering held an upload request for minutes or for good; the read timeout must stay above kombu's 1 s BRPOP timeout.
 - **`settledown.asgi.application` answers the ASGI lifespan protocol itself** and passes every other scope to Django, which refuses lifespan; without it Hypercorn logs "ASGI Framework Lifespan error" at every start.
   Nothing runs at startup or shutdown, so the wrapper only acknowledges both.
@@ -227,7 +228,6 @@ The mocked members endpoint returns exactly **Member 1 and Member 2** (`GROUP_ME
 
 - **Tests marked `redis`** (`test_scan_store.py`, `test_scan_api.py`) use the `redis_db` fixture (`receipts/tests/conftest.py`): a real Redis at `REDIS_TEST_URL` (default `redis://127.0.0.1:6380/15`), flushed before and after each test, also installed as the cache the scan store runs on.
   They skip with the reason when no Redis answers, and fail instead with `REQUIRE_REDIS=1` (CI); the fixture refuses database 0 and the app's own cache and broker databases, comparing servers by their `run_id` rather than URLs by text, so `127.0.0.1` for `localhost` or a `?db=` option cannot slip past it (`test_redis_guard.py`).
-  The `aof_redis` fixture also needs `appendonly yes`; every test that uploads a scan (or calls `WAITAOF`) uses it, since an upload is refused on a Redis without AOF, and the others run without it.
   Coverage reaches 100% without them: `scan_store.py`'s Python side has mocked tests too.
 - `receipts/tests/conftest.py` also fails any receipts test that would publish a real Celery message (the broker is the developer's own Redis); a test that queues a task patches `receipts.scan_jobs._publish` or the task's `delay`.
 - `test_tasks.py` runs the tasks through `.run` with a pushed request and `retry` patched, and the `worker_loop` fixture gives each test its own loop, closed afterwards (an unclosed loop is a `ResourceWarning`, which fails the suite).
@@ -240,10 +240,10 @@ pytest is configured in `pyproject.toml` (`DJANGO_SETTINGS_MODULE=settledown.set
 `.github/workflows/` has three workflows (details in README → Continuous integration):
 
 - `ci.yml` (PRs and `main`): lint (ruff, actionlint), mypy, pytest with the coverage gate, Django `check` + `makemigrations --check`.
-  The test job has a `redis:8` service container (pinned by digest) on port 6380, never the app's default 6379, so an unmocked cache or broker call still fails in CI; a service container cannot take a command, so a step turns AOF on with `scripts/turn-on-redis-aof.sh "$REDIS_CONTAINER"` (`job.services.redis.id`), and `REQUIRE_REDIS=1` makes the `redis` tests mandatory.
+  The test job has a `redis:8` service container (pinned by digest) on port 6380, never the app's default 6379, so an unmocked cache or broker call still fails in CI; it runs with Redis's default configuration, and `REQUIRE_REDIS=1` makes the `redis` tests mandatory.
   The `CI passed` job aggregates them for branch protection.
 - `security.yml` (PRs, `main`, weekly): pip-audit.
-- `nightly.yml`: latest-dependencies canary (`uv lock --upgrade`, then the tests and mypy), with the same Redis service, AOF step and `REQUIRE_REDIS=1` as the test job, so the `redis` tests run on the newest redis-py, kombu and Celery; keep the two jobs' Redis setup in sync.
+- `nightly.yml`: latest-dependencies canary (`uv lock --upgrade`, then the tests and mypy), with the same Redis service and `REQUIRE_REDIS=1` as the test job, so the `redis` tests run on the newest redis-py, kombu and Celery; keep the two jobs' Redis setup in sync.
   Live OCR tests (`-m live`) run only locally.
 
 All actions are pinned to exact version tags (e.g. `astral-sh/setup-uv@v10.3.3`), not commit SHAs.

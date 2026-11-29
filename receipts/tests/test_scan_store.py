@@ -2,17 +2,14 @@
 
 The mocked tests pin how replies are read and which keys and arguments each
 script gets. The tests marked ``redis`` run the Lua scripts themselves:
-accepting, replays, conflicts, tombstones, the pending-bytes cap, fencing,
-lazy requeueing and ``WAITAOF`` (see ``conftest.py`` for the Redis they need).
+accepting, replays, conflicts, tombstones, the pending-bytes cap, fencing and
+lazy requeueing (see ``conftest.py`` for the Redis they need).
 """
 
 import time
-from contextlib import contextmanager
-from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
-import redis
 from django.test import override_settings
 
 from receipts import scan_store
@@ -44,7 +41,6 @@ class ScriptedRedis:
     def __init__(self, *replies):
         self.replies = list(replies)
         self.calls = []
-        self.connection_pool = MagicMock(name="pool")
 
     def register_script(self, source):
         def run(keys, args):
@@ -52,11 +48,6 @@ class ScriptedRedis:
             return self.replies.pop(0)
 
         return run
-
-
-def _client(*replies: object) -> Any:
-    """A scripted client, typed loosely so it can stand in for ``redis.Redis``."""
-    return ScriptedRedis(*replies)
 
 
 @pytest.fixture
@@ -72,38 +63,8 @@ def scripted():
         yield answer
 
 
-class TestPinned:
-    def test_holds_one_connection_of_the_cache_pool_until_the_block_ends(
-        self, scripted
-    ):
-        cache = scripted()
-        with (
-            patch("receipts.scan_store.redis.Redis") as client_class,
-            scan_store.pinned() as client,
-        ):
-            assert client is client_class.return_value
-            client.close.assert_not_called()
-
-        client_class.assert_called_once_with(
-            connection_pool=cache.connection_pool, single_connection_client=True
-        )
-        client.close.assert_called_once_with()
-
-    def test_releases_the_connection_when_the_block_fails(self, scripted):
-        scripted()
-        with (
-            patch("receipts.scan_store.redis.Redis") as client_class,
-            pytest.raises(RuntimeError),
-            scan_store.pinned(),
-        ):
-            raise RuntimeError
-
-        client_class.return_value.close.assert_called_once_with()
-
-
-def _accept(client, photo=b"jpeg-bytes", digest="digest-1"):
+def _accept(photo=b"jpeg-bytes", digest="digest-1"):
     return scan_store.accept(
-        client,
         OWNER,
         SCAN_ID,
         photo=photo,
@@ -117,10 +78,10 @@ class TestAcceptReplies:
     @override_settings(
         SCAN_PENDING_BYTES_MAX=1000, SCAN_RESULT_TTL=60, SCAN_REQUEUE_AFTER=600
     )
-    def test_a_new_scan(self):
-        client = _client([b"accepted", 1, b"queued", CAPTURED_AT.encode(), None])
+    def test_a_new_scan(self, scripted):
+        client = scripted([b"accepted", 1, b"queued", CAPTURED_AT.encode(), None])
 
-        accepted = _accept(client)
+        accepted = _accept()
 
         assert accepted == Accepted(
             record=ScanRecord(
@@ -146,11 +107,10 @@ class TestAcceptReplies:
             "",
         ]
 
-    def test_a_new_scan_keeps_how_the_phone_shows_its_capture_time(self):
-        client = _client([b"accepted", 1, b"queued", CAPTURED_AT.encode(), None])
+    def test_a_new_scan_keeps_how_the_phone_shows_its_capture_time(self, scripted):
+        client = scripted([b"accepted", 1, b"queued", CAPTURED_AT.encode(), None])
 
         scan_store.accept(
-            client,
             OWNER,
             SCAN_ID,
             photo=b"jpeg-bytes",
@@ -163,12 +123,12 @@ class TestAcceptReplies:
         ((_, _, args),) = client.calls
         assert args[-1] == "7:05 PM"
 
-    def test_a_replay(self):
-        client = _client(
+    def test_a_replay(self, scripted):
+        scripted(
             [b"replay", 0, b"ready", CAPTURED_AT.encode(), b'{"en_shop_name": "X"}']
         )
 
-        accepted = _accept(client)
+        accepted = _accept()
 
         assert accepted == Accepted(
             record=ScanRecord(
@@ -188,23 +148,25 @@ class TestAcceptReplies:
             ([b"full"], ScanStoreFullError),
         ],
     )
-    def test_refusals(self, reply, error):
-        with pytest.raises(error):
-            _accept(_client(reply))
+    def test_refusals(self, scripted, reply, error):
+        scripted(reply)
 
-    def test_an_unknown_status_is_an_error(self):
-        client = _client([b"replay", 0, b"archived", CAPTURED_AT.encode(), None])
+        with pytest.raises(error):
+            _accept()
+
+    def test_an_unknown_status_is_an_error(self, scripted):
+        scripted([b"replay", 0, b"archived", CAPTURED_AT.encode(), None])
 
         with pytest.raises(ValueError, match="archived"):
-            _accept(client)
+            _accept()
 
 
 class TestLookupAndConfirmReplies:
     @override_settings(SCAN_REQUEUE_AFTER=600)
-    def test_lookup(self):
-        client = _client([b"queued", CAPTURED_AT.encode(), None, 1])
+    def test_lookup(self, scripted):
+        client = scripted([b"queued", CAPTURED_AT.encode(), None, 1])
 
-        record, stuck = scan_store.lookup(client, OWNER, SCAN_ID)
+        record, stuck = scan_store.lookup(OWNER, SCAN_ID)
 
         assert record == ScanRecord("queued", CAPTURED_AT, None)
         assert stuck is True
@@ -212,65 +174,39 @@ class TestLookupAndConfirmReplies:
         assert source is scan_store._LOOKUP
         assert (keys, args) == ([STATE], [600_000])
 
-    def test_lookup_of_an_unknown_scan(self):
+    def test_lookup_of_an_unknown_scan(self, scripted):
+        scripted([None, None, None, 0])
+
         with pytest.raises(KeyError):
-            scan_store.lookup(_client([None, None, None, 0]), OWNER, SCAN_ID)
+            scan_store.lookup(OWNER, SCAN_ID)
 
-    def test_lookup_of_a_deleted_scan(self):
+    def test_lookup_of_a_deleted_scan(self, scripted):
+        scripted([b"deleted", None, None, 0])
+
         with pytest.raises(ScanDeletedError):
-            scan_store.lookup(_client([b"deleted", None, None, 0]), OWNER, SCAN_ID)
+            scan_store.lookup(OWNER, SCAN_ID)
 
-    @pytest.mark.parametrize(("published", "flag"), [(True, "1"), (False, "0")])
-    def test_confirm(self, published, flag):
-        client = _client([b"processing", CAPTURED_AT.encode(), None])
+    def test_confirm(self, scripted):
+        client = scripted([b"processing", CAPTURED_AT.encode(), None])
 
-        record = scan_store.confirm(client, OWNER, SCAN_ID, published=published)
+        record = scan_store.confirm(OWNER, SCAN_ID)
 
         assert record == ScanRecord("processing", CAPTURED_AT, None)
         ((source, keys, args),) = client.calls
         assert source is scan_store._CONFIRM
-        assert (keys, args) == ([STATE], [flag])
+        assert (keys, args) == ([STATE], [])
 
-    def test_confirm_of_a_scan_that_expired(self):
+    def test_confirm_of_a_scan_that_expired(self, scripted):
+        scripted([None, None, None])
+
         with pytest.raises(KeyError):
-            scan_store.confirm(
-                _client([None, None, None]), OWNER, SCAN_ID, published=True
-            )
+            scan_store.confirm(OWNER, SCAN_ID)
 
-    def test_confirm_of_a_deleted_scan(self):
+    def test_confirm_of_a_deleted_scan(self, scripted):
+        scripted([b"deleted", None, None])
+
         with pytest.raises(ScanDeletedError):
-            scan_store.confirm(
-                _client([b"deleted", None, None]), OWNER, SCAN_ID, published=True
-            )
-
-
-class TestWaitForDisk:
-    @override_settings(SCAN_WAITAOF_TIMEOUT_MS=2000)
-    @pytest.mark.parametrize(("reply", "on_disk"), [([1, 0], True), ([0, 0], False)])
-    def test_asks_for_the_local_fsync_only(self, reply, on_disk):
-        client = MagicMock()
-        client.waitaof.return_value = reply
-
-        assert scan_store.wait_for_disk(client) is on_disk
-        client.waitaof.assert_called_once_with(1, 0, 2000)
-
-
-class TestCheckAof:
-    def test_asks_redis_to_wait_for_nothing_on_disk(self):
-        """An error is all it is for: no write of the upload came before it."""
-        client = MagicMock()
-        client.waitaof.return_value = [0, 0]
-
-        scan_store.check_aof(client)
-
-        client.waitaof.assert_called_once_with(1, 0, 1)
-
-    def test_a_redis_that_cannot_says_so(self):
-        client = MagicMock()
-        client.waitaof.side_effect = redis.ResponseError("appendonly is disabled")
-
-        with pytest.raises(redis.ResponseError):
-            scan_store.check_aof(client)
+            scan_store.confirm(OWNER, SCAN_ID)
 
 
 class TestWorkerReplies:
@@ -419,27 +355,23 @@ class TestPushTokenCommands:
 
 
 def _accept_real(owner=OWNER, scan_id=SCAN_ID, photo=b"jpeg-bytes", label=None):
-    with scan_store.pinned() as client:
-        return scan_store.accept(
-            client,
-            owner,
-            scan_id,
-            photo=photo,
-            digest=f"digest-of-{photo!r}",
-            filename="receipt.jpg",
-            captured_at=CAPTURED_AT,
-            captured_label=label,
-        )
+    return scan_store.accept(
+        owner,
+        scan_id,
+        photo=photo,
+        digest=f"digest-of-{photo!r}",
+        filename="receipt.jpg",
+        captured_at=CAPTURED_AT,
+        captured_label=label,
+    )
 
 
-def _confirm_real(owner=OWNER, scan_id=SCAN_ID, published=True):
-    with scan_store.pinned() as client:
-        return scan_store.confirm(client, owner, scan_id, published=published)
+def _confirm_real(owner=OWNER, scan_id=SCAN_ID):
+    return scan_store.confirm(owner, scan_id)
 
 
 def _lookup_real(owner=OWNER, scan_id=SCAN_ID):
-    with scan_store.pinned() as client:
-        return scan_store.lookup(client, owner, scan_id)
+    return scan_store.lookup(owner, scan_id)
 
 
 def _pending(redis_db):
@@ -548,28 +480,6 @@ class TestAcceptOnRedis:
 
         assert _pending(redis_db) == (10, {f"{OWNER}:scan-2".encode(): b"10"})
         assert redis_db.zcard("scan:pending:expiry") == 1
-
-
-@pytest.mark.redis
-class TestWaitForDiskOnRedis:
-    def test_a_redis_with_aof_passes_the_check(self, aof_redis):
-        with scan_store.pinned() as client:
-            scan_store.check_aof(client)
-
-    def test_the_accepted_writes_reach_the_aof(self, aof_redis):
-        with scan_store.pinned() as client:
-            scan_store.accept(
-                client,
-                OWNER,
-                SCAN_ID,
-                photo=b"jpeg-bytes",
-                digest="d",
-                filename="receipt.jpg",
-                captured_at=CAPTURED_AT,
-            )
-            scan_store.confirm(client, OWNER, SCAN_ID, published=True)
-
-            assert scan_store.wait_for_disk(client) is True
 
 
 def _claim(task_id="task-1", fence="fence-1"):
@@ -764,7 +674,7 @@ class TestRequeueOnRedis:
         redis_db.hset(STATE, "deadline_ms", 1)
         assert _lookup_real()[1] is True
 
-        record = _confirm_real(published=True)
+        record = _confirm_real()
 
         assert record.status == "queued"
         assert _lookup_real()[1] is False
@@ -780,7 +690,7 @@ class TestRequeueOnRedis:
         _accept_real()
         _claim()
 
-        record = _confirm_real(published=True)
+        record = _confirm_real()
 
         assert record.status == "processing"
         assert redis_db.hget(STATE, "fence") == b"fence-1"
@@ -880,62 +790,4 @@ class TestDeleteAndTokensOnRedis:
 
         scan_store.forget_push_token(OWNER)
 
-        assert scan_store.push_token(OWNER) is None
-
-
-@contextmanager
-def _out_of_memory(redis_db):
-    """The test Redis full: ``noeviction``, and ``maxmemory`` below what it uses.
-
-    It changes the whole test server for the block, and loads every script
-    again under it, as a Redis that just restarted would.
-    """
-    before = redis_db.config_get("maxmemory", "maxmemory-policy")
-    # The policy first, so a maxmemory below the usage never evicts anything.
-    redis_db.config_set("maxmemory-policy", "noeviction")
-    redis_db.config_set("maxmemory", 1)
-    redis_db.script_flush()
-    try:
-        yield
-    finally:
-        redis_db.config_set("maxmemory", before["maxmemory"])
-        redis_db.config_set("maxmemory-policy", before["maxmemory-policy"])
-
-
-@pytest.mark.redis
-class TestOutOfMemoryOnRedis:
-    """A full Redis refuses new photos, and nothing else a scan needs to end.
-
-    Ending a scan is what frees memory, so a Redis that refused it would stay
-    full until the photos expired, days later.
-    """
-
-    def test_only_a_new_photo_is_refused(self, redis_db):
-        _accept_real(scan_id="scan-1")
-        _confirm_real(scan_id="scan-1")
-        _accept_real(scan_id="scan-2")
-        _accept_real(scan_id="scan-3")
-        scan_store.set_push_token(OWNER, "ExponentPushToken[a]")
-        assert scan_store.claim(OWNER, "scan-1", task_id="t-1", fence="f-1")
-
-        with _out_of_memory(redis_db):
-            with pytest.raises(redis.exceptions.OutOfMemoryError):
-                _accept_real(scan_id="scan-4", photo=b"more-bytes")
-            # A worker still claims, releases and commits; the phone still
-            # checks and deletes its scans.
-            assert scan_store.claim(OWNER, "scan-2", task_id="t-2", fence="f-2")
-            assert scan_store.release(OWNER, "scan-2", fence="f-2")
-            assert _confirm_real(scan_id="scan-2").status == "queued"
-            assert _lookup_real(scan_id="scan-2")[0].status == "queued"
-            assert scan_store.commit(
-                OWNER, "scan-1", fence="f-1", status="ready", receipt_json="{}"
-            )
-            scan_store.delete(OWNER, "scan-2")
-            scan_store.forget_push_token(OWNER, "ExponentPushToken[a]")
-
-        # The commit and the delete dropped their photos and pending bytes.
-        assert redis_db.exists(f"scan:{OWNER}:scan-1:photo") == 0
-        assert redis_db.exists(f"scan:{OWNER}:scan-2:photo") == 0
-        assert _pending(redis_db) == (10, {f"{OWNER}:scan-3".encode(): b"10"})
-        assert redis_db.exists(f"scan:{OWNER}:scan-4") == 0
         assert scan_store.push_token(OWNER) is None

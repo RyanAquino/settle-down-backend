@@ -15,7 +15,7 @@ Add a standard license (MIT, Apache 2.0, etc.) if you intend to make it reusable
 ## Features
 
 - OCR receipt image processing with bilingual (Japanese/English) text extraction
-- Background receipt scans on a Celery worker, durable in Redis (AOF, `WAITAOF`), with an Expo push notification for each result
+- Background receipt scans on a Celery worker, with their state in Redis and an Expo push notification for each result
 - AI-powered line-item transcription; per-item, subset, coupon and points discounts are allocated to items in pure code and reconciled against the printed totals
 - Two-tier expense allocation: per-member itemization plus shared item splitting
 - Tax computation with floating-point equality verification against the declared total
@@ -90,7 +90,7 @@ Steps 2 to 8 are one pipeline, `receipts.services.scan_receipt`, which backgroun
 
 1. The app generates a scan ID (a UUID) and uploads the photo with `PUT /api/v1/receipts/scans/{scan_id}`, naming its installation in `X-Installation-Id`.
 2. One Lua script stores the photo and a `queued` scan in Redis, under a global cap on the bytes of photos not yet read.
-   The web service then publishes a Celery message, stamps the scan on the same connection, and answers `202` only after `WAITAOF` confirms both writes are on the local AOF on disk.
+   The web service then publishes a Celery message, stamps the scan with the time it was queued, and answers `202`.
    Anything short of that is a `503` with `Retry-After`, and the app uploads the same photo again, which is a replay rather than a second scan.
 3. A worker claims the scan (`queued` to `processing`, with a fresh fence token and a deadline), runs the same pipeline as Flow 1, and commits `ready`, `needs_review`, `unreadable` or `failed`.
    The commit only applies while the fence still matches and the scan was not deleted, and it drops the photo.
@@ -98,9 +98,9 @@ Steps 2 to 8 are one pipeline, `receipts.services.scan_receipt`, which backgroun
 5. The app picks the result up with `GET /api/v1/receipts/scans/{scan_id}`, saves it, and deletes the scan; unclaimed results expire after 7 days.
 
 ```
-  App --PUT photo--> API --accept, publish, WAITAOF--> Redis: scan + photo (DB 1), message (DB 2)
-                                                                  |
-                                    Celery worker <---------------+
+  App --PUT photo--> API --accept, publish--> Redis: scan + photo (DB 1), message (DB 2)
+                                                         |
+                                    Celery worker <------+
                                       | claim (fence) -> scan pipeline: OpenRouter, Cloudinary / catbox
                                       | commit (fence) -> Redis
                                       +-> push task -> Expo push API -> the phone
@@ -114,6 +114,15 @@ A worker that cannot reach Redis to claim, release or commit a scan retries the 
 A commit is first tried again within the run, and the scan store acknowledges the same fence committing twice, so a commit whose reply was lost still sends the push.
 There are no periodic jobs: a status check or an upload replay queues a stuck scan again (one `queued` for 10 minutes, or `processing` past its deadline).
 
+Redis runs with its default configuration, which saves a snapshot now and then and does not write each change to disk as it happens.
+A graceful restart keeps every scan and push token when Redis can save its snapshot to a volume.
+A crash loses what changed since the last snapshot, and a restart without a volume loses everything:
+
+- A scan in flight is gone, and its status check is a `404`.
+  The app keeps the photo until it has picked up the result, so it uploads the photo again under a new scan ID the next time it opens; the lost scan gets no push.
+- A scan can be read again and pushed twice when Redis comes back from a snapshot taken before it finished, which the app handles.
+- A lost push token comes back when the app next launches and registers it again.
+
 ## Tech Stack
 
 | Component | Purpose |
@@ -123,7 +132,7 @@ There are no periodic jobs: a status check or an upload replay queues a stuck sc
 | Pydantic | Data validation and serialization for OCR output and API schemas |
 | Pydantic AI (`pydantic-ai-slim`) | Agent framework wrapping OpenAI-compatible providers (OpenRouter, OpenAI/LLM7) for structured LLM output |
 | django-redis | Redis cache backend for tokens and metadata |
-| redis-py | The background scan store: Lua scripts and `WAITAOF` on the cache's Redis |
+| redis-py | The background scan store: Lua scripts on the cache's Redis |
 | Celery | The background scan worker and its Redis broker |
 | requests | HTTP client for Firebase Auth, the Settle Up REST API and image uploads |
 | cloudinary | Cloudinary Python SDK for image uploads |
@@ -133,7 +142,7 @@ There are no periodic jobs: a status check or an upload replay queues a stuck sc
 
 - **Python 3.14**, pinned in `.python-version`; `uv sync` downloads it if it is missing
 - **[uv](https://docs.astral.sh/uv/)** package manager
-- **Redis** (the cache backend is required for token and metadata caching); background scans need Redis 7.2 or later with AOF on (`appendonly yes`), as `docker-compose.yml` runs it
+- **Redis** (the cache backend is required for token and metadata caching); background scans need Redis 6.2 or later, with its default configuration
 - Credentials for the external services used by the app: an LLM API key, Cloudinary credentials, and Settle Up / Firebase credentials (see [Environment variables](#environment-variables))
 
 ## Getting Started
@@ -181,7 +190,6 @@ All variables are optional and default to an empty value unless noted otherwise.
 | `SCAN_PENDING_BYTES_MAX` | No | Bytes of accepted photos not yet read that Redis may hold; past it, an upload is a `503` with `Retry-After` | `209715200` (200 MiB) |
 | `SCAN_RESULT_TTL` | No | Seconds a finished scan's result, and a deleted scan's tombstone, are kept | `604800` (7 days) |
 | `SCAN_REQUEUE_AFTER` | No | Seconds after which a status check or upload replay queues a `queued` scan again | `600` |
-| `SCAN_WAITAOF_TIMEOUT_MS` | No | Milliseconds an upload waits for Redis to confirm its writes are on disk | `2000` |
 | `EXPO_ACCESS_TOKEN` | No | Sent as a bearer token to Expo's push API, when Expo push security is enabled | _(unset)_ |
 | `APP_AUTH` | No | Bearer token clients must send; when unset, every request is rejected | _(empty)_ |
 | `DJANGO_SECRET_KEY` | Yes, in production | Django `SECRET_KEY`; the fallback is an insecure key meant only for local development | _(insecure dev key)_ |
@@ -200,8 +208,7 @@ uv run celery -A settledown worker --pool prefork --concurrency 2 --loglevel INF
 ```
 
 The API listens on port **8000**.
-Background scans need the worker running and a Redis with AOF on: `docker compose up redis` starts one.
-A Redis container created before AOF was added to `docker-compose.yml` keeps running without it, and every scan upload is then a `503` that stores nothing (the log says why); recreate it with `docker compose up -d --force-recreate redis`.
+Background scans need the worker running and Redis: `docker compose up redis` starts one.
 On macOS, Celery's prefork pool spawns its children instead of forking them; on Linux, as in production, it forks.
 
 ### Running with Docker
@@ -213,7 +220,6 @@ The simplest way to run the app together with Redis and the background scan work
 docker compose up --build
 ```
 
-Redis runs with `--appendonly yes --appendfsync everysec --maxmemory-policy noeviction` and keeps its data in the `redis-data` volume, as background scans need.
 The `worker` service runs `celery -A settledown worker --pool prefork --concurrency 2` from the same image, with the same environment as the app.
 
 The image holds no secrets: `.env` is excluded from the build, and Compose passes it to the app at run time when there is one, so `APP_AUTH` and the upstream credentials come from it.
@@ -228,8 +234,7 @@ To build and run the image manually (without Compose), you must create a network
 docker build -t settledown .
 
 docker network create settledown
-docker run -d --name redis --network settledown -v settledown-redis:/data redis:8 \
-  redis-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
+docker run -d --name redis --network settledown redis:8
 docker run -p 8000:8000 --network settledown --env-file .env -e REDIS_URL=redis://redis:6379/1 settledown
 docker run -d --network settledown --env-file .env -e REDIS_URL=redis://redis:6379/1 settledown \
   uv run --no-sync celery -A settledown worker --pool prefork --concurrency 2
@@ -380,12 +385,12 @@ Upload a receipt photo to be scanned in the background (`multipart/form-data`).
 | `captured_at` | `str` | When the photo was taken: ISO 8601 with the phone's UTC offset in whole minutes, such as `2026-11-28T19:05:42.123+09:00` (at most 64 characters) |
 | `captured_label` | `str` (optional) | The capture time as the phone shows it, such as `7:05 PM` or `19:05`, for the push (one line, at most 32 characters); a replay keeps the first one |
 
-- `202`: accepted, and safely on disk; the scan finishes even if the app closes.
+- `202`: accepted; the scan finishes even if the app closes.
 - `200`: this photo was already uploaded under this ID (same SHA-256), so this is a replay and the body is the scan's current state.
 - `409`: a different photo was uploaded under this ID.
 - `410`: the scan was deleted.
 - `413`: the photo is larger than `RECEIPT_IMAGE_MAX_BYTES`; it is refused before it is stored.
-- `503`: try again after `Retry-After`: the pending photos fill `SCAN_PENDING_BYTES_MAX` (`Retry-After: 30`), or Redis or the broker cannot be reached, or Redis runs without AOF, or it did not confirm the writes on disk (`Retry-After: 5`).
+- `503`: try again after `Retry-After`: the pending photos fill `SCAN_PENDING_BYTES_MAX` (`Retry-After: 30`), or Redis or the broker cannot be reached (`Retry-After: 5`).
   Retry with the same photo and scan ID.
 
 ```bash
@@ -408,7 +413,7 @@ curl -X PUT "http://localhost:8000/api/v1/receipts/scans/0f8fad5b-d9cb-469f-a165
 
 #### `GET /api/v1/receipts/scans/{scan_id}`
 
-The scan's state: `200` with `ScanOut`, `404` when it is unknown or expired, `410` when it was deleted, and `503` with `Retry-After` when Redis cannot be reached.
+The scan's state: `200` with `ScanOut`, `404` when it is unknown, expired or lost in a Redis crash (upload the photo again under a new scan ID), `410` when it was deleted, and `503` with `Retry-After` when Redis cannot be reached.
 A scan that is stuck (`queued` for `SCAN_REQUEUE_AFTER`, or `processing` past its deadline) is queued again first, so it may come back `queued`.
 
 ```json
@@ -627,7 +632,7 @@ curl -X POST "http://localhost:8000/api/v1/settle-up/transactions/" \
 ## Testing
 
 Tests mock every external boundary (Firebase Auth, the Settle Up REST API via `requests`, the cache, the OCR agent, the image hosts, Expo's push API and the Celery broker), so **no live Redis or network access is required**.
-The tests marked `redis` are the exception: they run the scan store's Lua scripts, fencing, the pending-bytes cap and `WAITAOF` against a real Redis, and skip with the reason when none answers.
+The tests marked `redis` are the exception: they run the scan store's Lua scripts, fencing and the pending-bytes cap against a real Redis, and skip with the reason when none answers.
 The shared test fixture group has exactly two members: **Member 1** and **Member 2**.
 
 ```bash
@@ -640,9 +645,9 @@ uv run pytest --cov
 # Run a single test module
 uv run pytest settle_up/tests/test_transaction.py
 
-# A throwaway Redis with AOF for the tests marked redis (REDIS_TEST_URL defaults to
+# A throwaway Redis for the tests marked redis (REDIS_TEST_URL defaults to
 # redis://127.0.0.1:6380/15); they flush that one database before and after each test
-docker run -d --rm --name settledown-test-redis -p 127.0.0.1:6380:6379 redis:8 redis-server --appendonly yes
+docker run -d --rm --name settledown-test-redis -p 127.0.0.1:6380:6379 redis:8
 uv run pytest -m redis
 REQUIRE_REDIS=1 uv run pytest --cov   # as CI runs it: a missing Redis fails instead of skipping
 ```
@@ -707,8 +712,7 @@ Every job gets read-only repository access unless it needs more.
 
 Make **CI passed** the required status check for `main` in the branch protection settings: it is green only when every CI job passed.
 
-A service container cannot take a command, so both jobs turn AOF on with `scripts/turn-on-redis-aof.sh`, which runs `redis-cli CONFIG SET appendonly yes` in the service (`job.services.redis.id`) and waits for the AOF rewrite before the tests run.
-The same script turns AOF on in a local Redis container that was started without it.
+Both jobs run the `redis` tests on a `redis:8` service container with its default configuration.
 The service is published on port 6380, never the app's default 6379, so the default `REDIS_URL` and broker stay unreachable in CI and a test that forgets to mock the cache or the broker fails there.
 
 ## Deployment
@@ -719,11 +723,10 @@ Production runs on Railway, from the one image this repository builds:
 - **Worker service:** the same image, started with `uv run --no-sync celery -A settledown worker --pool prefork --concurrency 2`, with the same variables as the web service.
   Leave out `-Q`: without it the worker consumes both of its queues, `push` and `celery`.
   Each prefork child runs one long-lived event loop for its scans.
-- **Redis:** 7.2 or later (`WAITAOF`), with `appendonly yes`, `appendfsync everysec`, `maxmemory-policy noeviction` and a volume, so an accepted scan survives a restart and is never evicted.
+- **Redis:** 6.2 or later, with its default configuration.
   The broker uses database 2 of the same Redis unless `CELERY_BROKER_URL` says otherwise.
-  `SCAN_PENDING_BYTES_MAX` is the admission control for photos, not `maxmemory`: without a `maxmemory` (the default), `noeviction` changes nothing.
-  If you set one, keep it well above `SCAN_PENDING_BYTES_MAX` plus the cache, the broker and 7 days of results.
-  A full Redis refuses new uploads (`503`) but still lets workers finish scans and the app delete them, which frees memory; the broker on the same server, though, can neither publish nor deliver messages until it does.
+  A volume is recommended, so a restart keeps the scans in flight and the push tokens; nothing breaks without one, and a lost scan is uploaded again by the app (see [Flow 3](#flow-3---background-receipt-scans)).
+  `SCAN_PENDING_BYTES_MAX` caps the memory the photos waiting to be read take.
 - **Optional:** `EXPO_ACCESS_TOKEN`, when Expo push security is enabled.
 
 The broker's visibility timeout (900 s) sits above the hard time limit (300 s) plus the longest retry countdown, so a message normally comes back only when its worker is gone.
@@ -754,7 +757,7 @@ settledown/
 │   ├── scan_jobs.py            # Background scans from the web side: upload, status, discard
 │   ├── tasks.py                # Celery tasks: process_scan, notify_scan
 │   ├── services.py             # scan_receipt (the one scan pipeline), recalculate_receipt, response helpers
-│   ├── scan_store.py           # Background scans and push tokens in Redis (Lua scripts, fencing, WAITAOF)
+│   ├── scan_store.py           # Background scans and push tokens in Redis (Lua scripts, fencing)
 │   ├── expo_push.py            # Sending a push through Expo's push API
 │   ├── notifications.py        # Pure push copy for a finished scan
 │   ├── ocr.py                  # Pydantic AI receipt agents (OpenRouter, OpenAI/LLM7), read_receipt
@@ -790,7 +793,7 @@ settledown/
 - **Shared items are split evenly** across all active members; there are no per-member overrides.
 - **A receipt image is required for a transaction** (the URL field is optional, but the OCR flow always provides it).
 - **LLM errors raise `ModelRetry`;** a failed translation is logged and the model translates the text itself, so a blocked translator never fails a scan.
-- **Background scans need a durable Redis:** without AOF, or on Redis older than 7.2, every upload is a `503` and nothing is stored, and `appendfsync everysec` adds up to a second to each upload while `WAITAOF` waits for the fsync.
+- **A Redis crash loses the scans in flight:** the app uploads them again the next time it opens, with no push for them, and a scan can be pushed twice when Redis comes back from an older snapshot (see [Flow 3](#flow-3---background-receipt-scans)).
 - **Push receipts are not checked**, since there are no periodic jobs: a push Expo accepted but could not deliver goes unnoticed, and the app still picks the result up on launch and foreground.
 
 ---

@@ -1,18 +1,16 @@
 """A real Redis for the tests marked ``redis``.
 
-They exercise what a mock cannot: the scan store's Lua scripts, ``WAITAOF``,
-fencing and the pending-bytes cap. They use the Redis at ``REDIS_TEST_URL``
+They exercise what a mock cannot: the scan store's Lua scripts, fencing and
+the pending-bytes cap. They use the Redis at ``REDIS_TEST_URL``
 (default ``redis://127.0.0.1:6380/15``, a port the app never uses) and flush
 that one database before and after each test, so point it at a throwaway
 Redis (the fixture refuses database 0 and any database the app's own
 ``REDIS_URL`` or broker reaches, however the URL writes it), e.g.::
 
-    docker run -d --rm --name settledown-test-redis -p 127.0.0.1:6380:6379 \\
-        redis:8 redis-server --appendonly yes
+    docker run -d --rm --name settledown-test-redis -p 127.0.0.1:6380:6379 redis:8
 
 When no Redis answers there, the tests skip with the reason; with
-``REQUIRE_REDIS=1`` (as in CI) they fail instead. A test that uploads a scan
-(or calls ``WAITAOF``) uses ``aof_redis`` and also needs ``appendonly yes``.
+``REQUIRE_REDIS=1`` (as in CI) they fail instead.
 """
 
 import asyncio
@@ -122,18 +120,6 @@ def redis_db(request: pytest.FixtureRequest) -> Iterator[redis.Redis]:
     finally:
         client.flushdb()
         client.close()
-
-
-@pytest.fixture
-def aof_redis(redis_db: redis.Redis) -> redis.Redis:
-    """The test database, on a Redis that writes an append-only file.
-
-    Every test that uploads a scan needs it, since an upload is refused on a
-    Redis that cannot confirm its writes on disk; the others run without it.
-    """
-    if redis_db.config_get("appendonly").get("appendonly") != "yes":
-        _unusable(f"the Redis at {REDIS_TEST_URL} runs without appendonly yes")
-    return redis_db
 
 
 @pytest.fixture
