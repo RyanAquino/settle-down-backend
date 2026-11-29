@@ -132,9 +132,10 @@ def classify(error: Exception) -> Outcome:
 
     A ``ModelAPIError`` is a provider that could not be reached or timed out.
     An ``OSError`` is a socket timeout, or a photo download that failed with a
-    connection error, a timeout or a 5xx, which ``requests`` all raises as
-    ``OSError``. A photo its host no longer has (``PhotoGoneError``, a 4xx)
-    will not come back, so it fails the scan like anything unexpected.
+    connection error, a timeout, a 408, a 429 or a 5xx, which ``requests`` all
+    raises as ``OSError``. A photo its host no longer has (``PhotoGoneError``,
+    any other 4xx) will not come back, so it fails the scan like anything
+    unexpected.
     """
     if isinstance(error, ModelHTTPError):
         transient = error.status_code in {408, 429} or error.status_code >= 500

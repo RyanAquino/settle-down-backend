@@ -28,7 +28,7 @@ from pydantic_ai.exceptions import ContentFilterError
 from receipts import tasks
 from receipts.allocation import TranscriptionError
 from receipts.expo_push import PushTemporaryError
-from receipts.image_hosting import PhotoGoneError
+from receipts.image_hosting import PhotoGoneError, download_receipt_image
 from receipts.scan_store import Claim, FinishedScan, Held
 from receipts.schemas import OCRReceiptPostOut
 from receipts.tasks import (
@@ -301,6 +301,32 @@ class TestProcessScan:
         store.release.assert_called_once()
         retry.assert_called_once_with(countdown=15, exc=error)
         store.commit.assert_not_called()
+        destroy.assert_not_called()
+
+    @pytest.mark.parametrize("status_code", [408, 429])
+    def test_a_download_the_host_asks_to_try_later_is_retried(
+        self, store, download, pipeline, notify, destroy, status_code
+    ):
+        """A timeout or a rate limit on the CDN: the photo is still there, so
+        the scan is read again later and its photo kept."""
+        download.side_effect = download_receipt_image
+        answer = requests.Response()
+        answer.status_code = status_code
+        answer.url = PHOTO_URL
+
+        with (
+            patch("receipts.image_hosting.requests.get", return_value=answer),
+            patch.object(process_scan, "retry", side_effect=Retry()) as retry,
+            pytest.raises(Retry),
+        ):
+            _process()
+
+        pipeline.assert_not_awaited()
+        store.release.assert_called_once()
+        assert retry.call_args.kwargs["countdown"] == 15
+        assert isinstance(retry.call_args.kwargs["exc"], requests.HTTPError)
+        store.commit.assert_not_called()
+        notify.assert_not_called()
         destroy.assert_not_called()
 
     def test_a_photo_gone_from_its_host_fails_the_scan(

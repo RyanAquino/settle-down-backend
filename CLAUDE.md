@@ -96,7 +96,7 @@ The contract the app is built against is `openapi.json` plus the README's API re
   **An upload now waits for Cloudinary** (up to `UPSTREAM_HTTP_TIMEOUT` for each network operation; the app's upload timeout is at least 60 s), and a Cloudinary outage makes every new upload a 503.
   The request blocks on the Cloudinary SDK, which is fine: the scan routes are sync views, so Django runs each request in a worker thread of its own, off the event loop.
 - **The worker downloads the photo** (`image_hosting.download_receipt_image`, in the task body, inside the read's `try`) and passes the stored URL on as `receipt_image_url`; nothing is uploaded again.
-  A connection error, a timeout or a 5xx is an `OSError` (`requests`), so `tasks.classify` makes it temporary; a 4xx is `PhotoGoneError`, and the scan ends `failed`.
+  A connection error, a timeout, a 408, a 429 (`image_hosting.PASSING_CLIENT_ERRORS`) or a 5xx is an `OSError` (`requests`), so `tasks.classify` makes it temporary; any other 4xx is `PhotoGoneError`, and the scan ends `failed`.
 - **Redis runs with its default configuration**, so a crash loses what changed since its last snapshot (a graceful restart with a volume keeps everything).
   A lost scan's `GET` is a 404, and the app, which keeps the photo until it has the result, uploads it again under a new scan ID the next time it opens, with no push for the lost one.
   A scan can be read again and pushed twice when Redis comes back from a snapshot taken before it finished, which the app handles; a lost push token comes back when the app next launches.

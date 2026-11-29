@@ -116,8 +116,8 @@ Background scans (Flow 3) run the same read, allocation and response (`receipts.
 
 The scan state in Redis is the source of truth, and a Celery message is only a hint to look at it.
 A worker that dies leaves its message to be redelivered, and the redelivered message takes the scan back once the claim's deadline (the hard time limit plus a minute) has passed; until then it never touches a claim that may still commit.
-A temporary failure (model provider, network, a photo download that timed out or got a `5xx`, the soft time limit) is retried twice, 15 and 60 seconds later; a scan gets at most three claims, then ends `failed`.
-A photo download that gets a `4xx` means the photo is gone from Cloudinary, and the scan ends `failed` at once.
+A temporary failure (model provider, network, a photo download that timed out or got a `408`, a `429` or a `5xx`, the soft time limit) is retried twice, 15 and 60 seconds later; a scan gets at most three claims, then ends `failed`.
+A photo download that gets any other `4xx` means the photo is gone from Cloudinary, and the scan ends `failed` at once.
 A worker that cannot reach Redis to claim, release or commit a scan retries the message 30 seconds later instead of dropping it.
 A commit is first tried again within the run, and the scan store acknowledges the same fence committing twice, so a commit whose reply was lost still sends the push.
 There are no periodic jobs: a status check or an upload replay queues a stuck scan again (one `queued` for 10 minutes, or `processing` past its deadline).

@@ -295,8 +295,9 @@ def test_a_photo_the_host_no_longer_has_is_gone(status_code):
         download_receipt_image("https://res.cloudinary.com/r.jpg")
 
 
-@pytest.mark.parametrize("status_code", [500, 502, 503])
+@pytest.mark.parametrize("status_code", [408, 429, 500, 502, 503])
 def test_a_host_error_may_pass(status_code):
+    """A timeout, a rate limit or a server error: the photo is still there."""
     with (
         patch(
             "receipts.image_hosting.requests.get",

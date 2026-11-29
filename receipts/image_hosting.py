@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 class PhotoGoneError(Exception):
-    """The host no longer has the photo: it answered with a 4xx."""
+    """The host no longer has the photo: it answered with a 4xx that may not pass."""
 
 
 class PhotoRefusedError(Exception):
@@ -95,16 +95,21 @@ def cloudinary_destroy_file(public_id: str) -> None:
     )
 
 
+PASSING_CLIENT_ERRORS = frozenset({408, 429})
+"""The 4xx a photo host answers while it still has the photo: a timeout, a rate limit."""
+
+
 def download_receipt_image(url: str) -> bytes:
     """The bytes of a hosted photo.
 
-    Raises ``PhotoGoneError`` for a 4xx, after which the photo will not come
-    back, and what ``requests`` raises for a connection error, a timeout or a
-    5xx, which may pass.
+    Raises ``PhotoGoneError`` for a 4xx after which the photo will not come
+    back, and what ``requests`` raises for a connection error, a timeout, a
+    408, a 429 or a 5xx, which may pass.
     """
     response = requests.get(url, timeout=settings.UPSTREAM_HTTP_TIMEOUT)
-    if 400 <= response.status_code < 500:
-        raise PhotoGoneError(f"The photo host answered {response.status_code}")
+    status = response.status_code
+    if 400 <= status < 500 and status not in PASSING_CLIENT_ERRORS:
+        raise PhotoGoneError(f"The photo host answered {status}")
     response.raise_for_status()
     return response.content
 
