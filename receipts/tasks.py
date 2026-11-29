@@ -71,7 +71,11 @@ RETRY_COUNTDOWNS = (15, 60)
 # Seconds before each push retry; all below the broker's visibility timeout.
 PUSH_RETRY_COUNTDOWNS = (30, 120, 300)
 DESTROY_RETRY_COUNTDOWNS = (30, 120, 300)
-"""Seconds before each retry of a photo's destruction, below the visibility timeout."""
+"""Seconds before each retry of a photo's destruction, below the visibility timeout.
+
+No more of them than Celery's default ``max_retries`` (3), which would cut the
+last ones short.
+"""
 # Seconds before a scan whose scan store call failed is looked at again.
 REDIS_RETRY_COUNTDOWN = 30
 # Seconds between the tries of a commit whose call failed, within one run.
@@ -390,11 +394,7 @@ def _send_scan_push(owner: str, scan_id: str) -> None:
         scan_store.forget_push_token(owner, token)
 
 
-@shared_task(
-    bind=True,
-    name="receipts.destroy_photo",
-    max_retries=len(DESTROY_RETRY_COUNTDOWNS),
-)
+@shared_task(bind=True, name="receipts.destroy_photo")
 def destroy_photo(self: Task[[str], None], public_id: str) -> None:
     """Destroy a hosted photo that never became a receipt.
 

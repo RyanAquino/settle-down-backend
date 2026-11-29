@@ -19,6 +19,7 @@ import pytest
 import redis
 import requests
 from billiard.exceptions import SoftTimeLimitExceeded
+from celery import Task
 from celery.exceptions import OperationalError, Retry
 from cloudinary.exceptions import Error as CloudinaryError
 from cloudinary.exceptions import GeneralError, RateLimited
@@ -841,6 +842,13 @@ class TestDestroyPhoto:
         assert record.getMessage() == (
             f"Could not destroy photo {PHOTO_ID} yet; trying again"
         )
+
+    def test_celerys_own_retry_cap_lets_every_countdown_run(self):
+        """The task stops retrying itself after its countdowns, and Celery's
+        default cap must not stop it sooner."""
+        assert destroy_photo.max_retries == Task.max_retries
+        assert Task.max_retries is not None
+        assert len(DESTROY_RETRY_COUNTDOWNS) <= Task.max_retries
 
     def test_gives_up_after_three_retries_and_logs(self, cloudinary_destroy, caplog):
         cloudinary_destroy.side_effect = GeneralError("down")
