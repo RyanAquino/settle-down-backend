@@ -887,6 +887,27 @@ class TestOnRedis:
         published.assert_not_called()
         destroyed.assert_not_called()
 
+    def test_a_redis_that_refuses_writes_hosts_nothing(
+        self, client, redis_db, published, model_and_hosts, destroyed
+    ):
+        """It still serves reads (a failed snapshot, a replica after a failover),
+        so the upload fails before its photo is hosted: no retry leaves another
+        photo on Cloudinary that nothing refers to."""
+        redis_db.config_set("min-replicas-to-write", 1)
+        try:
+            responses = [_put(client) for _ in range(3)]
+        finally:
+            redis_db.config_set("min-replicas-to-write", 0)
+
+        assert [r.status_code for r in responses] == [503, 503, 503]
+        assert [r["Retry-After"] for r in responses] == ["5", "5", "5"]
+        model_and_hosts.cloudinary.assert_not_called()
+        published.assert_not_called()
+
+        assert _put(client).status_code == 202
+        model_and_hosts.cloudinary.assert_called_once()
+        destroyed.assert_not_called()
+
     def test_an_upload_that_lost_the_race_destroys_its_photo(
         self, client, redis_db, published, model_and_hosts, destroyed
     ):

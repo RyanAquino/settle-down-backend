@@ -90,6 +90,7 @@ Background scans (Flow 3) run the same read, allocation and response (`receipts.
 
 1. The app generates a scan ID (a UUID) and uploads the photo with `PUT /api/v1/receipts/scans/{scan_id}`, naming its installation in `X-Installation-Id`.
 2. The web service first looks the scan ID up in Redis: a known ID is answered from there (a replay, a conflict or a deleted scan), and nothing is hosted.
+   A new ID is reserved for a minute, so a Redis that cannot take writes fails the upload before its photo is hosted.
    A new scan's photo is hosted on Cloudinary, and one Lua script stores a `queued` scan with the photo's URL and public ID; Redis never holds the photo itself.
    The web service then publishes a Celery message, stamps the scan with the time it was queued, and answers `202`.
    Anything short of that is a `503` with `Retry-After`, and the app uploads the same photo again, which is a replay rather than a second scan.
@@ -130,7 +131,7 @@ A photo that never becomes a receipt is destroyed on Cloudinary, with its CDN co
 
 A `ready` or `needs_review` scan's photo is never destroyed: it is the receipt's image, which the app files to Settle Up.
 A destroy task that cannot be queued is logged and never fails the upload, the delete or the scan.
-A photo stays on Cloudinary when the web service hosted it but could not store the scan (it crashed, or Redis failed; the retry hosts the photo again), when a scan expires unfinished or Redis loses it, and when a destroy task cannot be queued or keeps failing.
+A photo stays on Cloudinary when the web service hosted it but could not store the scan (it crashed, or Redis failed after the reservation; the retry hosts the photo again), when a scan expires unfinished or Redis loses it, and when a destroy task cannot be queued or keeps failing.
 
 Redis runs with its default configuration, which saves a snapshot now and then and does not write each change to disk as it happens.
 A graceful restart keeps every scan and push token when Redis can save its snapshot to a volume.

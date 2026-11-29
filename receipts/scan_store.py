@@ -12,9 +12,13 @@ compare clocks.
 
 - ``recognise`` answers an upload under a known ID, before its photo is
   hosted: a replay when the photo digest matches, a conflict when it does not,
-  and a deleted ID stays deleted. It stores nothing.
-- ``accept`` stores a ``queued`` scan with its hosted photo's reference, or
-  answers as ``recognise`` does when the ID became known in the meantime.
+  and a deleted ID stays deleted. A new ID gets a brief reservation, a hash
+  with no status that every script reads as unknown: a write, so a Redis that
+  refuses writes (a failed snapshot, a replica after a failover) fails the
+  upload before its photo is hosted, not after.
+- ``accept`` stores a ``queued`` scan with its hosted photo's reference in
+  place of the reservation, or answers as ``recognise`` does when the ID
+  became known in the meantime.
 - ``claim`` moves a scan from ``queued`` to ``processing`` with a fresh fence
   token and a deadline (the hard time limit plus a minute), so a duplicate
   message finds it taken. It also takes back a scan whose deadline has passed.
@@ -61,6 +65,9 @@ SCAN_STATUSES: tuple[ScanStatus, ...] = (
 FinishedStatus = Literal["ready", "needs_review", "unreadable", "failed"]
 
 PUSH_TOKEN_TTL_SECONDS = 90 * 24 * 60 * 60
+RESERVATION_SECONDS = 60
+"""How long ``recognise`` reserves a new ID; a scan accepted after it expired
+is stored all the same, so it only bounds what a failed upload leaves."""
 # How long a claim holds a scan: the hard time limit, plus a minute for the
 # worker to notice and record what happened.
 CLAIM_GRACE_SECONDS = 60
@@ -174,12 +181,19 @@ end
 
 _RECOGNISE = _LUA_HELPERS + """
 local key = KEYS[1]
-local digest, requeue_after = ARGV[1], tonumber(ARGV[2])
-return known(key, digest, now(), requeue_after) or {'new'}
+local digest, requeue_after, reserve_ms = ARGV[1], tonumber(ARGV[2]), ARGV[3]
+local at = now()
+local found = known(key, digest, at, requeue_after)
+if found then
+  return found
+end
+redis.call('HSET', key, 'reserved_ms', at)
+redis.call('PEXPIRE', key, reserve_ms)
+return {'new'}
 """
-"""Returns ``{'new'}`` for an unknown ID, and otherwise what ``known`` does:
-``{'deleted'}``, ``{'conflict'}`` or ``{'replay', needs_message, status,
-captured_at, result}``."""
+"""Returns ``{'new'}`` for an unknown ID, after reserving it, and otherwise
+what ``known`` does: ``{'deleted'}``, ``{'conflict'}`` or ``{'replay',
+needs_message, status, captured_at, result}``."""
 
 _ACCEPT = _LUA_HELPERS + """
 local key = KEYS[1]
@@ -191,6 +205,7 @@ local found = known(key, digest, at, requeue_after)
 if found then
   return found
 end
+redis.call('DEL', key)
 redis.call('HSET', key,
   'status', 'queued', 'digest', digest, 'photo_url', photo_url,
   'photo_id', photo_id, 'captured_at', captured_at, 'attempts', 0,
@@ -389,8 +404,10 @@ def recognise(owner: str, scan_id: str, *, digest: str) -> Accepted | None:
     """An upload of a photo with this digest under a known ID; None for a new ID.
 
     A known ID is a replay (an ``Accepted`` that was not ``created``), and
-    stuck scans ask for a message as ``lookup`` says. Nothing is stored, so
-    the caller hosts the photo of a new scan only.
+    stuck scans ask for a message as ``lookup`` says, so the caller hosts the
+    photo of a new scan only. A new ID is reserved for ``RESERVATION_SECONDS``
+    first, so a Redis that refuses writes raises here, before anything is
+    hosted; the reservation is unknown to every other call.
 
     Raises ``ScanDeletedError`` or ``ScanConflictError`` (another photo under
     this ID).
@@ -399,7 +416,11 @@ def recognise(owner: str, scan_id: str, *, digest: str) -> Accepted | None:
         _run(
             _RECOGNISE,
             (_state_key(owner, scan_id),),
-            (digest, settings.SCAN_REQUEUE_AFTER * 1000),
+            (
+                digest,
+                settings.SCAN_REQUEUE_AFTER * 1000,
+                RESERVATION_SECONDS * 1000,
+            ),
         )
     )
     if _text(reply[0]) == "new":
@@ -417,7 +438,7 @@ def accept(
     captured_at: str,
     captured_label: str | None,
 ) -> Accepted:
-    """Store a new scan with its hosted photo's reference.
+    """Store a new scan with its hosted photo's reference, in place of its reservation.
 
     An ID that became known since ``recognise`` said it was new is answered
     as ``recognise`` would answer it, and stores nothing: ``created`` is False.

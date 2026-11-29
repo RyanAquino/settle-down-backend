@@ -9,6 +9,7 @@ accepting, replays, conflicts, tombstones, fencing and lazy requeueing (see
 from unittest.mock import MagicMock, patch
 
 import pytest
+import redis
 from django.test import override_settings
 
 from receipts import scan_store
@@ -76,12 +77,16 @@ def _accept(digest="digest-1", captured_label=None):
 class TestRecogniseReplies:
     @override_settings(SCAN_REQUEUE_AFTER=600)
     def test_a_new_id(self, scripted):
+        """It is reserved for the time its photo takes to be hosted."""
         client = scripted([b"new"])
 
         assert scan_store.recognise(OWNER, SCAN_ID, digest="digest-1") is None
         ((source, keys, args),) = client.calls
         assert source is scan_store._RECOGNISE
-        assert (keys, args) == ([STATE], ["digest-1", 600_000])
+        assert (keys, args) == (
+            [STATE],
+            ["digest-1", 600_000, scan_store.RESERVATION_SECONDS * 1000],
+        )
 
     @pytest.mark.parametrize(
         ("reply", "accepted"),
@@ -468,9 +473,45 @@ class TestAcceptOnRedis:
         with pytest.raises(ScanDeletedError):
             _accept_real()
 
-    def test_recognising_a_new_id_stores_nothing(self, redis_db):
+    def test_recognising_a_new_id_only_reserves_it_briefly(self, redis_db):
+        """A write before the photo is hosted, so a Redis that refuses writes
+        fails the upload first. Until the accept the ID is still unknown."""
         assert _recognise_real() is None
         assert _recognise_real() is None
+
+        assert redis_db.keys("scan:*") == [STATE.encode()]
+        assert redis_db.hgetall(STATE).keys() == {b"reserved_ms"}
+        assert 0 < redis_db.pttl(STATE) <= scan_store.RESERVATION_SECONDS * 1000
+        with pytest.raises(KeyError):
+            _lookup_real()
+        with pytest.raises(KeyError):
+            _confirm_real()
+        assert _claim() is None
+        assert scan_store.claim_push(OWNER, SCAN_ID) is None
+
+        accepted = _accept_real()
+
+        assert accepted.created is True
+        assert b"reserved_ms" not in redis_db.hgetall(STATE)
+        assert redis_db.ttl(STATE) > scan_store.RESERVATION_SECONDS
+
+    def test_a_reserved_id_deleted_before_its_accept_stays_deleted(self, redis_db):
+        assert _recognise_real() is None
+
+        assert scan_store.delete(OWNER, SCAN_ID) == Discarded(None, None)
+
+        with pytest.raises(ScanDeletedError):
+            _accept_real()
+
+    def test_a_redis_that_refuses_writes_fails_the_recognise(self, redis_db):
+        """One that failed a snapshot, a replica after a failover, or one with
+        too few replicas: it still serves reads."""
+        redis_db.config_set("min-replicas-to-write", 1)
+        try:
+            with pytest.raises(redis.ResponseError, match="NOREPLICAS"):
+                _recognise_real()
+        finally:
+            redis_db.config_set("min-replicas-to-write", 0)
 
         assert redis_db.keys("scan:*") == []
 
