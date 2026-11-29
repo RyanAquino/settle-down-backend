@@ -412,7 +412,7 @@ Upload a receipt photo to be scanned in the background (`multipart/form-data`).
   Retry with the same photo and scan ID.
 
 A replay, a conflict and a deleted scan are answered from Redis before anything is hosted.
-A new scan waits for its photo's upload to Cloudinary, which can take up to `UPSTREAM_HTTP_TIMEOUT` for each network operation of the upload.
+A new scan waits for its photo's upload to Cloudinary: each try to connect waits up to 5 seconds (four tries, so an unreachable Cloudinary is a `503` in about 20 seconds), and each read up to `UPSTREAM_HTTP_TIMEOUT`.
 
 ```bash
 curl -X PUT "http://localhost:8000/api/v1/receipts/scans/0f8fad5b-d9cb-469f-a165-70867728950e" \

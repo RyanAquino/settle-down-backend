@@ -93,7 +93,9 @@ The contract the app is built against is `openapi.json` plus the README's API re
   A replay that needs no message is answered with what `recognise` read.
   A Cloudinary failure that may pass is `ScanUnavailableError` with `Retry-After: 30` (every retry sends the whole photo again); Redis or the broker down is one with `Retry-After: 5`; the phone retries with the same bytes, which is a replay (200), never a second scan.
   A photo Cloudinary refuses (a 400, `cloudinary.exceptions.BadRequest`: over the plan's size limit, or not an image it reads) is `image_hosting.PhotoRefusedError`, which `put_scan` answers with the 413 the app already treats as final (it asks for a retake); a 503 there would have the app resend the same bytes forever, pausing all its requests each time.
-  **An upload now waits for Cloudinary** (up to `UPSTREAM_HTTP_TIMEOUT` for each network operation; the app's upload timeout is at least 60 s), and a Cloudinary outage makes every new upload a 503.
+  **An upload now waits for Cloudinary**, and a Cloudinary outage makes every new upload a 503.
+  Each Cloudinary call passes `urllib3.Timeout(connect=CLOUDINARY_CONNECT_TIMEOUT, read=UPSTREAM_HTTP_TIMEOUT)` (`image_hosting._cloudinary_timeout`), which the SDK hands to urllib3 as is.
+  The SDK keeps urllib3's default retries, which try a connection four times even for a POST, so an unreachable Cloudinary fails in about 20 s, within the app's upload timeout (at least 60 s); a plain 30 s timeout held such an upload for 2 minutes, and the phone never saw the 503 or its `Retry-After`.
   The request blocks on the Cloudinary SDK, which is fine: the scan routes are sync views, so Django runs each request in a worker thread of its own, off the event loop.
 - **The worker downloads the photo** (`image_hosting.download_receipt_image`, in the task body, inside the read's `try`) and passes the stored URL on as `receipt_image_url`; nothing is uploaded again.
   A connection error, a timeout, a 408, a 429 (`image_hosting.PASSING_CLIENT_ERRORS`) or a 5xx is an `OSError` (`requests`), so `tasks.classify` makes it temporary; any other 4xx is `PhotoGoneError`, and the scan ends `failed`.

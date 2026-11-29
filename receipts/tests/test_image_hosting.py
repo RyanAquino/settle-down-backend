@@ -8,8 +8,10 @@ import logging
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import cloudinary.uploader
 import pytest
 import requests
+import urllib3
 from cloudinary.exceptions import (
     AuthorizationRequired,
     BadRequest,
@@ -22,6 +24,7 @@ from django.conf import settings
 from django.test import override_settings
 
 from receipts.image_hosting import (
+    CLOUDINARY_CONNECT_TIMEOUT,
     HostedPhoto,
     PhotoGoneError,
     PhotoRefusedError,
@@ -37,6 +40,15 @@ CREDENTIALS = override_settings(
     CLOUDINARY_API_KEY="key",
     CLOUDINARY_API_SECRET="secret",
 )
+SDK_REQUEST = cloudinary.uploader._http.request
+"""The SDK's real HTTP call, kept before the conftest stops every test reaching it."""
+
+
+def _assert_split_timeout(timeout):
+    """A connection to Cloudinary waits 5 s, and each read the upstream timeout."""
+    assert isinstance(timeout, urllib3.Timeout)
+    assert timeout.connect_timeout == CLOUDINARY_CONNECT_TIMEOUT == 5
+    assert timeout.read_timeout == settings.UPSTREAM_HTTP_TIMEOUT
 
 
 def test_catbox_upload_posts_the_bytes_under_their_name_and_returns_the_url():
@@ -79,12 +91,13 @@ def test_cloudinary_upload_signs_each_call_and_returns_the_https_url_and_id():
     assert hosted == HostedPhoto(url="https://res.cloudinary.com/r.jpg", public_id="r")
     config.assert_not_called()
     assert cloud_upload.call_args.args == (b"jpeg-bytes",)
-    assert cloud_upload.call_args.kwargs == {
+    kwargs = dict(cloud_upload.call_args.kwargs)
+    _assert_split_timeout(kwargs.pop("timeout"))
+    assert kwargs == {
         "filename": "receipt.jpg",
         "cloud_name": "cloud",
         "api_key": "key",
         "api_secret": "secret",
-        "timeout": settings.UPSTREAM_HTTP_TIMEOUT,
     }
 
 
@@ -177,6 +190,36 @@ def test_a_photo_cloudinary_refuses_is_hosted_on_catbox_by_a_synchronous_scan():
     catbox.assert_called_once_with(b"jpeg-bytes", "receipt.jpg")
 
 
+@CREDENTIALS
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: cloudinary_upload_file(b"jpeg-bytes", "receipt.jpg"),
+        lambda: cloudinary_destroy_file("r"),
+    ],
+    ids=["upload", "destroy"],
+)
+def test_an_unreachable_cloudinary_fails_well_within_the_apps_upload_timeout(call):
+    """urllib3 tries a connection four times, POST included, and each try waits
+    for the connect timeout alone: about 20 s in all, where the app gives an
+    upload at least 60 s, so the phone gets the 503 and its Retry-After."""
+    attempts = []
+
+    def unreachable(address, timeout, *args, **kwargs):
+        attempts.append((address, timeout))
+        raise TimeoutError("timed out")
+
+    with (
+        patch("cloudinary.uploader._http.request", SDK_REQUEST),
+        patch("urllib3.util.connection.create_connection", side_effect=unreachable),
+        pytest.raises(CloudinaryError, match="ConnectTimeoutError"),
+    ):
+        call()
+
+    assert [address for address, _ in attempts] == [("api.cloudinary.com", 443)] * 4
+    assert sum(timeout for _, timeout in attempts) <= 20
+
+
 def test_both_hosts_failing_raises_the_catbox_error(caplog):
     with (
         patch(
@@ -218,14 +261,15 @@ def test_a_destroy_signs_each_call_and_clears_the_cdn_copy():
         cloudinary_destroy_file("r")
 
     config.assert_not_called()
-    destroy.assert_called_once_with(
-        "r",
-        invalidate=True,
-        cloud_name="cloud",
-        api_key="key",
-        api_secret="secret",
-        timeout=settings.UPSTREAM_HTTP_TIMEOUT,
-    )
+    kwargs = dict(destroy.call_args.kwargs)
+    _assert_split_timeout(kwargs.pop("timeout"))
+    assert destroy.call_args.args == ("r",)
+    assert kwargs == {
+        "invalidate": True,
+        "cloud_name": "cloud",
+        "api_key": "key",
+        "api_secret": "secret",
+    }
 
 
 @CREDENTIALS
@@ -240,7 +284,7 @@ def test_the_sdk_sends_a_destroy_that_invalidates_the_cdn(result):
 
     kwargs = request.call_args.kwargs
     assert kwargs["url"] == "https://api.cloudinary.com/v1_1/cloud/image/destroy"
-    assert kwargs["timeout"] == settings.UPSTREAM_HTTP_TIMEOUT
+    _assert_split_timeout(kwargs["timeout"])
     fields = dict(kwargs["fields"])
     assert (fields["public_id"], fields["invalidate"], fields["api_key"]) == (
         "r",

@@ -15,10 +15,22 @@ from dataclasses import dataclass
 import cloudinary
 import cloudinary.uploader
 import requests
+import urllib3
 from cloudinary.exceptions import BadRequest
 from django.conf import settings
 
 logger = logging.getLogger(__name__)
+
+CLOUDINARY_CONNECT_TIMEOUT = 5.0
+"""Seconds each try to connect to Cloudinary may take.
+
+The SDK leaves urllib3's retries on, which try a connection four times, POST
+included, so an unreachable Cloudinary fails in about 20 s: well within the
+app's upload timeout (at least 60 s), which then gets the 503 and its
+Retry-After. Each read still waits up to ``UPSTREAM_HTTP_TIMEOUT``.
+"""
+PASSING_CLIENT_ERRORS = frozenset({408, 429})
+"""The 4xx a photo host answers while it still has the photo: a timeout, a rate limit."""
 
 
 class PhotoGoneError(Exception):
@@ -53,6 +65,13 @@ def catbox_upload_file(data: bytes, filename: str) -> str:
     return response.text.strip()
 
 
+def _cloudinary_timeout() -> urllib3.Timeout:
+    """The timeout of a Cloudinary call, which the SDK hands to urllib3 as is."""
+    return urllib3.Timeout(
+        connect=CLOUDINARY_CONNECT_TIMEOUT, read=settings.UPSTREAM_HTTP_TIMEOUT
+    )
+
+
 def cloudinary_upload_file(data: bytes, filename: str) -> HostedPhoto:
     """Upload to Cloudinary and return the hosted file's HTTPS URL and public ID.
 
@@ -69,7 +88,7 @@ def cloudinary_upload_file(data: bytes, filename: str) -> HostedPhoto:
             cloud_name=settings.CLOUDINARY_CLOUD_NAME,
             api_key=settings.CLOUDINARY_API_KEY,
             api_secret=settings.CLOUDINARY_API_SECRET,
-            timeout=settings.UPSTREAM_HTTP_TIMEOUT,
+            timeout=_cloudinary_timeout(),
         )
     except BadRequest as error:
         raise PhotoRefusedError(str(error)) from error
@@ -91,12 +110,8 @@ def cloudinary_destroy_file(public_id: str) -> None:
         cloud_name=settings.CLOUDINARY_CLOUD_NAME,
         api_key=settings.CLOUDINARY_API_KEY,
         api_secret=settings.CLOUDINARY_API_SECRET,
-        timeout=settings.UPSTREAM_HTTP_TIMEOUT,
+        timeout=_cloudinary_timeout(),
     )
-
-
-PASSING_CLIENT_ERRORS = frozenset({408, 429})
-"""The 4xx a photo host answers while it still has the photo: a timeout, a rate limit."""
 
 
 def download_receipt_image(url: str) -> bytes:
