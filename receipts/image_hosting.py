@@ -1,11 +1,16 @@
 """Hosting for receipt photos: Cloudinary, falling back to catbox.moe.
 
-Each host takes the photo's bytes and the file name it was uploaded with, so
-the synchronous scan (an upload in hand) and the background worker (bytes kept
-in Redis) host a photo the same way.
+Each host takes the photo's bytes and the file name it was uploaded with.
+
+The synchronous scan hosts the photo after it was read, on Cloudinary or, if
+that fails, on catbox.moe. A background scan's photo is hosted on Cloudinary
+alone, when it is uploaded: a photo that never becomes a receipt is destroyed
+again, and a catbox upload is public and cannot be. The worker downloads the
+photo back from its URL.
 """
 
 import logging
+from dataclasses import dataclass
 
 import cloudinary
 import cloudinary.uploader
@@ -13,6 +18,18 @@ import requests
 from django.conf import settings
 
 logger = logging.getLogger(__name__)
+
+
+class PhotoGoneError(Exception):
+    """The host no longer has the photo: it answered with a 4xx."""
+
+
+@dataclass(frozen=True)
+class HostedPhoto:
+    """A photo on Cloudinary: its HTTPS URL, and the public ID that destroys it."""
+
+    url: str
+    public_id: str
 
 
 def catbox_upload_file(data: bytes, filename: str) -> str:
@@ -27,8 +44,8 @@ def catbox_upload_file(data: bytes, filename: str) -> str:
     return response.text.strip()
 
 
-def cloudinary_upload_file(data: bytes, filename: str) -> str:
-    """Upload to Cloudinary and return the hosted file's HTTPS URL.
+def cloudinary_upload_file(data: bytes, filename: str) -> HostedPhoto:
+    """Upload to Cloudinary and return the hosted file's HTTPS URL and public ID.
 
     The credentials go with each call instead of into the SDK's global config,
     so uploads running in parallel threads share no mutable state.
@@ -41,20 +58,52 @@ def cloudinary_upload_file(data: bytes, filename: str) -> str:
         api_secret=settings.CLOUDINARY_API_SECRET,
         timeout=settings.UPSTREAM_HTTP_TIMEOUT,
     )
-    url: str = upload_result["secure_url"]
-    return url
+    return HostedPhoto(
+        url=upload_result["secure_url"], public_id=upload_result["public_id"]
+    )
+
+
+def cloudinary_destroy_file(public_id: str) -> None:
+    """Delete a photo from Cloudinary, and its cached copies from the CDN.
+
+    A photo that is already gone counts as destroyed: Cloudinary answers "not
+    found" without an error. Raises ``cloudinary.exceptions.Error`` when
+    Cloudinary cannot be reached or answers with an error.
+    """
+    cloudinary.uploader.destroy(
+        public_id,
+        invalidate=True,
+        cloud_name=settings.CLOUDINARY_CLOUD_NAME,
+        api_key=settings.CLOUDINARY_API_KEY,
+        api_secret=settings.CLOUDINARY_API_SECRET,
+        timeout=settings.UPSTREAM_HTTP_TIMEOUT,
+    )
+
+
+def download_receipt_image(url: str) -> bytes:
+    """The bytes of a hosted photo.
+
+    Raises ``PhotoGoneError`` for a 4xx, after which the photo will not come
+    back, and what ``requests`` raises for a connection error, a timeout or a
+    5xx, which may pass.
+    """
+    response = requests.get(url, timeout=settings.UPSTREAM_HTTP_TIMEOUT)
+    if 400 <= response.status_code < 500:
+        raise PhotoGoneError(f"The photo host answered {response.status_code}")
+    response.raise_for_status()
+    return response.content
 
 
 def upload_receipt_image(data: bytes, filename: str) -> str:
     """Host the receipt photo on Cloudinary, or on catbox.moe if that fails.
 
-    A catbox failure propagates: the photo could not be hosted anywhere.
+    Any Cloudinary failure (config, network, API error) falls back to catbox,
+    and is logged with its traceback so the root cause is not lost. A catbox
+    failure propagates: the photo could not be hosted anywhere.
     """
     try:
-        return cloudinary_upload_file(data, filename)
+        return cloudinary_upload_file(data, filename).url
     except Exception:
-        # Any Cloudinary failure (config, network, API error) falls back to
-        # catbox; keep the traceback so the root cause is not lost.
         logger.warning(
             "Cloudinary upload failed; falling back to catbox", exc_info=True
         )

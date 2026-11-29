@@ -1,7 +1,7 @@
 """A real Redis for the tests marked ``redis``.
 
-They exercise what a mock cannot: the scan store's Lua scripts, fencing and
-the pending-bytes cap. They use the Redis at ``REDIS_TEST_URL``
+They exercise what a mock cannot: the scan store's Lua scripts, replays,
+tombstones and fencing. They use the Redis at ``REDIS_TEST_URL``
 (default ``redis://127.0.0.1:6380/15``, a port the app never uses) and flush
 that one database before and after each test, so point it at a throwaway
 Redis (the fixture refuses database 0 and any database the app's own
@@ -26,7 +26,7 @@ from django.test import override_settings
 from redis.connection import parse_url
 
 from receipts import tasks
-from receipts.tasks import notify_scan, process_scan
+from receipts.tasks import destroy_photo, notify_scan, process_scan
 
 REDIS_TEST_URL = os.environ.get("REDIS_TEST_URL", "redis://127.0.0.1:6380/15")
 REQUIRE_REDIS = os.environ.get("REQUIRE_REDIS") == "1"
@@ -77,13 +77,29 @@ def _no_real_broker() -> Iterator[None]:
     """Fail a test that would publish a real Celery message.
 
     The broker is the developer's own Redis. A test that queues a task
-    patches ``receipts.scan_jobs._publish`` or the task's ``delay``, which
-    takes precedence.
+    patches ``receipts.scan_jobs._publish``, ``destroy_later`` or the task's
+    ``delay``, which takes precedence.
     """
     reached = AssertionError("a test reached the real Celery broker")
     with (
         patch.object(process_scan, "apply_async", side_effect=reached),
         patch.object(notify_scan, "apply_async", side_effect=reached),
+        patch.object(destroy_photo, "apply_async", side_effect=reached),
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _no_real_cloudinary() -> Iterator[None]:
+    """Fail a test that would call the real Cloudinary API: an upload or a destroy.
+
+    The settings read ``.env``, so a developer's real credentials are loaded
+    here. A test of the SDK's own request patches
+    ``cloudinary.uploader._http.request`` itself, which takes precedence.
+    """
+    with patch(
+        "cloudinary.uploader._http.request",
+        side_effect=AssertionError("a test reached the real Cloudinary API"),
     ):
         yield
 

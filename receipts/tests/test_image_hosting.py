@@ -1,17 +1,33 @@
-"""Receipt-image hosting: Cloudinary (primary) and catbox.moe (fallback)."""
+"""Receipt-image hosting: Cloudinary (primary) and catbox.moe (fallback).
+
+Also the background scan's side of Cloudinary: downloading a hosted photo for
+the worker, and destroying one that never became a receipt.
+"""
 
 import logging
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import requests
+from cloudinary.exceptions import Error as CloudinaryError
 from django.conf import settings
 from django.test import override_settings
 
 from receipts.image_hosting import (
+    HostedPhoto,
+    PhotoGoneError,
     catbox_upload_file,
+    cloudinary_destroy_file,
     cloudinary_upload_file,
+    download_receipt_image,
     upload_receipt_image,
+)
+
+CREDENTIALS = override_settings(
+    CLOUDINARY_CLOUD_NAME="cloud",
+    CLOUDINARY_API_KEY="key",
+    CLOUDINARY_API_SECRET="secret",
 )
 
 
@@ -39,12 +55,8 @@ def test_a_catbox_error_page_is_never_returned_as_the_url():
             catbox_upload_file(b"jpeg-bytes", "receipt.jpg")
 
 
-@override_settings(
-    CLOUDINARY_CLOUD_NAME="cloud",
-    CLOUDINARY_API_KEY="key",
-    CLOUDINARY_API_SECRET="secret",
-)
-def test_cloudinary_upload_signs_each_call_and_returns_the_https_url():
+@CREDENTIALS
+def test_cloudinary_upload_signs_each_call_and_returns_the_https_url_and_id():
     with (
         patch("receipts.image_hosting.cloudinary.config") as config,
         patch("receipts.image_hosting.cloudinary.uploader.upload") as cloud_upload,
@@ -52,10 +64,11 @@ def test_cloudinary_upload_signs_each_call_and_returns_the_https_url():
         cloud_upload.return_value = {
             "secure_url": "https://res.cloudinary.com/r.jpg",
             "url": "http://res.cloudinary.com/r.jpg",
+            "public_id": "r",
         }
-        url = cloudinary_upload_file(b"jpeg-bytes", "receipt.jpg")
+        hosted = cloudinary_upload_file(b"jpeg-bytes", "receipt.jpg")
 
-    assert url == "https://res.cloudinary.com/r.jpg"
+    assert hosted == HostedPhoto(url="https://res.cloudinary.com/r.jpg", public_id="r")
     config.assert_not_called()
     assert cloud_upload.call_args.args == (b"jpeg-bytes",)
     assert cloud_upload.call_args.kwargs == {
@@ -67,11 +80,7 @@ def test_cloudinary_upload_signs_each_call_and_returns_the_https_url():
     }
 
 
-@override_settings(
-    CLOUDINARY_CLOUD_NAME="cloud",
-    CLOUDINARY_API_KEY="key",
-    CLOUDINARY_API_SECRET="secret",
-)
+@CREDENTIALS
 def test_cloudinary_sends_raw_bytes_as_a_file_part_named_after_the_upload():
     """The real SDK takes the bytes and names the multipart file ``filename``."""
     with (
@@ -106,3 +115,117 @@ def test_both_hosts_failing_raises_the_catbox_error(caplog):
     catbox.assert_called_once_with(b"jpeg-bytes", "receipt.jpg")
     (record,) = caplog.records
     assert record.exc_info[1].args == ("cloudinary down",)
+
+
+def test_the_fallback_answers_with_the_cloudinary_url():
+    with patch(
+        "receipts.image_hosting.cloudinary_upload_file",
+        return_value=HostedPhoto(url="https://res.cloudinary.com/r.jpg", public_id="r"),
+    ):
+        assert (
+            upload_receipt_image(b"jpeg-bytes", "receipt.jpg")
+            == "https://res.cloudinary.com/r.jpg"
+        )
+
+
+@CREDENTIALS
+def test_a_destroy_signs_each_call_and_clears_the_cdn_copy():
+    with (
+        patch("receipts.image_hosting.cloudinary.config") as config,
+        patch("receipts.image_hosting.cloudinary.uploader.destroy") as destroy,
+    ):
+        destroy.return_value = {"result": "ok"}
+        cloudinary_destroy_file("r")
+
+    config.assert_not_called()
+    destroy.assert_called_once_with(
+        "r",
+        invalidate=True,
+        cloud_name="cloud",
+        api_key="key",
+        api_secret="secret",
+        timeout=settings.UPSTREAM_HTTP_TIMEOUT,
+    )
+
+
+def _cloudinary_answer(status, body):
+    return SimpleNamespace(status=status, data=body, headers={})
+
+
+@CREDENTIALS
+@pytest.mark.parametrize("result", [b'{"result": "ok"}', b'{"result": "not found"}'])
+def test_the_sdk_sends_a_destroy_that_invalidates_the_cdn(result):
+    """A photo already gone is no error: destroying it again changes nothing."""
+    with patch(
+        "cloudinary.uploader._http.request",
+        return_value=_cloudinary_answer(200, result),
+    ) as request:
+        cloudinary_destroy_file("r")
+
+    kwargs = request.call_args.kwargs
+    assert kwargs["url"] == "https://api.cloudinary.com/v1_1/cloud/image/destroy"
+    assert kwargs["timeout"] == settings.UPSTREAM_HTTP_TIMEOUT
+    fields = dict(kwargs["fields"])
+    assert (fields["public_id"], fields["invalidate"], fields["api_key"]) == (
+        "r",
+        "1",
+        "key",
+    )
+    assert "signature" in fields
+
+
+@CREDENTIALS
+def test_a_destroy_cloudinary_refuses_raises_its_error():
+    with (
+        patch(
+            "cloudinary.uploader._http.request",
+            return_value=_cloudinary_answer(500, b'{"error": {"message": "down"}}'),
+        ),
+        pytest.raises(CloudinaryError, match="down"),
+    ):
+        cloudinary_destroy_file("r")
+
+
+def _download_answer(status_code, content=b""):
+    response = requests.Response()
+    response.status_code = status_code
+    response._content = content
+    response.url = "https://res.cloudinary.com/r.jpg"
+    return response
+
+
+def test_a_download_returns_the_hosted_bytes():
+    with patch(
+        "receipts.image_hosting.requests.get",
+        return_value=_download_answer(200, b"jpeg-bytes"),
+    ) as get:
+        photo = download_receipt_image("https://res.cloudinary.com/r.jpg")
+
+    assert photo == b"jpeg-bytes"
+    get.assert_called_once_with(
+        "https://res.cloudinary.com/r.jpg", timeout=settings.UPSTREAM_HTTP_TIMEOUT
+    )
+
+
+@pytest.mark.parametrize("status_code", [400, 403, 404, 410, 499])
+def test_a_photo_the_host_no_longer_has_is_gone(status_code):
+    with (
+        patch(
+            "receipts.image_hosting.requests.get",
+            return_value=_download_answer(status_code),
+        ),
+        pytest.raises(PhotoGoneError, match=str(status_code)),
+    ):
+        download_receipt_image("https://res.cloudinary.com/r.jpg")
+
+
+@pytest.mark.parametrize("status_code", [500, 502, 503])
+def test_a_host_error_may_pass(status_code):
+    with (
+        patch(
+            "receipts.image_hosting.requests.get",
+            return_value=_download_answer(status_code),
+        ),
+        pytest.raises(requests.HTTPError),
+    ):
+        download_receipt_image("https://res.cloudinary.com/r.jpg")

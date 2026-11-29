@@ -7,6 +7,7 @@ from kombu.transport.redis import Transport
 
 from receipts.scan_store import CLAIM_GRACE_SECONDS
 from receipts.tasks import (
+    DESTROY_RETRY_COUNTDOWNS,
     PUSH_RETRY_COUNTDOWNS,
     REDIS_RETRY_COUNTDOWN,
     RETRY_COUNTDOWNS,
@@ -71,6 +72,7 @@ class TestWorkerConfiguration:
         countdowns = (
             *RETRY_COUNTDOWNS,
             *PUSH_RETRY_COUNTDOWNS,
+            *DESTROY_RETRY_COUNTDOWNS,
             REDIS_RETRY_COUNTDOWN,
             hold + 1,  # the longest a held claim waits before looking again
         )
@@ -97,6 +99,7 @@ class TestWorkerConfiguration:
 
         assert router.route({}, "receipts.notify_scan")["queue"].name == "push"
         assert router.route({}, "receipts.process_scan")["queue"].name == "celery"
+        assert router.route({}, "receipts.destroy_photo")["queue"].name == "celery"
         # A worker started without -Q (as compose and Railway start it)
         # consumes both, and with the priority strategy BRPOP always looks at
         # the push queue first.

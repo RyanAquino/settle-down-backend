@@ -2,11 +2,10 @@
 
 The mocked tests pin how replies are read and which keys and arguments each
 script gets. The tests marked ``redis`` run the Lua scripts themselves:
-accepting, replays, conflicts, tombstones, the pending-bytes cap, fencing and
-lazy requeueing (see ``conftest.py`` for the Redis they need).
+accepting, replays, conflicts, tombstones, fencing and lazy requeueing (see
+``conftest.py`` for the Redis they need).
 """
 
-import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -17,12 +16,12 @@ from receipts.scan_store import (
     PUSH_TOKEN_TTL_SECONDS,
     Accepted,
     Claim,
+    Discarded,
     FinishedScan,
     Held,
     ScanConflictError,
     ScanDeletedError,
     ScanRecord,
-    ScanStoreFullError,
 )
 
 OWNER = "8d1f2b8e-5f6a-4c47-9a39-0d6a3f0b7c11"
@@ -30,9 +29,8 @@ OTHER_OWNER = "3b4c5d6e-7f80-4912-a3b4-c5d6e7f80912"
 SCAN_ID = "0f8fad5b-d9cb-469f-a165-70867728950e"
 CAPTURED_AT = "2026-11-28T19:05:42.123+09:00"
 STATE = f"scan:{OWNER}:{SCAN_ID}"
-PHOTO = f"scan:{OWNER}:{SCAN_ID}:photo"
-PENDING = ("scan:pending:bytes", "scan:pending:sizes", "scan:pending:expiry")
-MEMBER = f"{OWNER}:{SCAN_ID}"
+PHOTO_URL = "https://res.cloudinary.com/demo/image/upload/v1/abc.jpg"
+PHOTO_ID = "abc"
 
 
 class ScriptedRedis:
@@ -63,21 +61,59 @@ def scripted():
         yield answer
 
 
-def _accept(photo=b"jpeg-bytes", digest="digest-1"):
+def _accept(digest="digest-1", captured_label=None):
     return scan_store.accept(
         OWNER,
         SCAN_ID,
-        photo=photo,
         digest=digest,
-        filename="receipt.jpg",
+        photo_url=PHOTO_URL,
+        photo_id=PHOTO_ID,
         captured_at=CAPTURED_AT,
+        captured_label=captured_label,
     )
+
+
+class TestRecogniseReplies:
+    @override_settings(SCAN_REQUEUE_AFTER=600)
+    def test_a_new_id(self, scripted):
+        client = scripted([b"new"])
+
+        assert scan_store.recognise(OWNER, SCAN_ID, digest="digest-1") is None
+        ((source, keys, args),) = client.calls
+        assert source is scan_store._RECOGNISE
+        assert (keys, args) == ([STATE], ["digest-1", 600_000])
+
+    @pytest.mark.parametrize(
+        ("reply", "accepted"),
+        [
+            (
+                [b"replay", 0, b"ready", CAPTURED_AT.encode(), b"{}"],
+                Accepted(ScanRecord("ready", CAPTURED_AT, "{}"), False, False),
+            ),
+            (
+                [b"replay", 1, b"queued", CAPTURED_AT.encode(), None],
+                Accepted(ScanRecord("queued", CAPTURED_AT, None), False, True),
+            ),
+        ],
+    )
+    def test_a_replay(self, scripted, reply, accepted):
+        scripted(reply)
+
+        assert scan_store.recognise(OWNER, SCAN_ID, digest="digest-1") == accepted
+
+    @pytest.mark.parametrize(
+        ("reply", "error"),
+        [([b"deleted"], ScanDeletedError), ([b"conflict"], ScanConflictError)],
+    )
+    def test_refusals(self, scripted, reply, error):
+        scripted(reply)
+
+        with pytest.raises(error):
+            scan_store.recognise(OWNER, SCAN_ID, digest="digest-1")
 
 
 class TestAcceptReplies:
-    @override_settings(
-        SCAN_PENDING_BYTES_MAX=1000, SCAN_RESULT_TTL=60, SCAN_REQUEUE_AFTER=600
-    )
+    @override_settings(SCAN_RESULT_TTL=60, SCAN_REQUEUE_AFTER=600)
     def test_a_new_scan(self, scripted):
         client = scripted([b"accepted", 1, b"queued", CAPTURED_AT.encode(), None])
 
@@ -92,38 +128,26 @@ class TestAcceptReplies:
         )
         ((source, keys, args),) = client.calls
         assert source is scan_store._ACCEPT
-        assert keys == [STATE, PHOTO, *PENDING]
+        assert keys == [STATE]
         assert args == [
-            MEMBER,
             "digest-1",
-            len(b"jpeg-bytes"),
-            "receipt.jpg",
+            PHOTO_URL,
+            PHOTO_ID,
             CAPTURED_AT,
-            1000,
+            "",
             60_000,
             600_000,
-            b"jpeg-bytes",
-            1000,
-            "",
         ]
 
     def test_a_new_scan_keeps_how_the_phone_shows_its_capture_time(self, scripted):
         client = scripted([b"accepted", 1, b"queued", CAPTURED_AT.encode(), None])
 
-        scan_store.accept(
-            OWNER,
-            SCAN_ID,
-            photo=b"jpeg-bytes",
-            digest="digest-1",
-            filename="receipt.jpg",
-            captured_at=CAPTURED_AT,
-            captured_label="7:05 PM",
-        )
+        _accept(captured_label="7:05 PM")
 
         ((_, _, args),) = client.calls
-        assert args[-1] == "7:05 PM"
+        assert args[4] == "7:05 PM"
 
-    def test_a_replay(self, scripted):
+    def test_an_id_taken_in_the_meantime_is_a_replay(self, scripted):
         scripted(
             [b"replay", 0, b"ready", CAPTURED_AT.encode(), b'{"en_shop_name": "X"}']
         )
@@ -142,11 +166,7 @@ class TestAcceptReplies:
 
     @pytest.mark.parametrize(
         ("reply", "error"),
-        [
-            ([b"deleted"], ScanDeletedError),
-            ([b"conflict"], ScanConflictError),
-            ([b"full"], ScanStoreFullError),
-        ],
+        [([b"deleted"], ScanDeletedError), ([b"conflict"], ScanConflictError)],
     )
     def test_refusals(self, scripted, reply, error):
         scripted(reply)
@@ -212,21 +232,23 @@ class TestLookupAndConfirmReplies:
 class TestWorkerReplies:
     @override_settings(CELERY_TASK_TIME_LIMIT=300)
     def test_a_claim(self, scripted):
-        client = scripted([1, 2, b"jpeg-bytes", b"receipt.jpg", CAPTURED_AT.encode()])
+        """The scan is held for the hard time limit plus a minute."""
+        client = scripted(
+            [1, 2, PHOTO_URL.encode(), PHOTO_ID.encode(), CAPTURED_AT.encode()]
+        )
 
         claim = scan_store.claim(OWNER, SCAN_ID, task_id="task-1", fence="fence-1")
 
         assert claim == Claim(
             fence="fence-1",
             attempts=2,
-            photo=b"jpeg-bytes",
-            filename="receipt.jpg",
+            photo_url=PHOTO_URL,
+            photo_id=PHOTO_ID,
             captured_at=CAPTURED_AT,
         )
         ((source, keys, args),) = client.calls
         assert source is scan_store._CLAIM
-        assert keys == [STATE, PHOTO]
-        # Held for the hard time limit plus a minute.
+        assert keys == [STATE]
         assert args == ["task-1", "fence-1", 360_000]
 
     @pytest.mark.parametrize("reply", [[0, b"processing"], [0, b"ready"], [0, None]])
@@ -274,19 +296,25 @@ class TestWorkerReplies:
         )
         ((source, keys, args),) = client.calls
         assert source is scan_store._COMMIT
-        assert keys == [STATE, PHOTO, *PENDING]
-        assert args == [MEMBER, "fence-1", "ready", sent, 60_000]
+        assert keys == [STATE]
+        assert args == ["fence-1", "ready", sent, 60_000]
 
     @override_settings(SCAN_RESULT_TTL=60)
-    def test_delete(self, scripted):
-        client = scripted(1)
+    @pytest.mark.parametrize(
+        ("reply", "discarded"),
+        [
+            ([b"queued", PHOTO_ID.encode()], Discarded("queued", PHOTO_ID)),
+            ([b"deleted", None], Discarded("deleted", None)),
+            ([None, None], Discarded(None, None)),
+        ],
+    )
+    def test_delete(self, scripted, reply, discarded):
+        client = scripted(reply)
 
-        scan_store.delete(OWNER, SCAN_ID)
-
+        assert scan_store.delete(OWNER, SCAN_ID) == discarded
         ((source, keys, args),) = client.calls
         assert source is scan_store._DELETE
-        assert keys == [STATE, PHOTO, *PENDING]
-        assert args == [MEMBER, 60_000]
+        assert (keys, args) == ([STATE], [60_000])
 
     @pytest.mark.parametrize(
         ("reply", "finished"),
@@ -354,16 +382,20 @@ class TestPushTokenCommands:
 # Against a real Redis.
 
 
-def _accept_real(owner=OWNER, scan_id=SCAN_ID, photo=b"jpeg-bytes", label=None):
+def _accept_real(owner=OWNER, scan_id=SCAN_ID, digest="digest-1", label=None):
     return scan_store.accept(
         owner,
         scan_id,
-        photo=photo,
-        digest=f"digest-of-{photo!r}",
-        filename="receipt.jpg",
+        digest=digest,
+        photo_url=PHOTO_URL,
+        photo_id=PHOTO_ID,
         captured_at=CAPTURED_AT,
         captured_label=label,
     )
+
+
+def _recognise_real(digest="digest-1"):
+    return scan_store.recognise(OWNER, SCAN_ID, digest=digest)
 
 
 def _confirm_real(owner=OWNER, scan_id=SCAN_ID):
@@ -374,112 +406,81 @@ def _lookup_real(owner=OWNER, scan_id=SCAN_ID):
     return scan_store.lookup(owner, scan_id)
 
 
-def _pending(redis_db):
-    return (
-        int(redis_db.get("scan:pending:bytes") or 0),
-        redis_db.hgetall("scan:pending:sizes"),
-    )
-
-
 @pytest.mark.redis
 class TestAcceptOnRedis:
     @override_settings(SCAN_RESULT_TTL=7 * 24 * 60 * 60)
-    def test_a_new_scan_is_queued_with_its_photo(self, redis_db):
+    def test_a_new_scan_is_queued_with_its_photo_reference(self, redis_db):
+        assert _recognise_real() is None
+
         accepted = _accept_real()
 
         assert accepted.created is True
         assert accepted.needs_message is True
         assert accepted.record == ScanRecord("queued", CAPTURED_AT, None)
-        assert redis_db.get(PHOTO) == b"jpeg-bytes"
         state = redis_db.hgetall(STATE)
         assert state[b"status"] == b"queued"
         assert state[b"captured_at"] == CAPTURED_AT.encode()
-        assert state[b"filename"] == b"receipt.jpg"
-        # A phone that sent no capture time label gets no field for it.
-        assert b"captured_label" not in state
-        # The photo and the scan expire together, after 7 days.
-        assert redis_db.pexpiretime(PHOTO) == redis_db.pexpiretime(STATE)
+        assert (state[b"photo_url"], state[b"photo_id"]) == (
+            PHOTO_URL.encode(),
+            PHOTO_ID.encode(),
+        )
+        assert b"captured_label" not in state, "the phone sent no label"
+        assert redis_db.keys("scan:*") == [STATE.encode()], "no photo in Redis"
         assert 0 < redis_db.ttl(STATE) <= 7 * 24 * 60 * 60
-        assert _pending(redis_db) == (10, {MEMBER.encode(): b"10"})
 
     def test_the_same_photo_again_is_a_replay(self, redis_db):
         _accept_real()
         _confirm_real()
 
+        recognised = _recognise_real()
         replay = _accept_real()
 
+        assert recognised == replay
         assert replay.created is False
         assert replay.needs_message is False
         assert replay.record.status == "queued"
-        # Counted once.
-        assert _pending(redis_db)[0] == 10
 
     def test_a_replay_of_a_scan_never_queued_asks_for_a_message(self, redis_db):
-        _accept_real()  # the publish failed: never confirmed
+        """Its publish failed, so it was never confirmed."""
+        _accept_real()
 
-        replay = _accept_real()
+        recognised = _recognise_real()
 
-        assert replay.created is False
-        assert replay.needs_message is True
+        assert recognised is not None
+        assert (recognised.created, recognised.needs_message) == (False, True)
 
     def test_a_different_photo_under_a_known_id_conflicts(self, redis_db):
         _accept_real()
 
         with pytest.raises(ScanConflictError):
-            _accept_real(photo=b"other-bytes")
+            _recognise_real(digest="digest-2")
+        with pytest.raises(ScanConflictError):
+            _accept_real(digest="digest-2")
 
-        assert redis_db.get(PHOTO) == b"jpeg-bytes"
+        assert redis_db.hget(STATE, "digest") == b"digest-1"
 
     def test_a_deleted_scan_stays_deleted(self, redis_db):
         _accept_real()
         scan_store.delete(OWNER, SCAN_ID)
 
         with pytest.raises(ScanDeletedError):
+            _recognise_real()
+        with pytest.raises(ScanDeletedError):
             _accept_real()
 
+    def test_recognising_a_new_id_stores_nothing(self, redis_db):
+        assert _recognise_real() is None
+        assert _recognise_real() is None
+
+        assert redis_db.keys("scan:*") == []
+
     def test_another_owners_scan_is_not_found(self, redis_db):
+        """The same ID is a separate scan for another owner."""
         _accept_real()
 
         with pytest.raises(KeyError):
             _lookup_real(owner=OTHER_OWNER)
-        # The same ID is a separate scan for another owner.
-        assert _accept_real(owner=OTHER_OWNER, photo=b"other-bytes").created is True
-
-    @override_settings(SCAN_PENDING_BYTES_MAX=15)
-    def test_the_pending_bytes_cap_refuses_until_a_scan_ends(self, redis_db):
-        _accept_real(scan_id="scan-1")
-
-        with pytest.raises(ScanStoreFullError):
-            _accept_real(scan_id="scan-2", photo=b"more-bytes")
-        assert redis_db.exists(f"scan:{OWNER}:scan-2") == 0
-
-        claim = scan_store.claim(OWNER, "scan-1", task_id="t", fence="f")
-        assert claim is not None
-        assert scan_store.commit(
-            OWNER, "scan-1", fence="f", status="failed", receipt_json=None
-        )
-        assert _accept_real(scan_id="scan-2", photo=b"more-bytes").created is True
-
-    @override_settings(SCAN_PENDING_BYTES_MAX=15)
-    def test_a_deleted_scan_releases_its_pending_bytes(self, redis_db):
-        _accept_real(scan_id="scan-1")
-        scan_store.delete(OWNER, "scan-1")
-
-        assert _pending(redis_db) == (0, {})
-        assert _accept_real(scan_id="scan-2", photo=b"more-bytes").created is True
-
-    def test_a_photo_that_expired_releases_its_pending_bytes(self, redis_db):
-        with override_settings(SCAN_RESULT_TTL=1):
-            _accept_real(scan_id="scan-1")
-        assert _pending(redis_db)[0] == 10
-
-        time.sleep(1.05)
-        assert redis_db.exists(f"scan:{OWNER}:scan-1:photo") == 0
-        with override_settings(SCAN_PENDING_BYTES_MAX=15):
-            assert _accept_real(scan_id="scan-2", photo=b"more-bytes").created
-
-        assert _pending(redis_db) == (10, {f"{OWNER}:scan-2".encode(): b"10"})
-        assert redis_db.zcard("scan:pending:expiry") == 1
+        assert _accept_real(owner=OTHER_OWNER, digest="digest-2").created is True
 
 
 def _claim(task_id="task-1", fence="fence-1"):
@@ -497,8 +498,8 @@ class TestFencingOnRedis:
         assert claim == Claim(
             fence="fence-1",
             attempts=1,
-            photo=b"jpeg-bytes",
-            filename="receipt.jpg",
+            photo_url=PHOTO_URL,
+            photo_id=PHOTO_ID,
             captured_at=CAPTURED_AT,
         )
         assert _lookup_real()[0].status == "processing"
@@ -550,9 +551,6 @@ class TestFencingOnRedis:
         record, stuck = _lookup_real()
         assert record == ScanRecord("ready", CAPTURED_AT, '{"a": 2}')
         assert stuck is False
-        # The photo and its pending bytes go with the commit.
-        assert redis_db.exists(PHOTO) == 0
-        assert _pending(redis_db) == (0, {})
         assert (
             scan_store.commit(
                 OWNER, SCAN_ID, fence="fence-1", status="failed", receipt_json=None
@@ -577,7 +575,6 @@ class TestFencingOnRedis:
             ScanRecord("ready", CAPTURED_AT, '{"a": 1}'),
             False,
         )
-        assert _pending(redis_db) == (0, {})
 
     def test_a_commit_tried_again_after_the_phone_deleted_the_scan_loses(
         self, redis_db
@@ -613,8 +610,9 @@ class TestFencingOnRedis:
         _accept_real()
         _claim()
 
-        scan_store.delete(OWNER, SCAN_ID)
+        discarded = scan_store.delete(OWNER, SCAN_ID)
 
+        assert discarded == Discarded("processing", PHOTO_ID)
         assert (
             scan_store.commit(
                 OWNER, SCAN_ID, fence="fence-1", status="ready", receipt_json="{}"
@@ -623,8 +621,6 @@ class TestFencingOnRedis:
         )
         with pytest.raises(ScanDeletedError):
             _lookup_real()
-        assert redis_db.exists(PHOTO) == 0
-        assert _pending(redis_db) == (0, {})
         assert scan_store.claim_push(OWNER, SCAN_ID) is None
 
     def test_a_release_puts_the_scan_back_for_its_retry(self, redis_db):
@@ -763,12 +759,28 @@ class TestPushClaimOnRedis:
 class TestDeleteAndTokensOnRedis:
     @override_settings(SCAN_RESULT_TTL=60)
     def test_deleting_an_unknown_scan_leaves_a_tombstone(self, redis_db):
-        scan_store.delete(OWNER, SCAN_ID)
+        """Deleted again, it finds the tombstone, which has no photo."""
+        assert scan_store.delete(OWNER, SCAN_ID) == Discarded(None, None)
 
         assert redis_db.hget(STATE, "status") == b"deleted"
         assert 55 < redis_db.ttl(STATE) <= 60
         with pytest.raises(ScanDeletedError):
             _accept_real()
+        assert scan_store.delete(OWNER, SCAN_ID) == Discarded("deleted", None)
+
+    @pytest.mark.parametrize("status", ["queued", "processing", "ready", "failed"])
+    def test_a_delete_says_what_the_scan_was_and_its_photo(self, redis_db, status):
+        """The caller destroys the photo of a scan that had not finished."""
+        _accept_real()
+        if status != "queued":
+            _claim()
+        if status in {"ready", "failed"}:
+            assert scan_store.commit(
+                OWNER, SCAN_ID, fence="fence-1", status=status, receipt_json=None
+            )
+
+        assert scan_store.delete(OWNER, SCAN_ID) == Discarded(status, PHOTO_ID)
+        assert redis_db.hgetall(STATE).keys() == {b"status", b"deleted_ms"}
 
     def test_a_push_token_is_kept_for_90_days(self, redis_db):
         scan_store.set_push_token(OWNER, "ExponentPushToken[a]")

@@ -1,13 +1,20 @@
 """Background scans as the web service sees them: upload, status and discard.
 
-An upload is accepted once the scan is stored and its message published.
-Until then the answer is "try again later" (``ScanUnavailableError``), and a
-retry with the same photo replays the upload instead of creating a second
-scan.
+An upload of a new scan ID hosts the photo on Cloudinary, then stores the scan
+with the photo's reference and publishes its message. An upload under a known
+ID is answered from Redis before anything is hosted: a retry with the same
+photo replays the upload instead of creating a second scan. Until a new scan
+is stored and published the answer is "try again later"
+(``ScanUnavailableError``).
 
 A status check or an upload replay also queues a stuck scan again (see
 ``receipts.scan_store.lookup``), which is how a scan recovers from a lost
 message without any periodic job.
+
+A photo that will never become a receipt is destroyed: one hosted for an
+upload whose ID another request took first, and the photo of a scan deleted
+before it finished. A finished scan's photo is the receipt's image, so a
+delete keeps it.
 """
 
 import hashlib
@@ -17,19 +24,23 @@ from dataclasses import dataclass
 import redis
 from celery.exceptions import OperationalError
 
-from receipts import scan_store
-from receipts.scan_store import ScanRecord
-from receipts.tasks import process_scan
+from receipts import image_hosting, scan_store
+from receipts.image_hosting import HostedPhoto
+from receipts.scan_store import Accepted, ScanRecord
+from receipts.tasks import destroy_later, process_scan
 
 logger = logging.getLogger(__name__)
 
-# Seconds a phone should wait before trying again.
-RETRY_AFTER_FULL = 30
+RETRY_AFTER_HOSTING = 30
+"""Seconds to wait after the photo host failed: every retry sends the photo again."""
 RETRY_AFTER_UNAVAILABLE = 5
+"""Seconds to wait after Redis or the broker failed."""
+
+_UNFINISHED = frozenset({"queued", "processing"})
 
 
 class ScanUnavailableError(Exception):
-    """The scan store or the broker cannot serve the request now; try again later."""
+    """The scan store, the broker or the photo host cannot serve the request now."""
 
     def __init__(self, message: str, *, retry_after: int) -> None:
         super().__init__(message)
@@ -55,42 +66,87 @@ def submit_scan(
     photo: bytes,
     filename: str,
     captured_at: str,
-    captured_label: str | None = None,
+    captured_label: str | None,
 ) -> Submitted:
     """Accept a scan upload, or replay one.
 
     Raises ``ScanDeletedError`` for a deleted scan, ``ScanConflictError`` for a
     different photo under a known ID, and ``ScanUnavailableError`` when the
-    pending-bytes cap is reached or Redis or the broker cannot be reached.
+    photo host, Redis or the broker cannot be reached, or the scan expired
+    before its message was recorded (a ``KeyError`` from ``confirm``).
     """
     digest = hashlib.sha256(photo).hexdigest()
     try:
-        accepted = scan_store.accept(
-            owner,
-            scan_id,
-            photo=photo,
-            digest=digest,
-            filename=filename,
-            captured_at=captured_at,
-            captured_label=captured_label,
-        )
+        accepted = scan_store.recognise(owner, scan_id, digest=digest)
+        if accepted is None:
+            accepted = _accept_new(
+                owner,
+                scan_id,
+                hosted=_host(scan_id, photo, filename),
+                digest=digest,
+                captured_at=captured_at,
+                captured_label=captured_label,
+            )
         record = accepted.record
         if accepted.needs_message:
             _publish(owner, scan_id)
             record = scan_store.confirm(owner, scan_id)
-    except scan_store.ScanStoreFullError as error:
-        logger.warning("Refused scan %s: the pending-bytes cap is reached", scan_id)
-        raise ScanUnavailableError(
-            "Too many photos are waiting to be read.", retry_after=RETRY_AFTER_FULL
-        ) from error
     except (redis.RedisError, OperationalError, KeyError) as error:
-        # KeyError: the scan expired between the accept and its confirmation.
         logger.exception("Could not accept scan %s", scan_id)
         raise ScanUnavailableError(
             "Scans cannot be accepted right now.",
             retry_after=RETRY_AFTER_UNAVAILABLE,
         ) from error
     return Submitted(record=record, created=accepted.created)
+
+
+def _host(scan_id: str, photo: bytes, filename: str) -> HostedPhoto:
+    """Host a new scan's photo on Cloudinary, or raise ``ScanUnavailableError``.
+
+    No catbox fallback: a photo that never becomes a receipt is destroyed, and
+    a catbox upload is public and permanent. The SDK blocks, which is fine in
+    this synchronous view: Django runs it in a worker thread of its own.
+    """
+    try:
+        return image_hosting.cloudinary_upload_file(photo, filename)
+    except Exception as error:
+        logger.exception("Could not host the photo of scan %s", scan_id)
+        raise ScanUnavailableError(
+            "The photo cannot be stored right now.", retry_after=RETRY_AFTER_HOSTING
+        ) from error
+
+
+def _accept_new(
+    owner: str,
+    scan_id: str,
+    *,
+    hosted: HostedPhoto,
+    digest: str,
+    captured_at: str,
+    captured_label: str | None,
+) -> Accepted:
+    """Store a new scan with its hosted photo.
+
+    Another request may have taken the ID since it was found new: a concurrent
+    upload, or a delete. The answer is then the one that request left, and the
+    photo just hosted is destroyed, since no scan refers to it.
+    """
+    try:
+        accepted = scan_store.accept(
+            owner,
+            scan_id,
+            digest=digest,
+            photo_url=hosted.url,
+            photo_id=hosted.public_id,
+            captured_at=captured_at,
+            captured_label=captured_label,
+        )
+    except scan_store.ScanConflictError, scan_store.ScanDeletedError:
+        destroy_later(hosted.public_id)
+        raise
+    if not accepted.created:
+        destroy_later(hosted.public_id)
+    return accepted
 
 
 def scan_status(owner: str, scan_id: str) -> ScanRecord:
@@ -121,15 +177,22 @@ def scan_status(owner: str, scan_id: str) -> ScanRecord:
 
 
 def discard_scan(owner: str, scan_id: str) -> None:
-    """Delete a scan, or tombstone an unknown one; raises ``ScanUnavailableError``."""
+    """Delete a scan, or tombstone an unknown one; raises ``ScanUnavailableError``.
+
+    A scan that had not finished has its photo destroyed. A finished one keeps
+    it: a receipt's photo is the image the app files to Settle Up, and the
+    worker already destroys the photo of a scan that ended without a receipt.
+    """
     try:
-        scan_store.delete(owner, scan_id)
+        discarded = scan_store.delete(owner, scan_id)
     except redis.RedisError as error:
         logger.exception("Could not delete scan %s", scan_id)
         raise ScanUnavailableError(
             "Scans cannot be deleted right now.",
             retry_after=RETRY_AFTER_UNAVAILABLE,
         ) from error
+    if discarded.status in _UNFINISHED and discarded.photo_id is not None:
+        destroy_later(discarded.photo_id)
 
 
 def register_push_token(owner: str, token: str) -> None:

@@ -158,8 +158,9 @@ def put_scan(
     202: accepted; the scan finishes even if the app closes. 200: this photo
     was already uploaded under this ID, so this is its current state. 409: a
     different photo was uploaded under this ID. 410: the scan was deleted.
-    413: the photo is larger than ``RECEIPT_IMAGE_MAX_BYTES``. 503: try again
-    after ``Retry-After`` seconds.
+    413: the photo is larger than ``RECEIPT_IMAGE_MAX_BYTES``. 503: the photo
+    host (Retry-After: 30), Redis or the broker (Retry-After: 5) cannot take
+    the upload now; send the same photo again after ``Retry-After`` seconds.
     """
     if file.size is None or file.size > settings.RECEIPT_IMAGE_MAX_BYTES:
         return Status(
@@ -224,10 +225,12 @@ def delete_scan(
     scan_id: UUID,
     installation_id: InstallationId,
 ) -> Status[ErrorOut | None]:
-    """Delete a scan, its photo and its result, and suppress its push.
+    """Delete a scan and its result, and suppress its push.
 
     Always 204, even for an unknown scan: the ID is refused from then on. A
-    worker still reading the scan discards what it finds.
+    worker still reading the scan discards what it finds. A scan that had not
+    finished has its photo destroyed; a ready or needs_review scan keeps it,
+    since that photo is the receipt's image.
     """
     try:
         discard_scan(str(installation_id), str(scan_id))

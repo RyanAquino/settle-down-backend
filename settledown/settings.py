@@ -243,9 +243,6 @@ CELERY_BROKER_TRANSPORT_OPTIONS: dict[str, Any] = {
     "socket_timeout": 5,
 }
 
-# Photos accepted but not yet read are kept in Redis; past this many bytes in
-# total, an upload is refused with 503 and Retry-After.
-SCAN_PENDING_BYTES_MAX = int(os.getenv("SCAN_PENDING_BYTES_MAX", str(200 * 2**20)))
 # Seconds a finished scan's result, and a deleted scan's tombstone, are kept.
 SCAN_RESULT_TTL = int(os.getenv("SCAN_RESULT_TTL", str(7 * 24 * 60 * 60)))
 # Seconds after which a status check or upload replay queues a queued scan again.

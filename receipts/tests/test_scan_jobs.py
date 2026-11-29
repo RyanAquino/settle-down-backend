@@ -1,7 +1,8 @@
-"""The web side of background scans, with the scan store and the broker mocked.
+"""The web side of background scans, with the store, the host and the broker mocked.
 
 What the scripts do is tested in ``test_scan_store.py``; these tests pin the
-order of the steps an upload takes and how every failure becomes "try again".
+order of the steps an upload takes, how every failure becomes "try again", and
+which photos are destroyed.
 """
 
 import logging
@@ -12,8 +13,9 @@ import redis
 from celery.exceptions import OperationalError
 
 from receipts import scan_jobs
+from receipts.image_hosting import HostedPhoto
 from receipts.scan_jobs import (
-    RETRY_AFTER_FULL,
+    RETRY_AFTER_HOSTING,
     RETRY_AFTER_UNAVAILABLE,
     ScanUnavailableError,
     Submitted,
@@ -25,12 +27,12 @@ from receipts.scan_jobs import (
 )
 from receipts.scan_store import (
     Accepted,
+    Discarded,
     ScanConflictError,
     ScanDeletedError,
     ScanRecord,
-    ScanStoreFullError,
 )
-from receipts.tasks import process_scan
+from receipts.tasks import destroy_photo, process_scan
 
 OWNER = "8d1f2b8e-5f6a-4c47-9a39-0d6a3f0b7c11"
 SCAN_ID = "0f8fad5b-d9cb-469f-a165-70867728950e"
@@ -39,17 +41,28 @@ CAPTURED_AT = "2026-11-28T19:05:42+09:00"
 PHOTO_SHA256 = "0111dbc398b94eacda6759809c050530868ee7e313b3381c2f95ce8b55331c50"
 QUEUED = ScanRecord("queued", CAPTURED_AT, None)
 READY = ScanRecord("ready", CAPTURED_AT, "{}")
+HOSTED = HostedPhoto(url="https://res.cloudinary.com/r.jpg", public_id="r")
+NEW = Accepted(QUEUED, created=True, needs_message=True)
 
 
 @pytest.fixture
 def steps():
-    """The store and the publish, attached to one mock to see their order."""
+    """The store, the host, the publish and the destroy, on one mock in order.
+
+    The store finds every ID new and the host takes every photo, unless a test
+    says otherwise.
+    """
     steps = MagicMock()
+    steps.recognise.return_value = None
+    steps.host.return_value = HOSTED
     with (
+        patch("receipts.scan_jobs.scan_store.recognise", steps.recognise),
+        patch("receipts.scan_jobs.image_hosting.cloudinary_upload_file", steps.host),
         patch("receipts.scan_jobs.scan_store.accept", steps.accept),
         patch("receipts.scan_jobs.scan_store.confirm", steps.confirm),
         patch("receipts.scan_jobs.scan_store.lookup", steps.lookup),
         patch("receipts.scan_jobs._publish", steps.publish),
+        patch("receipts.scan_jobs.destroy_later", steps.destroy),
     ):
         yield steps
 
@@ -66,20 +79,22 @@ def _submit(captured_label=None):
 
 
 class TestSubmitScan:
-    def test_a_new_scan_is_stored_published_then_confirmed(self, steps):
-        steps.accept.return_value = Accepted(QUEUED, created=True, needs_message=True)
+    def test_a_new_scan_is_hosted_stored_published_then_confirmed(self, steps):
+        steps.accept.return_value = NEW
         steps.confirm.return_value = QUEUED
 
         submitted = _submit(captured_label="7:05 PM")
 
         assert submitted == Submitted(record=QUEUED, created=True)
         assert steps.mock_calls == [
+            call.recognise(OWNER, SCAN_ID, digest=PHOTO_SHA256),
+            call.host(b"jpeg-bytes", "receipt.jpg"),
             call.accept(
                 OWNER,
                 SCAN_ID,
-                photo=b"jpeg-bytes",
                 digest=PHOTO_SHA256,
-                filename="receipt.jpg",
+                photo_url=HOSTED.url,
+                photo_id=HOSTED.public_id,
                 captured_at=CAPTURED_AT,
                 captured_label="7:05 PM",
             ),
@@ -88,52 +103,106 @@ class TestSubmitScan:
         ]
 
     def test_a_replay_that_needs_no_message_answers_what_was_stored(self, steps):
+        steps.recognise.return_value = Accepted(
+            READY, created=False, needs_message=False
+        )
+
+        submitted = _submit()
+
+        assert submitted == Submitted(record=READY, created=False)
+        assert steps.mock_calls == [call.recognise(OWNER, SCAN_ID, digest=PHOTO_SHA256)]
+
+    def test_a_replay_of_a_stuck_scan_publishes_again_without_hosting(self, steps):
+        steps.recognise.return_value = Accepted(
+            QUEUED, created=False, needs_message=True
+        )
+        steps.confirm.return_value = QUEUED
+
+        assert _submit().created is False
+        assert steps.mock_calls == [
+            call.recognise(OWNER, SCAN_ID, digest=PHOTO_SHA256),
+            call.publish(OWNER, SCAN_ID),
+            call.confirm(OWNER, SCAN_ID),
+        ]
+
+    @pytest.mark.parametrize("error", [ScanConflictError, ScanDeletedError])
+    def test_a_known_id_refused_hosts_nothing(self, steps, error):
+        steps.recognise.side_effect = error
+
+        with pytest.raises(error):
+            _submit()
+        assert steps.mock_calls == [call.recognise(OWNER, SCAN_ID, digest=PHOTO_SHA256)]
+
+    def test_an_id_another_upload_took_meanwhile_destroys_the_photo_just_hosted(
+        self, steps
+    ):
+        """A concurrent upload of the same photo stored the scan first."""
         steps.accept.return_value = Accepted(READY, created=False, needs_message=False)
 
         submitted = _submit()
 
         assert submitted == Submitted(record=READY, created=False)
+        steps.destroy.assert_called_once_with("r")
         steps.publish.assert_not_called()
-        steps.confirm.assert_not_called()
 
-    def test_a_replay_of_a_stuck_scan_publishes_again(self, steps):
+    def test_an_id_taken_meanwhile_that_needs_a_message_still_gets_one(self, steps):
         steps.accept.return_value = Accepted(QUEUED, created=False, needs_message=True)
         steps.confirm.return_value = QUEUED
 
-        assert _submit().created is False
+        assert _submit() == Submitted(record=QUEUED, created=False)
+        steps.destroy.assert_called_once_with("r")
         steps.publish.assert_called_once_with(OWNER, SCAN_ID)
 
     @pytest.mark.parametrize("error", [ScanConflictError, ScanDeletedError])
-    def test_refusals_propagate(self, steps, error):
+    def test_an_id_refused_meanwhile_destroys_the_photo_just_hosted(self, steps, error):
+        """Another photo was uploaded under the ID first, or it was deleted."""
         steps.accept.side_effect = error
 
         with pytest.raises(error):
             _submit()
+        steps.destroy.assert_called_once_with("r")
         steps.publish.assert_not_called()
 
+    def test_a_new_scan_keeps_its_photo(self, steps):
+        steps.accept.return_value = NEW
+        steps.confirm.return_value = QUEUED
+
+        _submit()
+
+        steps.destroy.assert_not_called()
+
     def test_a_scan_deleted_before_its_confirmation_is_deleted(self, steps):
-        steps.accept.return_value = Accepted(QUEUED, created=True, needs_message=True)
+        steps.accept.return_value = NEW
         steps.confirm.side_effect = ScanDeletedError
 
         with pytest.raises(ScanDeletedError):
             _submit()
 
-    def test_a_full_store_asks_to_wait_longer(self, steps, caplog):
-        steps.accept.side_effect = ScanStoreFullError
+    @pytest.mark.parametrize(
+        "error", [RuntimeError("Cloudinary is down"), ValueError("Must supply api_key")]
+    )
+    def test_a_host_that_fails_asks_to_wait_longer(self, steps, error, caplog):
+        """Every retry sends the whole photo again, so not too soon."""
+        steps.host.side_effect = error
 
         with (
-            caplog.at_level(logging.WARNING, logger="receipts.scan_jobs"),
+            caplog.at_level(logging.ERROR, logger="receipts.scan_jobs"),
             pytest.raises(ScanUnavailableError) as raised,
         ):
             _submit()
 
-        assert raised.value.retry_after == RETRY_AFTER_FULL == 30
+        assert raised.value.retry_after == RETRY_AFTER_HOSTING == 30
+        assert raised.value.__cause__ is error
+        steps.accept.assert_not_called()
         steps.publish.assert_not_called()
-        assert "pending-bytes cap" in caplog.text
+        (record,) = caplog.records
+        assert record.getMessage() == f"Could not host the photo of scan {SCAN_ID}"
+        assert record.exc_info[1] is error
 
     @pytest.mark.parametrize(
         ("step", "error"),
         [
+            ("recognise", redis.ConnectionError("refused")),
             ("accept", redis.ConnectionError("refused")),
             ("accept", redis.ResponseError("OOM command not allowed")),
             ("publish", OperationalError("broker down")),
@@ -142,7 +211,7 @@ class TestSubmitScan:
         ],
     )
     def test_any_failure_on_the_way_asks_to_try_again(self, steps, step, error, caplog):
-        steps.accept.return_value = Accepted(QUEUED, created=True, needs_message=True)
+        steps.accept.return_value = NEW
         getattr(steps, step).side_effect = error
 
         with (
@@ -155,6 +224,7 @@ class TestSubmitScan:
         assert raised.value.__cause__ is error
         (record,) = caplog.records
         assert record.exc_info[1] is error
+        steps.destroy.assert_not_called()
 
 
 class TestScanStatus:
@@ -205,11 +275,80 @@ class TestScanStatus:
         assert raised.value.retry_after == RETRY_AFTER_UNAVAILABLE
 
 
-class TestDiscardAndPushTokens:
+class TestDiscard:
+    @pytest.mark.parametrize("status", ["queued", "processing"])
+    def test_a_scan_that_had_not_finished_has_its_photo_destroyed(self, status):
+        with (
+            patch(
+                "receipts.scan_jobs.scan_store.delete",
+                return_value=Discarded(status, "r"),
+            ) as delete,
+            patch("receipts.scan_jobs.destroy_later") as destroy,
+        ):
+            discard_scan(OWNER, SCAN_ID)
+
+        delete.assert_called_once_with(OWNER, SCAN_ID)
+        destroy.assert_called_once_with("r")
+
+    @pytest.mark.parametrize(
+        "discarded",
+        [
+            Discarded("ready", "r"),
+            Discarded("needs_review", "r"),
+            Discarded("unreadable", "r"),
+            Discarded("failed", "r"),
+            Discarded("deleted", None),
+            Discarded(None, None),
+        ],
+        ids=["ready", "needs_review", "unreadable", "failed", "deleted", "unknown"],
+    )
+    def test_any_other_scan_keeps_its_photo(self, discarded):
+        """A receipt's photo is the image the app files to Settle Up, and the
+        worker already destroys the photo of a scan without a receipt."""
+        with (
+            patch("receipts.scan_jobs.scan_store.delete", return_value=discarded),
+            patch("receipts.scan_jobs.destroy_later") as destroy,
+        ):
+            discard_scan(OWNER, SCAN_ID)
+
+        destroy.assert_not_called()
+
+    def test_an_unreachable_redis_asks_to_try_again_and_destroys_nothing(self):
+        with (
+            patch(
+                "receipts.scan_jobs.scan_store.delete",
+                side_effect=redis.ConnectionError("refused"),
+            ),
+            patch("receipts.scan_jobs.destroy_later") as destroy,
+            pytest.raises(ScanUnavailableError) as raised,
+        ):
+            discard_scan(OWNER, SCAN_ID)
+
+        assert raised.value.retry_after == RETRY_AFTER_UNAVAILABLE
+        destroy.assert_not_called()
+
+    def test_a_destroy_that_cannot_be_queued_still_discards(self, caplog):
+        """The real ``destroy_later``: a broker failure is only logged."""
+        with (
+            patch(
+                "receipts.scan_jobs.scan_store.delete",
+                return_value=Discarded("queued", "r"),
+            ),
+            patch.object(
+                destroy_photo, "apply_async", side_effect=OperationalError("down")
+            ),
+            caplog.at_level(logging.ERROR, logger="receipts.tasks"),
+        ):
+            discard_scan(OWNER, SCAN_ID)
+
+        (record,) = caplog.records
+        assert record.getMessage() == "Could not queue the destruction of photo r"
+
+
+class TestPushTokens:
     @pytest.mark.parametrize(
         ("function", "args", "store_function", "store_args"),
         [
-            (discard_scan, (OWNER, SCAN_ID), "delete", (OWNER, SCAN_ID)),
             (
                 register_push_token,
                 (OWNER, "ExponentPushToken[a]"),

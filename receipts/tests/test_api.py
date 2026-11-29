@@ -19,7 +19,8 @@ from django.test import override_settings
 from pydantic_ai import BinaryContent, UnexpectedModelBehavior
 
 from receipts.allocation import allocate_scan
-from receipts.services import scan_receipt
+from receipts.image_hosting import HostedPhoto
+from receipts.services import scan_hosted_receipt
 from receipts.tests import client_gate, scans
 from receipts.transcription import ReceiptScan
 
@@ -27,6 +28,7 @@ TOKEN = "test-app-token"
 AUTH = {"HTTP_AUTHORIZATION": f"Bearer {TOKEN}"}
 
 RECEIPT_URL = "/api/v1/receipts/receipt-items/"
+HOSTED = HostedPhoto(url="https://res.cloudinary.com/r.jpg", public_id="r")
 
 
 @pytest.fixture(autouse=True)
@@ -104,7 +106,7 @@ class TestReceiptEndpoint:
         """Every field the installed app parses is unchanged; the rest is additive."""
         with patch(
             "receipts.image_hosting.cloudinary_upload_file",
-            return_value="https://res.cloudinary.com/r.jpg",
+            return_value=HOSTED,
         ):
             response = client.post(RECEIPT_URL, {"file": _upload()}, **AUTH)
 
@@ -160,7 +162,7 @@ class TestReceiptEndpoint:
         with (
             patch(
                 "receipts.image_hosting.cloudinary_upload_file",
-                return_value="https://res.cloudinary.com/r.jpg",
+                return_value=HOSTED,
             ) as cloudinary,
             patch("receipts.image_hosting.catbox_upload_file") as catbox,
         ):
@@ -186,7 +188,9 @@ class TestReceiptEndpoint:
         )
         with patch(
             "receipts.image_hosting.cloudinary_upload_file",
-            return_value="https://res.cloudinary.com/r.png",
+            return_value=HostedPhoto(
+                url="https://res.cloudinary.com/r.png", public_id="r"
+            ),
         ):
             response = client.post(RECEIPT_URL, {"file": upload}, **AUTH)
 
@@ -228,7 +232,7 @@ class TestReceiptEndpoint:
 
         def upload_in_a_worker(data, filename):
             threads["upload"] = threading.get_ident()
-            return "https://res.cloudinary.com/r.jpg"
+            return HOSTED
 
         ocr_agent.run.side_effect = read_on_the_loop
         with (
@@ -267,7 +271,7 @@ class TestReceiptEndpoint:
         with (
             patch(
                 "receipts.image_hosting.cloudinary_upload_file",
-                return_value="https://res.cloudinary.com/r.jpg",
+                return_value=HOSTED,
             ),
             patch("receipts.image_hosting.catbox_upload_file") as catbox,
         ):
@@ -298,7 +302,7 @@ def _scan_response(client, ocr_agent, scan):
     ocr_agent.run.return_value = SimpleNamespace(output=scan)
     with patch(
         "receipts.image_hosting.cloudinary_upload_file",
-        return_value="https://res.cloudinary.com/r.jpg",
+        return_value=HOSTED,
     ):
         response = client.post(RECEIPT_URL, {"file": _upload()}, **AUTH)
     assert response.status_code == 200
@@ -416,26 +420,30 @@ class TestDiscountedReceipts:
     ):
         """A worker may read the photo long after it was taken, even days later.
 
-        The receipt's printed date still wins over the capture time.
+        The receipt's printed date still wins over the capture time, and the
+        photo the upload hosted is the receipt's image: nothing is uploaded.
         """
         captured = datetime.fromisoformat("2026-11-28T00:17:42+09:00")
         ocr_agent.run.return_value = SimpleNamespace(
             output=scans.scan(scans.vector("sugi"), receipt_date=printed)
         )
         with (
-            patch(
-                "receipts.image_hosting.cloudinary_upload_file",
-                return_value="https://res.cloudinary.com/r.jpg",
-            ),
+            patch("receipts.image_hosting.cloudinary_upload_file") as cloudinary,
             patch(
                 "receipts.services.timezone.now",
                 side_effect=AssertionError("dated when the worker read it"),
             ),
         ):
-            receipt = asyncio.run(scan_receipt(b"jpeg-bytes", "receipt.jpg", captured))
+            receipt = asyncio.run(
+                scan_hosted_receipt(
+                    b"jpeg-bytes", "https://res.cloudinary.com/r.jpg", captured
+                )
+            )
 
         expected = captured if printed is None else datetime.fromisoformat(printed)
         assert receipt.receipt_date == expected
+        assert receipt.receipt_image_url == "https://res.cloudinary.com/r.jpg"
+        cloudinary.assert_not_called()
 
 
 class TestSurcharges:
@@ -477,7 +485,7 @@ class TestFailedReads:
         with (
             patch(
                 "receipts.image_hosting.cloudinary_upload_file",
-                return_value="https://res.cloudinary.com/r.jpg",
+                return_value=HOSTED,
             ),
             caplog.at_level(logging.WARNING, logger="receipts.ocr"),
         ):

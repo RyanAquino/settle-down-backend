@@ -1,18 +1,23 @@
-"""Celery tasks for background scans: read the photo, then send the push.
+"""Celery tasks for background scans: read the photo, send the push, destroy it.
 
 The scan state in Redis (``receipts.scan_store``) is the source of truth, and a
-message only a hint to look at it. ``process_scan`` claims the scan, runs the
-same pipeline as the synchronous route, and commits the outcome only while its
-claim holds; ``notify_scan`` then sends the push in a task of its own, so a
-push retry never reads the photo again.
+message only a hint to look at it. ``process_scan`` claims the scan, downloads
+the photo the upload hosted, reads and allocates it with the synchronous
+route's code, and commits the outcome only while its claim holds;
+``notify_scan`` then sends the push in a task of its own, so a push retry never
+reads the photo again.
 
 Outcomes:
 
 - ``ready`` or ``needs_review``: the pipeline returned a receipt, which
-  reconciled or needs a person to review it.
+  reconciled or needs a person to review it. The hosted photo is its image.
 - ``unreadable``: the model run ended without a usable transcription.
-- ``failed``: a temporary problem (model provider, network, image hosting, the
-  soft time limit) outlasted the retries, or something unexpected went wrong.
+- ``failed``: a temporary problem (model provider, network, the photo host,
+  the soft time limit) outlasted the retries, the photo is gone from its host,
+  or something unexpected went wrong.
+
+A scan that ends ``unreadable`` or ``failed`` has its photo destroyed by
+``destroy_photo``, since no receipt will show it.
 
 A scan gets at most ``MAX_CLAIMS`` claims, counting the ones a dying worker
 lost, so a photo that keeps killing the worker cannot loop forever. A message
@@ -41,14 +46,16 @@ from typing import Any, Literal
 import redis
 from celery import Task, shared_task
 from celery.exceptions import OperationalError, SoftTimeLimitExceeded
+from cloudinary.exceptions import Error as CloudinaryError
 from pydantic_ai import ModelAPIError, ModelHTTPError, UnexpectedModelBehavior
 
 from receipts import scan_store
 from receipts.allocation import TranscriptionError
 from receipts.expo_push import PushTemporaryError, send_push
+from receipts.image_hosting import cloudinary_destroy_file, download_receipt_image
 from receipts.notifications import scan_result_message
 from receipts.scan_store import Held
-from receipts.services import scan_receipt
+from receipts.services import scan_hosted_receipt
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +64,8 @@ MAX_CLAIMS = 3
 RETRY_COUNTDOWNS = (15, 60)
 # Seconds before each push retry; all below the broker's visibility timeout.
 PUSH_RETRY_COUNTDOWNS = (30, 120, 300)
+DESTROY_RETRY_COUNTDOWNS = (30, 120, 300)
+"""Seconds before each retry of a photo's destruction, below the visibility timeout."""
 # Seconds before a scan whose scan store call failed is looked at again.
 REDIS_RETRY_COUNTDOWN = 30
 # Seconds between the tries of a commit whose call failed, within one run.
@@ -119,12 +128,17 @@ worker_loop = _WorkerLoop()
 
 
 def classify(error: Exception) -> Outcome:
-    """Whether a failed scan may work when tried again, or how it ended."""
+    """Whether a failed scan may work when tried again, or how it ended.
+
+    A ``ModelAPIError`` is a provider that could not be reached or timed out.
+    An ``OSError`` is a socket timeout, or a photo download that failed with a
+    connection error, a timeout or a 5xx, which ``requests`` all raises as
+    ``OSError``. A photo its host no longer has (``PhotoGoneError``, a 4xx)
+    will not come back, so it fails the scan like anything unexpected.
+    """
     if isinstance(error, ModelHTTPError):
         transient = error.status_code in {408, 429} or error.status_code >= 500
         return "temporary" if transient else "failed"
-    # ModelAPIError: the provider could not be reached or timed out. OSError
-    # covers requests' errors (both image hosts failed) and socket timeouts.
     if isinstance(error, ModelAPIError | SoftTimeLimitExceeded | OSError):
         return "temporary"
     if isinstance(error, UnexpectedModelBehavior | TranscriptionError):
@@ -174,18 +188,15 @@ def _process_scan(task: Task[[str, str], None], owner: str, scan_id: str) -> Non
             scan_id,
             claim.attempts,
         )
-        _finish(owner, scan_id, fence, "failed", None)
-        return
-    if claim.photo is None:
-        logger.error("Scan %s has no photo left to read", scan_id)
-        _finish(owner, scan_id, fence, "failed", None)
+        _finish(owner, scan_id, fence, "failed", None, photo_id=claim.photo_id)
         return
 
     try:
-        # Dated when the photo was taken, not when a worker got to it.
-        captured_at = datetime.fromisoformat(claim.captured_at)
+        photo = download_receipt_image(claim.photo_url)
         receipt = worker_loop.run(
-            scan_receipt(claim.photo, claim.filename, captured_at)
+            scan_hosted_receipt(
+                photo, claim.photo_url, datetime.fromisoformat(claim.captured_at)
+            )
         )
     except Exception as error:
         outcome = classify(error)
@@ -216,13 +227,21 @@ def _process_scan(task: Task[[str, str], None], owner: str, scan_id: str) -> Non
             fence,
             "unreadable" if outcome == "unreadable" else "failed",
             None,
+            photo_id=claim.photo_id,
         )
         return
 
     status: scan_store.FinishedStatus = (
         "ready" if receipt.reconciliation.status == "reconciled" else "needs_review"
     )
-    _finish(owner, scan_id, fence, status, receipt.model_dump_json())
+    _finish(
+        owner,
+        scan_id,
+        fence,
+        status,
+        receipt.model_dump_json(),
+        photo_id=claim.photo_id,
+    )
 
 
 def _finish(
@@ -231,8 +250,15 @@ def _finish(
     fence: str,
     status: scan_store.FinishedStatus,
     receipt_json: str | None,
+    *,
+    photo_id: str,
 ) -> None:
-    """Commit the outcome, then queue its push, unless the claim was lost."""
+    """Commit the outcome, then queue its push, unless the claim was lost.
+
+    A scan that ended without a receipt also has its photo destroyed. A lost
+    claim leaves the photo alone: the scan was deleted, and its delete
+    destroys the photo, or another claim still has to read it.
+    """
     if not _commit(owner, scan_id, fence, status, receipt_json):
         logger.info(
             "Scan %s was deleted or claimed again; dropping its %s outcome",
@@ -244,6 +270,8 @@ def _finish(
         notify_scan.delay(owner, scan_id)
     except OperationalError:
         logger.exception("Could not queue the push for scan %s", scan_id)
+    if status in {"unreadable", "failed"}:
+        destroy_later(photo_id)
 
 
 def _commit(
@@ -333,3 +361,44 @@ def _send_scan_push(owner: str, scan_id: str) -> None:
     if delivery == "device_not_registered":
         logger.info("The push token for scan %s is no longer valid", scan_id)
         scan_store.forget_push_token(owner, token)
+
+
+@shared_task(
+    bind=True,
+    name="receipts.destroy_photo",
+    max_retries=len(DESTROY_RETRY_COUNTDOWNS),
+)
+def destroy_photo(self: Task[[str], None], public_id: str) -> None:
+    """Destroy a hosted photo that never became a receipt.
+
+    Any Cloudinary error is retried a few times, then logged and given up,
+    which leaves the photo hosted. The SDK raises its base ``Error`` for a
+    network failure as well as for an answer it cannot read, so its errors do
+    not tell a passing failure from a lasting one, and a destroy is cheap to
+    repeat.
+    """
+    try:
+        cloudinary_destroy_file(public_id)
+    except CloudinaryError as error:
+        if self.request.retries < len(DESTROY_RETRY_COUNTDOWNS):
+            logger.warning(
+                "Could not destroy photo %s yet; trying again",
+                public_id,
+                exc_info=True,
+            )
+            raise self.retry(
+                countdown=DESTROY_RETRY_COUNTDOWNS[self.request.retries], exc=error
+            ) from error
+        logger.exception("Gave up destroying photo %s", public_id)
+
+
+def destroy_later(public_id: str) -> None:
+    """Queue a hosted photo's destruction; a publish that fails is only logged.
+
+    The request or the scan that wants the photo gone never fails for it: the
+    photo then stays hosted.
+    """
+    try:
+        destroy_photo.delay(public_id)
+    except OperationalError:
+        logger.exception("Could not queue the destruction of photo %s", public_id)
