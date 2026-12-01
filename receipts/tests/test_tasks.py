@@ -1,9 +1,9 @@
 """The background scan tasks, with the scan store and the outbound calls mocked.
 
-``process_scan`` and ``notify_scan`` run in this process through ``.run``, with
-the Celery request (task ID, retries) pushed by hand and ``retry`` patched, so
-no broker is involved. The scan store's own behaviour is tested against a real
-Redis in ``test_scan_store.py``.
+``process_scan``, ``notify_scan`` and ``destroy_photo`` run in this process
+through ``.run``, with the Celery request (task ID, retries) pushed by hand
+and ``retry`` patched, so no broker is involved. The scan store's own
+behaviour is tested against a real Redis in ``test_scan_store.py``.
 """
 
 import asyncio
@@ -19,18 +19,26 @@ import pytest
 import redis
 import requests
 from billiard.exceptions import SoftTimeLimitExceeded
+from celery import Task
 from celery.exceptions import OperationalError, Retry
+from cloudinary.exceptions import Error as CloudinaryError
+from cloudinary.exceptions import GeneralError, RateLimited
 from pydantic_ai import ModelAPIError, ModelHTTPError, UnexpectedModelBehavior
 from pydantic_ai.exceptions import ContentFilterError
 
 from receipts import tasks
 from receipts.allocation import TranscriptionError
 from receipts.expo_push import PushTemporaryError
-from receipts.scan_store import Claim, FinishedScan, Held
+from receipts.image_hosting import PhotoGoneError, download_receipt_image
+from receipts.scan_store import AlreadyFinished, Claim, FinishedScan, Held
 from receipts.schemas import OCRReceiptPostOut
 from receipts.tasks import (
+    DESTROY_RETRY_COUNTDOWNS,
     MAX_CLAIMS,
+    PUSH_RETRY_COUNTDOWNS,
     classify,
+    destroy_later,
+    destroy_photo,
     notify_scan,
     process_scan,
 )
@@ -40,6 +48,8 @@ pytestmark = pytest.mark.usefixtures("worker_loop")
 OWNER = "8d1f2b8e-5f6a-4c47-9a39-0d6a3f0b7c11"
 SCAN_ID = "0f8fad5b-d9cb-469f-a165-70867728950e"
 CAPTURED_AT = "2026-11-28T19:05:42+09:00"
+PHOTO_URL = "https://res.cloudinary.com/demo/image/upload/v1/abc.jpg"
+PHOTO_ID = "abc"
 
 
 def _receipt(reconciliation: str = "reconciled") -> OCRReceiptPostOut:
@@ -61,7 +71,7 @@ def _receipt(reconciliation: str = "reconciled") -> OCRReceiptPostOut:
             "tax_percentage": 10.0,
             "total_amount": 330.0,
             "receipt_date": "2026-05-30T12:34:56",
-            "receipt_image_url": "https://res.cloudinary.com/r.jpg",
+            "receipt_image_url": PHOTO_URL,
             "decimal_places": 0,
             "adjustments": [],
             "tax_lines": [],
@@ -70,12 +80,12 @@ def _receipt(reconciliation: str = "reconciled") -> OCRReceiptPostOut:
     )
 
 
-def _claim(attempts: int = 1, photo: bytes | None = b"jpeg-bytes") -> Claim:
+def _claim(attempts: int = 1, photo_id: str | None = PHOTO_ID) -> Claim:
     return Claim(
         fence="fence-1",
         attempts=attempts,
-        photo=photo,
-        filename="receipt.jpg",
+        photo_url=PHOTO_URL,
+        photo_id=photo_id,
         captured_at=CAPTURED_AT,
     )
 
@@ -100,10 +110,19 @@ def store():
 
 
 @pytest.fixture
-def pipeline():
-    with patch("receipts.tasks.scan_receipt", new=AsyncMock()) as scan_receipt:
-        scan_receipt.return_value = _receipt()
-        yield scan_receipt
+def download():
+    """The photo the upload hosted, as the worker downloads it."""
+    with patch(
+        "receipts.tasks.download_receipt_image", return_value=b"jpeg-bytes"
+    ) as download:
+        yield download
+
+
+@pytest.fixture
+def pipeline(download):
+    with patch("receipts.tasks.scan_hosted_receipt", new=AsyncMock()) as scan:
+        scan.return_value = _receipt()
+        yield scan
 
 
 @pytest.fixture
@@ -112,8 +131,14 @@ def notify():
         yield delay
 
 
+@pytest.fixture
+def destroy():
+    with patch("receipts.tasks.destroy_later") as destroy_later:
+        yield destroy_later
+
+
 def _process(task_id: str | None = "task-1") -> None:
-    with _request(process_scan, id=task_id, retries=0):
+    with _request(process_scan, id=task_id):
         process_scan.run(OWNER, SCAN_ID)
 
 
@@ -130,9 +155,11 @@ class TestClassify:
             (ModelHTTPError(400, "model"), "failed"),
             (ModelAPIError("model", "Connection error."), "temporary"),
             (SoftTimeLimitExceeded(), "temporary"),
-            (requests.ConnectionError("catbox down"), "temporary"),
-            (requests.HTTPError("412"), "temporary"),
+            (requests.ConnectionError("photo host down"), "temporary"),
+            (requests.Timeout("photo host slow"), "temporary"),
+            (requests.HTTPError("503"), "temporary"),
             (TimeoutError(), "temporary"),
+            (PhotoGoneError("The photo host answered 404"), "failed"),
             (
                 UnexpectedModelBehavior("Exceeded maximum output retries (2)"),
                 "unreadable",
@@ -147,10 +174,14 @@ class TestClassify:
         assert classify(error) == outcome
 
 
+@pytest.mark.usefixtures("destroy")
 class TestProcessScan:
     def test_a_reconciled_receipt_is_ready_and_its_push_is_queued(
-        self, store, pipeline, notify
+        self, store, download, pipeline, notify, destroy
     ):
+        """The photo is downloaded from where the upload hosted it, and kept:
+        it is the receipt's image. An undated receipt is dated when the photo
+        was taken, not when it was read."""
         _process()
 
         store.claim.assert_called_once_with(
@@ -161,9 +192,9 @@ class TestProcessScan:
         )
         fence = store.claim.call_args.kwargs["fence"]
         assert len(fence) == 32
-        # An undated receipt is dated when the photo was taken, not when it was read.
+        download.assert_called_once_with(PHOTO_URL)
         pipeline.assert_awaited_once_with(
-            b"jpeg-bytes", "receipt.jpg", datetime.fromisoformat(CAPTURED_AT)
+            b"jpeg-bytes", PHOTO_URL, datetime.fromisoformat(CAPTURED_AT)
         )
         store.commit.assert_called_once_with(
             OWNER,
@@ -173,11 +204,13 @@ class TestProcessScan:
             receipt_json=_receipt().model_dump_json(),
         )
         notify.assert_called_once_with(OWNER, SCAN_ID)
+        destroy.assert_not_called()
 
     @pytest.mark.parametrize("reconciliation", ["needs_review", "mismatch"])
     def test_a_receipt_that_does_not_reconcile_needs_review(
-        self, store, pipeline, notify, reconciliation
+        self, store, pipeline, notify, destroy, reconciliation
     ):
+        """A person reviews it in the app, with its photo."""
         pipeline.return_value = _receipt(reconciliation)
 
         _process()
@@ -185,6 +218,7 @@ class TestProcessScan:
         assert store.commit.call_args.kwargs["status"] == "needs_review"
         receipt = json.loads(store.commit.call_args.kwargs["receipt_json"])
         assert receipt["reconciliation"]["status"] == reconciliation
+        destroy.assert_not_called()
 
     def test_each_claim_gets_its_own_fence(self, store, pipeline, notify):
         _process()
@@ -230,27 +264,119 @@ class TestProcessScan:
         store.commit.assert_not_called()
         notify.assert_not_called()
 
+    @pytest.mark.parametrize(
+        ("finished", "destroyed"),
+        [
+            (AlreadyFinished("unreadable", PHOTO_ID), [PHOTO_ID]),
+            (AlreadyFinished("failed", PHOTO_ID), [PHOTO_ID]),
+            (AlreadyFinished("failed", None), []),
+            (AlreadyFinished("ready", None), []),
+            (AlreadyFinished("needs_review", None), []),
+        ],
+    )
+    def test_a_scan_an_earlier_run_finished_gets_what_its_end_queues(
+        self, store, download, pipeline, notify, destroy, finished, destroyed
+    ):
+        """That run may have ended right after its commit (every reply lost, or
+        the soft time limit), before it queued the push and the destroy. The
+        push is claimed before it is sent and a photo already destroyed is
+        "not found", so queuing them again is harmless."""
+        store.claim.return_value = finished
+
+        _process()
+
+        download.assert_not_called()
+        pipeline.assert_not_awaited()
+        store.commit.assert_not_called()
+        notify.assert_called_once_with(OWNER, SCAN_ID)
+        assert [c.args[0] for c in destroy.call_args_list] == destroyed
+
     def test_a_scan_claimed_too_often_fails_without_another_read(
-        self, store, pipeline, notify, caplog
+        self, store, download, pipeline, notify, destroy, caplog
     ):
         store.claim.return_value = _claim(attempts=MAX_CLAIMS + 1)
 
         with caplog.at_level(logging.ERROR, logger="receipts.tasks"):
             _process()
 
+        download.assert_not_called()
         pipeline.assert_not_awaited()
         assert store.commit.call_args.kwargs["status"] == "failed"
         assert store.commit.call_args.kwargs["receipt_json"] is None
         assert "claimed 4 times" in caplog.text
         notify.assert_called_once_with(OWNER, SCAN_ID)
+        destroy.assert_called_once_with(PHOTO_ID)
 
-    def test_a_scan_without_its_photo_fails(self, store, pipeline, notify):
-        store.claim.return_value = _claim(photo=None)
+    @pytest.mark.parametrize(
+        "error",
+        [
+            requests.ConnectionError("photo host down"),
+            requests.Timeout("photo host slow"),
+            requests.HTTPError("503 Server Error"),
+        ],
+    )
+    def test_a_download_that_may_pass_is_retried(
+        self, store, download, pipeline, notify, destroy, error
+    ):
+        download.side_effect = error
 
-        _process()
+        with (
+            patch.object(process_scan, "retry", side_effect=Retry()) as retry,
+            pytest.raises(Retry),
+        ):
+            _process()
 
         pipeline.assert_not_awaited()
+        store.release.assert_called_once()
+        retry.assert_called_once_with(countdown=15, exc=error)
+        store.commit.assert_not_called()
+        destroy.assert_not_called()
+
+    @pytest.mark.parametrize("status_code", [408, 429])
+    def test_a_download_the_host_asks_to_try_later_is_retried(
+        self, store, download, pipeline, notify, destroy, status_code
+    ):
+        """A timeout or a rate limit on the CDN: the photo is still there, so
+        the scan is read again later and its photo kept."""
+        download.side_effect = download_receipt_image
+        answer = requests.Response()
+        answer.status_code = status_code
+        answer.url = PHOTO_URL
+
+        with (
+            patch("receipts.image_hosting.requests.get", return_value=answer),
+            patch.object(process_scan, "retry", side_effect=Retry()) as retry,
+            pytest.raises(Retry),
+        ):
+            _process()
+
+        pipeline.assert_not_awaited()
+        store.release.assert_called_once()
+        assert retry.call_args.kwargs["countdown"] == 15
+        assert isinstance(retry.call_args.kwargs["exc"], requests.HTTPError)
+        store.commit.assert_not_called()
+        notify.assert_not_called()
+        destroy.assert_not_called()
+
+    def test_a_photo_gone_from_its_host_fails_the_scan(
+        self, store, download, pipeline, notify, destroy, caplog
+    ):
+        error = PhotoGoneError("The photo host answered 404")
+        download.side_effect = error
+
+        with (
+            patch.object(process_scan, "retry") as retry,
+            caplog.at_level(logging.ERROR, logger="receipts.tasks"),
+        ):
+            _process()
+
+        retry.assert_not_called()
+        pipeline.assert_not_awaited()
         assert store.commit.call_args.kwargs["status"] == "failed"
+        (record,) = caplog.records
+        assert record.exc_info[1] is error
+        notify.assert_called_once_with(OWNER, SCAN_ID)
+        destroy.assert_called_once_with(PHOTO_ID)
 
     @pytest.mark.parametrize(("attempts", "countdown"), [(1, 15), (2, 60)])
     def test_a_temporary_failure_is_retried_with_backoff(
@@ -276,10 +402,10 @@ class TestProcessScan:
         assert record.exc_info[1] is error
 
     def test_a_temporary_failure_on_the_last_claim_fails(
-        self, store, pipeline, notify, caplog
+        self, store, pipeline, notify, destroy, caplog
     ):
         store.claim.return_value = _claim(attempts=MAX_CLAIMS)
-        pipeline.side_effect = requests.ConnectionError("catbox down")
+        pipeline.side_effect = requests.ConnectionError("photo host down")
 
         with (
             patch.object(process_scan, "retry") as retry,
@@ -296,6 +422,7 @@ class TestProcessScan:
         )
         assert isinstance(record.exc_info[1], requests.ConnectionError)
         notify.assert_called_once()
+        destroy.assert_called_once_with(PHOTO_ID)
 
     def test_a_retry_whose_claim_was_lost_stops(self, store, pipeline, notify):
         store.release.return_value = False
@@ -321,7 +448,7 @@ class TestProcessScan:
         ],
     )
     def test_a_photo_the_model_cannot_read_is_unreadable(
-        self, store, pipeline, notify, caplog, error, reason
+        self, store, pipeline, notify, destroy, caplog, error, reason
     ):
         """A blurred photo, or not a receipt: the phone asks for another photo.
 
@@ -342,8 +469,27 @@ class TestProcessScan:
         )
         assert record.exc_info is None
         notify.assert_called_once()
+        destroy.assert_called_once_with(PHOTO_ID)
 
-    def test_an_unexpected_error_fails_at_once(self, store, pipeline, notify, caplog):
+    @pytest.mark.parametrize("error", [TranscriptionError("no items"), ValueError()])
+    def test_a_scan_an_earlier_redis_stored_keeps_its_photo(
+        self, store, pipeline, notify, destroy, error
+    ):
+        """Redis restarted since: its snapshot may have rolled back a scan whose
+        receipt the phone already filed with this photo, so the claim names no
+        photo to destroy. The scan still ends, with its push."""
+        store.claim.return_value = _claim(photo_id=None)
+        pipeline.side_effect = error
+
+        _process()
+
+        store.commit.assert_called_once()
+        notify.assert_called_once_with(OWNER, SCAN_ID)
+        destroy.assert_not_called()
+
+    def test_an_unexpected_error_fails_at_once(
+        self, store, pipeline, notify, destroy, caplog
+    ):
         pipeline.side_effect = ValueError("a bug")
 
         with (
@@ -357,15 +503,25 @@ class TestProcessScan:
         (record,) = caplog.records
         assert record.getMessage() == f"Scan {SCAN_ID} failed (claim 1)"
         assert isinstance(record.exc_info[1], ValueError)
+        destroy.assert_called_once_with(PHOTO_ID)
 
-    def test_an_outcome_the_claim_lost_is_dropped(self, store, pipeline, notify):
-        """Deleted while being read, or taken over: no outcome and no push."""
+    @pytest.mark.parametrize("error", [None, ValueError("a bug")])
+    def test_an_outcome_the_claim_lost_is_dropped(
+        self, store, pipeline, notify, destroy, error
+    ):
+        """Deleted while being read, or taken over: no outcome and no push.
+
+        Nor is the photo destroyed: the delete destroys it, or the claim that
+        took over still has to read it.
+        """
+        pipeline.side_effect = error
         store.commit.return_value = False
 
         _process()
 
         store.commit.assert_called_once()
         notify.assert_not_called()
+        destroy.assert_not_called()
 
     @pytest.mark.parametrize(
         "error", [redis.ConnectionError("reset"), redis.TimeoutError("slow")]
@@ -374,7 +530,8 @@ class TestProcessScan:
     def test_a_redis_call_that_fails_retries_the_message_instead_of_ending_it(
         self, store, pipeline, notify, step, error, caplog
     ):
-        """Celery acknowledges a task that raised, which would strand the scan."""
+        """Celery acknowledges a task that raised, which would strand the scan.
+        The outcome is kept while the commit is tried again in this run."""
         if step == "release":
             pipeline.side_effect = ModelHTTPError(503, "model")
         getattr(store, step).side_effect = error
@@ -393,7 +550,6 @@ class TestProcessScan:
             f"Scan {SCAN_ID} was interrupted outside the read; trying again in 30 s"
         )
         if step == "commit":
-            # The outcome is kept while the commit is tried again in this run.
             assert store.commit.call_count == len(tasks.COMMIT_RETRY_PAUSES) + 1
             assert [c.args for c in sleep.call_args_list] == [
                 (pause,) for pause in tasks.COMMIT_RETRY_PAUSES
@@ -453,6 +609,27 @@ class TestProcessScan:
         (record,) = caplog.records
         assert "Could not queue the push" in record.getMessage()
 
+    def test_a_destroy_that_cannot_be_queued_is_logged_after_the_push(
+        self, store, pipeline, notify, caplog
+    ):
+        """The real ``destroy_later``: the scan still ends, with its push."""
+        pipeline.side_effect = TranscriptionError("no items")
+
+        with (
+            patch("receipts.tasks.destroy_later", wraps=destroy_later),
+            patch.object(
+                destroy_photo, "apply_async", side_effect=OperationalError("down")
+            ),
+            caplog.at_level(logging.ERROR, logger="receipts.tasks"),
+        ):
+            _process()
+
+        notify.assert_called_once_with(OWNER, SCAN_ID)
+        (record,) = caplog.records
+        assert record.getMessage() == (
+            f"Could not queue the destruction of photo {PHOTO_ID}"
+        )
+
 
 def _finished(status="ready", receipt=None) -> FinishedScan:
     return FinishedScan(
@@ -475,7 +652,8 @@ def _notify(retries: int = 0) -> None:
 
 class TestNotifyScan:
     def test_a_ready_scan_names_its_merchant(self, store, push):
-        store.claim_push.return_value = _finished("ready", _receipt())
+        """Once sent, the push claim stays, so a duplicate message sends nothing."""
+        store.claim_push.return_value = _finished(receipt=_receipt())
         store.push_token.return_value = "ExponentPushToken[abc]"
 
         _notify()
@@ -492,7 +670,6 @@ class TestNotifyScan:
             "status": "ready",
         }
         store.forget_push_token.assert_not_called()
-        # Sent: the claim stays, so a duplicate message sends nothing.
         store.release_push.assert_not_called()
 
     def test_an_unreadable_scan_names_the_capture_time(self, store, push):
@@ -568,6 +745,7 @@ class TestNotifyScan:
     def test_a_temporary_failure_is_retried_within_the_visibility_timeout(
         self, store, push, retries, countdown, settings
     ):
+        """The push claim is given back first, so the retry can claim it again."""
         store.claim_push.return_value = _finished()
         store.push_token.return_value = "ExponentPushToken[abc]"
         error = PushTemporaryError("503")
@@ -579,7 +757,6 @@ class TestNotifyScan:
         ):
             _notify(retries=retries)
 
-        # Given back first, so the retry can claim it again.
         store.release_push.assert_called_once_with(OWNER, SCAN_ID)
         retry.assert_called_once_with(countdown=countdown, exc=error)
         visibility = settings.CELERY_BROKER_TRANSPORT_OPTIONS["visibility_timeout"]
@@ -604,6 +781,13 @@ class TestNotifyScan:
         retry.assert_called_once_with(countdown=120, exc=error)
         push.assert_not_called()
 
+    def test_celerys_own_retry_cap_lets_every_countdown_run(self):
+        """The task stops retrying itself after its countdowns, and Celery's
+        default cap must not stop it sooner."""
+        assert notify_scan.max_retries == Task.max_retries
+        assert Task.max_retries is not None
+        assert len(PUSH_RETRY_COUNTDOWNS) <= Task.max_retries
+
     def test_gives_up_after_three_retries(self, store, push, caplog):
         store.claim_push.return_value = _finished()
         store.push_token.return_value = "ExponentPushToken[abc]"
@@ -619,6 +803,92 @@ class TestNotifyScan:
         (record,) = caplog.records
         assert "Gave up sending the push" in record.getMessage()
         assert isinstance(record.exc_info[1], PushTemporaryError)
+
+
+def _destroy(retries: int = 0) -> None:
+    with _request(destroy_photo, id="task-3", retries=retries):
+        destroy_photo.run(PHOTO_ID)
+
+
+@pytest.fixture
+def cloudinary_destroy():
+    with patch("receipts.tasks.cloudinary_destroy_file") as destroy_file:
+        yield destroy_file
+
+
+class TestDestroyPhoto:
+    def test_destroys_the_photo(self, cloudinary_destroy):
+        _destroy()
+
+        cloudinary_destroy.assert_called_once_with(PHOTO_ID)
+
+    @pytest.mark.parametrize(("retries", "countdown"), [(0, 30), (1, 120), (2, 300)])
+    @pytest.mark.parametrize(
+        "error",
+        [
+            CloudinaryError("Socket error: timed out"),
+            GeneralError("down"),
+            RateLimited("slow down"),
+        ],
+    )
+    def test_a_failure_is_retried_within_the_visibility_timeout(
+        self, cloudinary_destroy, retries, countdown, error, settings, caplog
+    ):
+        cloudinary_destroy.side_effect = error
+
+        with (
+            patch.object(destroy_photo, "retry", side_effect=Retry()) as retry,
+            caplog.at_level(logging.WARNING, logger="receipts.tasks"),
+            pytest.raises(Retry),
+        ):
+            _destroy(retries=retries)
+
+        retry.assert_called_once_with(countdown=countdown, exc=error)
+        visibility = settings.CELERY_BROKER_TRANSPORT_OPTIONS["visibility_timeout"]
+        assert countdown < visibility
+        (record,) = caplog.records
+        assert record.getMessage() == (
+            f"Could not destroy photo {PHOTO_ID} yet; trying again"
+        )
+
+    def test_celerys_own_retry_cap_lets_every_countdown_run(self):
+        """The task stops retrying itself after its countdowns, and Celery's
+        default cap must not stop it sooner."""
+        assert destroy_photo.max_retries == Task.max_retries
+        assert Task.max_retries is not None
+        assert len(DESTROY_RETRY_COUNTDOWNS) <= Task.max_retries
+
+    def test_gives_up_after_three_retries_and_logs(self, cloudinary_destroy, caplog):
+        cloudinary_destroy.side_effect = GeneralError("down")
+
+        with (
+            patch.object(destroy_photo, "retry") as retry,
+            caplog.at_level(logging.ERROR, logger="receipts.tasks"),
+        ):
+            _destroy(retries=len(DESTROY_RETRY_COUNTDOWNS))
+
+        retry.assert_not_called()
+        (record,) = caplog.records
+        assert record.getMessage() == f"Gave up destroying photo {PHOTO_ID}"
+        assert isinstance(record.exc_info[1], GeneralError)
+
+
+class TestDestroyLater:
+    def test_queues_the_destroy_task_by_its_public_id(self):
+        with patch.object(destroy_photo, "delay") as delay:
+            destroy_later(PHOTO_ID)
+
+        delay.assert_called_once_with(PHOTO_ID)
+
+    def test_a_publish_that_fails_is_only_logged(self, caplog):
+        with (
+            patch.object(destroy_photo, "delay", side_effect=OperationalError("down")),
+            caplog.at_level(logging.ERROR, logger="receipts.tasks"),
+        ):
+            destroy_later(PHOTO_ID)
+
+        (record,) = caplog.records
+        assert isinstance(record.exc_info[1], OperationalError)
 
 
 class TestWorkerLoop:
@@ -659,7 +929,8 @@ class TestWorkerLoop:
     def test_an_interrupted_loop_cancels_the_scan_before_the_error_propagates(
         self, worker_loop
     ):
-        """The soft time limit raises from a signal handler while the loop waits."""
+        """The soft time limit raises from a signal handler while the loop waits:
+        the scan is cancelled and cleaned up, not left to resume later."""
         cleaned_up = []
 
         async def slow_scan():
@@ -680,7 +951,6 @@ class TestWorkerLoop:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, previous)
 
-        # The scan was cancelled and cleaned up, not left to resume later.
         assert cleaned_up == [True]
         assert asyncio.all_tasks(worker_loop.get()) == set()
 
@@ -694,5 +964,6 @@ def test_tasks_have_stable_names():
     """The web service publishes them by these names to an older worker too."""
     assert process_scan.name == "receipts.process_scan"
     assert notify_scan.name == "receipts.notify_scan"
+    assert destroy_photo.name == "receipts.destroy_photo"
     assert tasks.MAX_CLAIMS == 3
     assert tasks.RETRY_COUNTDOWNS == (15, 60)

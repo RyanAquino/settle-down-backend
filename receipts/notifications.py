@@ -27,9 +27,13 @@ _TITLES: dict[FinishedStatus, str] = {
 
 @dataclass(frozen=True)
 class PushMessage:
+    """A push's title, body and data.
+
+    ``data`` holds scalar strings only, so every platform delivers it unchanged.
+    """
+
     title: str
     body: str
-    # Scalar strings only, so every platform delivers it unchanged.
     data: dict[str, str]
 
 

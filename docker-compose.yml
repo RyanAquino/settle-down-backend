@@ -2,20 +2,6 @@ services:
   redis:
     image: redis:8
     restart: always
-    # Background scans keep their photos and state here, and the web service
-    # answers an upload only once WAITAOF confirms it is on disk: AOF with an
-    # fsync every second, no eviction (a full Redis refuses writes instead of
-    # dropping scans) and a volume that outlives the container.
-    command:
-      - redis-server
-      - --appendonly
-      - "yes"
-      - --appendfsync
-      - everysec
-      - --maxmemory-policy
-      - noeviction
-    volumes:
-      - redis-data:/data
     # Loopback only: this Redis has no password and the app unpickles what it
     # reads, so anyone who can reach it can run code in the app. The app
     # container reaches it over the compose network; the port is for a
@@ -52,8 +38,6 @@ services:
       - -A
       - settledown
       - worker
-      - --pool
-      - prefork
       - --concurrency
       - "2"
       - --loglevel
@@ -65,6 +49,3 @@ services:
       REDIS_URL: redis://redis:6379/1
     depends_on:
       - redis
-
-volumes:
-  redis-data:

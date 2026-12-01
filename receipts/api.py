@@ -1,3 +1,9 @@
+"""The receipts routes: a scan, its review step, and background scans.
+
+The owner of background scans and push tokens is the ``X-Installation-Id``
+header (``InstallationId``): the app installation today.
+"""
+
 import logging
 from uuid import UUID
 
@@ -8,6 +14,7 @@ from ninja.errors import HttpError
 from ninja.params import FormEx, HeaderEx, P
 from pydantic import ValidationError
 
+from receipts.image_hosting import PhotoRefusedError
 from receipts.scan_jobs import (
     ScanUnavailableError,
     discard_scan,
@@ -37,7 +44,6 @@ logger = logging.getLogger(__name__)
 
 router = Router(tags=["receipts"])
 
-# The owner of background scans and push tokens: the app installation today.
 InstallationId = HeaderEx[
     UUID,
     P(
@@ -158,8 +164,11 @@ def put_scan(
     202: accepted; the scan finishes even if the app closes. 200: this photo
     was already uploaded under this ID, so this is its current state. 409: a
     different photo was uploaded under this ID. 410: the scan was deleted.
-    413: the photo is larger than ``RECEIPT_IMAGE_MAX_BYTES``. 503: try again
-    after ``Retry-After`` seconds.
+    413: the photo is larger than ``RECEIPT_IMAGE_MAX_BYTES``, or the photo
+    host refused it (over its own size limit, or not an image it can read), so
+    no upload of this photo can succeed. 503: the photo host (Retry-After: 30),
+    Redis or the broker (Retry-After: 5) cannot take the upload now; send the
+    same photo again after ``Retry-After`` seconds.
     """
     if file.size is None or file.size > settings.RECEIPT_IMAGE_MAX_BYTES:
         return Status(
@@ -184,6 +193,8 @@ def put_scan(
         )
     except ScanDeletedError:
         return Status(410, ErrorOut(detail="This scan was deleted."))
+    except PhotoRefusedError:
+        return Status(413, ErrorOut(detail="The photo host refused this photo."))
     except ScanUnavailableError as error:
         return Status(503, _retry_later(response, error))
     return Status(
@@ -224,10 +235,12 @@ def delete_scan(
     scan_id: UUID,
     installation_id: InstallationId,
 ) -> Status[ErrorOut | None]:
-    """Delete a scan, its photo and its result, and suppress its push.
+    """Delete a scan and its result, and suppress its push.
 
     Always 204, even for an unknown scan: the ID is refused from then on. A
-    worker still reading the scan discards what it finds.
+    worker still reading the scan discards what it finds. A scan without a
+    receipt has its photo destroyed; a ready or needs_review scan keeps it,
+    since that photo is the receipt's image.
     """
     try:
         discard_scan(str(installation_id), str(scan_id))

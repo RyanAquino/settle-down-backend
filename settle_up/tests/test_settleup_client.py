@@ -101,9 +101,9 @@ class TestDeactivatedMembers:
 
     @pytest.fixture(autouse=True)
     def _members(self, mock_settleup):
+        """Member 2 carries no flag, as older data does: the member is active."""
         mock_settleup.requests.get.return_value.json.return_value = {
             "Member 1": {"name": "Member 1", "active": True},
-            # Older data carries no flag: the member is active.
             "Member 2": {"name": "Member 2"},
             "Member 3": {"name": "Member 3", "active": False},
         }
@@ -167,7 +167,7 @@ class TestCreateTransaction:
     def test_receipt_date_becomes_the_transaction_time(
         self, settle_up_client, mock_settleup
     ):
-        # Naive on purpose: a date without an offset is read as UTC.
+        """The date is naive on purpose: a date without an offset is read as UTC."""
         receipt_date = datetime(2026, 5, 30, 12, 34, 56)  # noqa: DTZ001
         settle_up_client.create_transaction(_payload(receipt_date=receipt_date))
 
@@ -177,19 +177,21 @@ class TestCreateTransaction:
     @pytest.mark.parametrize(
         "receipt_date",
         [
-            # What the app sends: Date.toISOString(), always UTC.
             datetime(2026, 11, 23, 11, tzinfo=UTC),
-            # The same instant as a Japanese wall-clock time.
             datetime(2026, 11, 23, 20, tzinfo=timezone(timedelta(hours=9))),
         ],
     )
     def test_receipt_date_keeps_its_offset(
         self, settle_up_client, mock_settleup, receipt_date
     ):
+        """A date with an offset is the instant it names, 2026-11-23T11:00:00Z.
+
+        The cases are what the app sends, ``Date.toISOString()``, always UTC,
+        and the same instant as a Japanese wall-clock time.
+        """
         settle_up_client.create_transaction(_payload(receipt_date=receipt_date))
 
         body = mock_settleup.requests.post.call_args.kwargs["json"]
-        # 2026-11-23T11:00:00Z
         assert body["dateTime"] == 1795431600000
 
     def test_members_owing_nothing_are_left_out_of_for_whom(

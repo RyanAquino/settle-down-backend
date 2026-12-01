@@ -1,18 +1,16 @@
 """A real Redis for the tests marked ``redis``.
 
-They exercise what a mock cannot: the scan store's Lua scripts, ``WAITAOF``,
-fencing and the pending-bytes cap. They use the Redis at ``REDIS_TEST_URL``
+They exercise what a mock cannot: the scan store's Lua scripts, replays,
+tombstones and fencing. They use the Redis at ``REDIS_TEST_URL``
 (default ``redis://127.0.0.1:6380/15``, a port the app never uses) and flush
 that one database before and after each test, so point it at a throwaway
 Redis (the fixture refuses database 0 and any database the app's own
 ``REDIS_URL`` or broker reaches, however the URL writes it), e.g.::
 
-    docker run -d --rm --name settledown-test-redis -p 127.0.0.1:6380:6379 \\
-        redis:8 redis-server --appendonly yes
+    docker run -d --rm --name settledown-test-redis -p 127.0.0.1:6380:6379 redis:8
 
 When no Redis answers there, the tests skip with the reason; with
-``REQUIRE_REDIS=1`` (as in CI) they fail instead. A test that uploads a scan
-(or calls ``WAITAOF``) uses ``aof_redis`` and also needs ``appendonly yes``.
+``REQUIRE_REDIS=1`` (as in CI) they fail instead.
 """
 
 import asyncio
@@ -28,7 +26,7 @@ from django.test import override_settings
 from redis.connection import parse_url
 
 from receipts import tasks
-from receipts.tasks import notify_scan, process_scan
+from receipts.tasks import destroy_photo, notify_scan, process_scan
 
 REDIS_TEST_URL = os.environ.get("REDIS_TEST_URL", "redis://127.0.0.1:6380/15")
 REQUIRE_REDIS = os.environ.get("REQUIRE_REDIS") == "1"
@@ -79,20 +77,39 @@ def _no_real_broker() -> Iterator[None]:
     """Fail a test that would publish a real Celery message.
 
     The broker is the developer's own Redis. A test that queues a task
-    patches ``receipts.scan_jobs._publish`` or the task's ``delay``, which
-    takes precedence.
+    patches ``receipts.scan_jobs._publish``, ``destroy_later`` or the task's
+    ``delay``, which takes precedence.
     """
     reached = AssertionError("a test reached the real Celery broker")
     with (
         patch.object(process_scan, "apply_async", side_effect=reached),
         patch.object(notify_scan, "apply_async", side_effect=reached),
+        patch.object(destroy_photo, "apply_async", side_effect=reached),
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _no_real_cloudinary() -> Iterator[None]:
+    """Fail a test that would call the real Cloudinary API: an upload or a destroy.
+
+    The settings read ``.env``, so a developer's real credentials are loaded
+    here. A test of the SDK's own request patches
+    ``cloudinary.uploader._http.request`` itself, which takes precedence.
+    """
+    with patch(
+        "cloudinary.uploader._http.request",
+        side_effect=AssertionError("a test reached the real Cloudinary API"),
     ):
         yield
 
 
 @pytest.fixture
 def redis_db(request: pytest.FixtureRequest) -> Iterator[redis.Redis]:
-    """An empty test database, also used as the cache the scan store runs on."""
+    """An empty test database, also used as the cache the scan store runs on.
+
+    It never flushes a database the app itself uses.
+    """
     if request.node.get_closest_marker("redis") is None:
         pytest.fail("A test using a real Redis must be marked redis")
     client = redis.Redis.from_url(REDIS_TEST_URL)
@@ -101,7 +118,6 @@ def redis_db(request: pytest.FixtureRequest) -> Iterator[redis.Redis]:
     except redis.RedisError as error:
         client.close()
         _unusable(f"no Redis answers at {REDIS_TEST_URL} ({error})")
-    # Never flush a database the app itself uses.
     try:
         refuse_an_app_database(
             REDIS_TEST_URL, (settings.REDIS_URL, settings.CELERY_BROKER_URL)
@@ -122,18 +138,6 @@ def redis_db(request: pytest.FixtureRequest) -> Iterator[redis.Redis]:
     finally:
         client.flushdb()
         client.close()
-
-
-@pytest.fixture
-def aof_redis(redis_db: redis.Redis) -> redis.Redis:
-    """The test database, on a Redis that writes an append-only file.
-
-    Every test that uploads a scan needs it, since an upload is refused on a
-    Redis that cannot confirm its writes on disk; the others run without it.
-    """
-    if redis_db.config_get("appendonly").get("appendonly") != "yes":
-        _unusable(f"the Redis at {REDIS_TEST_URL} runs without appendonly yes")
-    return redis_db
 
 
 @pytest.fixture

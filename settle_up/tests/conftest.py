@@ -1,3 +1,18 @@
+"""Fixtures that run a real ``SettleUpClient`` with every boundary mocked.
+
+``FAKE_CREDS`` are the fake Firebase credentials the mocked sign-in returns.
+Their shape mirrors the Firebase Auth REST response, so
+``SettleUpClient.__init__`` can read ``localId`` and ``idToken``.
+
+``GROUP_MEMBERS`` is the stubbed Settle Up answer for
+``members/{group_id}.json``. The transaction assertions in this suite depend on
+the group having exactly these two members.
+
+``GROUP_INFO`` is the stubbed Settle Up answer for ``groups/{group_id}.json``,
+the group document that carries the group's currency. It defaults to JPY so the
+long-standing payload-pinning tests keep seeing the currency they pinned.
+"""
+
 import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -7,21 +22,13 @@ import requests
 
 from settle_up.services import SettleUpClient
 
-# Fake Firebase credentials returned by the mocked sign-in. The shape mirrors
-# the Firebase Auth REST response so SettleUpClient.__init__ can read
-# `localId`/`idToken`.
 FAKE_CREDS = {"localId": "test-local-id", "idToken": "test-id-token"}
 
-# Stubbed SettleUp REST response for `members/{group_id}.json`. The transaction
-# assertions in this suite depend on the group having exactly these two members.
 GROUP_MEMBERS = {
     "Member 1": {"name": "Member 1"},
     "Member 2": {"name": "Member 2"},
 }
 
-# Stubbed SettleUp REST response for `groups/{group_id}.json`: the group
-# document that carries the group's currency. The default is JPY so the
-# long-standing payload-pinning tests keep seeing the currency they pinned.
 GROUP_INFO = {"name": "Group A", "convertedToCurrency": "JPY"}
 
 
@@ -50,7 +57,12 @@ def mock_settleup():
       for ``groups/{group_id}.json`` are routed to the yielded ``group_json``
       (a copy of ``GROUP_INFO``), which tests mutate **in place** to simulate a
       group configured in another currency; every other URL falls through to
-      the shared ``requests.get.return_value``.
+      the shared ``requests.get.return_value``, so a test that retargets the
+      members or ``userGroups`` endpoint through its ``json.return_value``
+      keeps working. ``/userGroups/`` is not routed: it contains ``/groups/``
+      only as a case-insensitive substring of a different endpoint. A write
+      (``requests.post``) is accepted: Firebase answers it with the new
+      transaction's key.
     - The cache, forced to always miss so the mocked login/REST paths run and
       Redis is never contacted.
 
@@ -68,11 +80,6 @@ def mock_settleup():
 
         mock_requests.get.return_value.json.return_value = GROUP_MEMBERS
 
-        # Route group-document fetches to a dedicated response; every other URL
-        # falls through to `return_value`, so tests that retarget the members
-        # or userGroups endpoints via `return_value.json.return_value` keep
-        # working. `/userGroups/` is excluded because it contains `/groups/`
-        # only as a case-insensitive substring of a different endpoint.
         group_json = dict(GROUP_INFO)
 
         def _route_get(url, *args, **kwargs):
@@ -84,7 +91,6 @@ def mock_settleup():
 
         mock_requests.get.side_effect = _route_get
 
-        # Firebase accepts the write: it answers with the new transaction's key.
         mock_requests.post.return_value = firebase_answer(200, {"name": "tx-1"})
 
         yield SimpleNamespace(

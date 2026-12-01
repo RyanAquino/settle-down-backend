@@ -14,6 +14,13 @@ There is no app-owned data in a database; state lives in Firebase (via Settle Up
 A Celery worker, run from the same image, reads the photos of background scans.
 The SQLite DB exists only for Django's built-in apps and is untouched by the tests.
 
+## Conventions
+
+- Python code has no `#` comments, only docstrings; tool directives such as `# noqa`, `# type: ignore` and `# pragma: no cover` stay.
+  Reasoning a comment would have carried goes into the nearest module, class or function docstring.
+  A ninja `Schema`'s class docstring becomes its OpenAPI description, so reasoning about a schema goes in its module docstring.
+- Code never passes a setting, flag or argument that only restates the library's default.
+
 ## Commands
 
 Everything runs through **uv** on Python 3.14, pinned in `.python-version` (uv installs it if missing).
@@ -26,7 +33,7 @@ uv sync --no-dev                          # runtime deps only (prod parity)
 
 uv run python manage.py runserver         # local dev server (async views work under runserver)
 uv run hypercorn settledown.asgi:application --bind 0.0.0.0:8000   # how prod/Docker runs it
-uv run celery -A settledown worker --pool prefork --concurrency 2 --loglevel INFO   # the background scan worker
+uv run celery -A settledown worker --concurrency 2 --loglevel INFO   # the background scan worker
 
 uv run pytest                             # tests (no Redis/network needed; all boundaries mocked; `live` deselected)
 uv run pytest --cov                       # with the 100% line+branch coverage gate CI enforces
@@ -46,8 +53,8 @@ UPDATE_OPENAPI_SNAPSHOT=1 uv run pytest settledown/tests/test_openapi_schema.py 
 
 `uv run python manage.py migrate` is **optional**: there are no app models or migrations, only Django's built-ins.
 The running app **does** require Redis (`django_redis` cache backend) and the env vars documented in `README.md`; the tests do not, except the ones marked `redis`.
-Background scans also need the worker and a Redis 7.2+ with AOF on: `docker compose up redis` runs one; a compose Redis created before AOF was added keeps running without it until `docker compose up -d --force-recreate redis`, and every scan upload is a 503 until then.
-For the `redis` tests, start a throwaway one: `docker run -d --rm --name settledown-test-redis -p 127.0.0.1:6380:6379 redis:8 redis-server --appendonly yes`.
+Background scans also need the worker, Redis 6.0 or later (`docker compose up redis` runs one) and working Cloudinary credentials.
+For the `redis` tests, start a throwaway one: `docker run -d --rm --name settledown-test-redis -p 127.0.0.1:6380:6379 redis:8`.
 
 ## Architecture
 
@@ -56,7 +63,8 @@ The layout follows the Django Ninja docs: the project package `settledown/` only
 Each app (`receipts/`, `settle_up/`) keeps its routes on a tagged `Router` in `api.py`, its schemas in `schemas.py`, and its services in `services.py`.
 Routes call the functions below them directly, map their errors to HTTP and build their response; the money math and the upstream calls never live in a route, and the two apps never import each other or the project package.
 
-- `/api/v1/receipts/receipt-items/` (`receipts/api.py`) is **the OCR flow**: the route refuses a photo over `RECEIPT_IMAGE_MAX_BYTES` with a 413 before touching it, then calls `services.scan_receipt()`, **the one scan pipeline** that background scans run too: it reads the photo with `ocr.read_receipt()`, hosts it with `image_hosting.upload_receipt_image()`, allocates it with `allocation.allocate_scan()` and maps the result onto `OCRReceiptPostOut` with the response helpers in `services.py` (`item_costs`, `adjustments_out`, `reconciliation_out`), which the allocations route shares.
+- `/api/v1/receipts/receipt-items/` (`receipts/api.py`) is **the OCR flow**: the route refuses a photo over `RECEIPT_IMAGE_MAX_BYTES` with a 413 before touching it, then calls `services.scan_receipt()`: it reads the photo with `ocr.read_receipt()`, hosts it with `image_hosting.upload_receipt_image()`, allocates it with `allocation.allocate_scan()` and maps the result onto `OCRReceiptPostOut` with the response helpers in `services.py` (`item_costs`, `adjustments_out`, `reconciliation_out`), which the allocations route shares.
+  Background scans run the same read, allocation and response through `services.scan_hosted_receipt()`, with the photo the upload already hosted, so their results cannot drift.
   `ocr.read_receipt()` runs an async `pydantic-ai` `Agent` from `get_openrouter_receipt_agent()` (OpenRouter, model `settings.OPENROUTER_MODEL`), which reads the uploaded image with a strict `ToolOutput(ReceiptScan)` (`receipts/transcription.py`).
   The image's media type comes from its bytes (`ocr.image_media_type`), because uploads are phone photos whose declared type is often generic.
   The model only **transcribes**: printed item prices, every printed line that changes the amount to pay (discounts, coupons, points, surcharges, each with its printed amount, percent, base and the items it names), the tax lines and the amount due.
@@ -66,7 +74,7 @@ Routes call the functions below them directly, map their errors to HTTP and buil
   The output validator (`validate_receipt_scan`) asks for a re-read only when a transcription cannot be read as money, and for at most one targeted re-read when it does not add up; it records every attempt in `ScanAttempts` (the run's deps) and the run ends with the best one, not the last.
   If a later read fails outright, `read_receipt()` still answers with the best earlier attempt.
   `get_receipt_agent()` is an alternate OpenAI/LLM7 factory (`gpt-5-mini`) wrapped by `receipts/llm7.py` (`LLM7ChatModel`), a parsing workaround; don't delete it as dead code.
-  The image is then hosted by `image_hosting.upload_receipt_image(data, filename)` (bytes, not an upload, so the worker can host what Redis kept) on Cloudinary, falling back to catbox.moe on any exception (logged with its traceback); a catbox failure propagates.
+  The image is then hosted by `image_hosting.upload_receipt_image(data, filename)` on Cloudinary, falling back to catbox.moe on any exception (logged with its traceback); a catbox failure propagates.
   The SDK and `requests` are blocking, so the pipeline awaits `sync_to_async(upload_receipt_image)`: Django's ASGI handler gives each request its own worker thread, and the upload runs there, off the event loop.
   It stays after the read on purpose: a failed scan uploads nothing, and an upload already running in a thread cannot be cancelled (catbox uploads are public and cannot be deleted).
 - `/api/v1/receipts/allocations/` recalculates a scanned receipt with the items a person chose for each adjustment (the app's review step), through `services.recalculate_receipt()`; no model call.
@@ -85,22 +93,43 @@ The phone uploads a photo under a scan ID it generates (`PUT /scans/{scan_id}`),
 The contract the app is built against is `openapi.json` plus the README's API reference (status codes, `Retry-After`, the push payload and copy).
 
 - **The Redis state is the source of truth; a Celery message is only a hint.**
-  Every state change is one Lua script in `scan_store.py`, with Redis's own `TIME`, on keys that name the owner (`scan:{owner}:{scan_id}`, `...:photo`), so another owner's scan is never found.
-- **Check, then accept, then publish, then confirm, then `WAITAOF`, on one pinned connection** (`scan_store.pinned()`), in `scan_jobs.submit_scan`.
-  `check_aof` sends `WAITAOF 1 0 1` first, which fails at once without AOF (or before Redis 7.2), so such a Redis refuses the upload before it is stored, published or read.
-  `WAITAOF` waits for the writes of the connection that sends it, and the `confirm` write after the publish puts the broker's message under it too.
-  Every failure on the way (cap reached, Redis or broker down, 0 local fsyncs or a `WAITAOF` error) is `ScanUnavailableError`, a 503 with `Retry-After`; the phone retries with the same bytes, which is a replay (200), never a second scan.
+  Every state change is one Lua script in `scan_store.py`, with Redis's own `TIME`, on a key that names the owner (`scan:{owner}:{scan_id}`), so another owner's scan is never found.
+- **The photo lives on Cloudinary; Redis keeps only its reference** (`photo_url`, `photo_id` in the scan hash).
+  There is no pending-bytes cap: a scan is a few small fields.
+- **Recognise, then host, then accept, then publish, then confirm**, in `scan_jobs.submit_scan`: `recognise` answers a known ID (a replay, a 409, a 410) before anything is hosted, and reserves a new one (a status-less hash with `reserved_ms`, for `scan_store.RESERVATION_SECONDS`, which every script reads as unknown); only a new ID's photo is hosted, with `image_hosting.cloudinary_upload_file` (no catbox fallback: catbox uploads are public and cannot be destroyed); `accept` stores the `queued` scan with the reference, the publish queues `process_scan`, and `confirm` records the enqueue (`enqueued_ms`).
+  A replay that needs no message is answered with what `recognise` read.
+  The reservation is a write on purpose: a Redis that serves reads but refuses writes (a failed snapshot with `stop-writes-on-bgsave-error`, a replica after a failover) fails the upload before its photo is hosted, where a read-only `recognise` let every retry host and leak another photo.
+  A Cloudinary failure that may pass is `ScanUnavailableError` with `Retry-After: 30` (every retry sends the whole photo again); Redis or the broker down is one with `Retry-After: 5`; the phone retries with the same bytes, which is a replay (200), never a second scan.
+  A photo Cloudinary refuses (a 400, `cloudinary.exceptions.BadRequest`: over the plan's size limit, or not an image it reads) is `image_hosting.PhotoRefusedError`, which `put_scan` answers with the 413 the app already treats as final (it asks for a retake); a 503 there would have the app resend the same bytes forever, pausing all its requests each time.
+  **An upload now waits for Cloudinary**, and a Cloudinary outage makes every new upload a 503.
+  Each Cloudinary call passes `urllib3.Timeout(connect=CLOUDINARY_CONNECT_TIMEOUT, read=UPSTREAM_HTTP_TIMEOUT)` (`image_hosting._cloudinary_timeout`), which the SDK hands to urllib3 as is.
+  The SDK keeps urllib3's default retries, which try a connection four times even for a POST, so an unreachable Cloudinary fails in about 20 s, within the app's upload timeout (at least 60 s); a plain 30 s timeout held such an upload for 2 minutes, and the phone never saw the 503 or its `Retry-After`.
+  The request blocks on the Cloudinary SDK, which is fine: the scan routes are sync views, so Django runs each request in a worker thread of its own, off the event loop.
+- **The worker downloads the photo** (`image_hosting.download_receipt_image`, in the task body, inside the read's `try`) and passes the stored URL on as `receipt_image_url`; nothing is uploaded again.
+  A connection error, a timeout, a 408, a 429 (`image_hosting.PASSING_CLIENT_ERRORS`) or a 5xx is an `OSError` (`requests`), so `tasks.classify` makes it temporary; any other 4xx is `PhotoGoneError`, and the scan ends `failed`.
+- **Redis runs with its default configuration**, so a crash loses what changed since its last snapshot (a graceful restart with a volume keeps everything).
+  A lost scan's `GET` is a 404, and the app, which keeps the photo until it has the result, uploads it again under a new scan ID the next time it opens, with no push for the lost one.
+  A scan can be read again and pushed twice when Redis comes back from a snapshot taken before it finished, which the app handles; a lost push token comes back when the app next launches.
+  Such a scan may already be a receipt the app filed with its photo, so a restart must never lead to that photo's destruction: `accept` stores the Redis `run_id` (`redis_run_id`, from `INFO server` inside the script), and `claim` and `delete` return `photo_id` only when it matches the running Redis (`disposable_photo` in `_LUA_HELPERS`), since no restart can have rolled back a scan the running process stored itself.
+- **The minimum Redis is 6.0**, set by the client: redis-py 8 speaks RESP3 by default, which needs `HELLO` (6.0); the scripts use nothing newer, and they declare no shebang flags (a 7.0 feature).
+  A command or script feature newer than that raises the minimum in the README and here.
 - **Fencing.** `claim` moves `queued` to `processing` with a fresh fence and a deadline (hard limit + 60 s); `commit` and `release` only apply while the fence matches, and `delete` replaces the hash with a tombstone, so a worker still reading a deleted scan loses.
   A claim also takes back a scan past its deadline.
   A message with the live claim's own task ID (a copy the visibility timeout put back while the first delivery still waited for a worker child, or a redelivery after its worker died) gets `scan_store.Held` and retries at the deadline, so a live claim is never taken.
 - **A failed scan store call never ends a task.** Celery acknowledges a task that raised, which would leave the scan stuck until the phone asks, with no push.
   `process_scan` retries its message on a dropped connection or a timeout (`redis.ConnectionError`, `redis.TimeoutError`) or the soft limit outside the read (`tasks.REDIS_RETRY_COUNTDOWN`), and `notify_scan` retries them like a temporary push failure; a `ResponseError` is a bug and still ends the task.
   A commit is first tried again within the run (`tasks.COMMIT_RETRY_PAUSES`), and `_COMMIT` stores `committed_fence` and acknowledges the same fence again, so a lost reply still queues the push.
+  A run can still end after its commit applied (every try's reply lost, or the soft limit right after it), so a message whose `claim` finds the scan finished gets `scan_store.AlreadyFinished` and queues the push again, and for `unreadable` or `failed` the destroy (`tasks._queue_ending`); the push claim and Cloudinary's "not found" make the repeats harmless.
 - **At most 3 claims** (`tasks.MAX_CLAIMS`), counting the ones killed workers lost; a temporary failure (`tasks.classify`) releases the scan and retries after 15 s, then 60 s.
   `unreadable` is a model run with no usable transcription (`UnexpectedModelBehavior`); anything unexpected, or a non-retryable provider 4xx, is `failed` at once.
-- **Only `accept` is refused when Redis is out of memory.** Every other script declares `#!lua flags=allow-oom` (`scan_store._ALLOW_OOM`): they write a few small fields, and ending a scan is what frees its photo, so a full Redis can still drain.
-  A new script that ends or reads a scan needs the flag too; one that stores a photo must not have it.
-- **Pending bytes** are a counter with a size hash and an expiry sorted set beside it; every script that ends a photo releases its bytes, and `accept` first releases expired photos', so the counter cannot drift.
+- **A photo that never becomes a receipt is destroyed** by `tasks.destroy_photo` (`receipts.destroy_photo`, on the default `celery` queue): `cloudinary.uploader.destroy` with the credentials per call and `invalidate=True`; any Cloudinary error is retried 3 times (`tasks.DESTROY_RETRY_COUNTDOWNS`), then logged.
+  **Never destroy a `ready` or `needs_review` photo**: the app's pickup deletes those scans, and the photo is the receipt image it files to Settle Up.
+  A status alone cannot promise that after a restart from an older snapshot, so a scan an earlier Redis process stored never names its photo (see the `run_id` above).
+  Known leftovers stay on Cloudinary: a photo hosted when the web service crashed or Redis failed between the reservation and the accept, a scan that expires unfinished or that a Redis crash loses, a scan stored before Redis last started that ends without a receipt or is deleted unfinished, and a destroy that cannot be queued or keeps failing.
+  A destroy is queued through `tasks.destroy_later`, which logs a publish that fails and never fails the request or the scan:
+  - by the upload, for the photo it just hosted, when `accept` finds the ID taken since `recognise` (a concurrent upload or a delete);
+  - by the worker, after it commits `unreadable` or `failed` (`MAX_CLAIMS` included) and again for every later message that finds such a scan finished, never after `ready` or `needs_review`, and never when the commit lost its claim (the delete destroys it, or another claim still reads it);
+  - by `DELETE`, for any scan without a receipt (`queued`, `processing`, `unreadable`, `failed`), since a run can end after its commit without queuing the destroy and the scan may be deleted before a retry finds it: `_DELETE` returns the prior status and `photo_id` atomically, and `scan_jobs.discard_scan` decides.
 - **No periodic jobs.** `GET` and an upload replay re-queue a stuck scan (`queued` with no enqueue for `SCAN_REQUEUE_AFTER`, or `processing` past its deadline).
 - **Stored results outlive deploys.** A finished scan's receipt is stored as `OCRReceiptPostOut` JSON for `SCAN_RESULT_TTL` and validated again on every `GET` and replay (`api._scan_out`).
   A backward-incompatible `OCRReceiptPostOut` change (a new required field, a renamed or retyped one) turns every result stored before it into a `failed` scan, which the app uploads again under a new scan ID; deploy the worker before the web service, so new results already carry the change.
@@ -111,7 +140,7 @@ The contract the app is built against is `openapi.json` plus the README's API re
 
 ### Celery (`settledown/celery.py`)
 
-- The app is configured from Django settings under the `CELERY_` namespace and loaded by `settledown/__init__.py`; the tasks are `shared_task`s with explicit names (`receipts.process_scan`, `receipts.notify_scan`), which the web service publishes to whatever worker runs, so don't rename them.
+- The app is configured from Django settings under the `CELERY_` namespace and loaded by `settledown/__init__.py`; the tasks are `shared_task`s with explicit names (`receipts.process_scan`, `receipts.notify_scan`, `receipts.destroy_photo`), which the web service publishes to whatever worker runs, so don't rename them.
 - The broker is `REDIS_URL` with DB 2 (`redis_url_with_db`) unless `CELERY_BROKER_URL` is set.
 - `notify_scan` is routed to its own `push` queue (`CELERY_TASK_ROUTES`), and `CELERY_TASK_QUEUES` declares `push` before `celery` with `queue_order_strategy: priority`, so a worker's BRPOP looks at pushes first and a push never waits behind queued scans.
   A worker started without `-Q` consumes every declared queue; never start one with `-Q celery`, or pushes are never sent.
@@ -202,7 +231,6 @@ A new module is unchecked until it is listed in its app's layers; a new pure mod
 - **Multipart on PUT goes through `settledown.middleware.put_form_bodies`**, which makes `request.POST` and `request.FILES` parse a PUT body as Django parses a POST's, on first read: by ninja's form and file parameters, after the bearer check.
   ninja's own `fix_request_files_middleware` is off (`NINJA_FIX_REQUEST_FILES_METHODS = set()`, which also stops ninja requiring it for a `File` on PUT): it parsed every non-JSON PUT, PATCH and DELETE body before routing and auth, so a multipart body sent to a JSON route was a 500.
   A multipart body that cannot be parsed is a 400 (`settledown/api.py`'s `MultiPartParserError` handler).
-- **The cache's socket timeouts (5 s) must stay above `SCAN_WAITAOF_TIMEOUT_MS`**, which Redis spends before it replies; a test pins it.
 - **The broker has its own socket timeouts** (`socket_connect_timeout` and `socket_timeout`, 5 s, in `CELERY_BROKER_TRANSPORT_OPTIONS`): kombu's default is none, so a publish to a broker that drops packets or stops answering held an upload request for minutes or for good; the read timeout must stay above kombu's 1 s BRPOP timeout.
 - **`settledown.asgi.application` answers the ASGI lifespan protocol itself** and passes every other scope to Django, which refuses lifespan; without it Hypercorn logs "ASGI Framework Lifespan error" at every start.
   Nothing runs at startup or shutdown, so the wrapper only acknowledges both.
@@ -227,9 +255,9 @@ The mocked members endpoint returns exactly **Member 1 and Member 2** (`GROUP_ME
 
 - **Tests marked `redis`** (`test_scan_store.py`, `test_scan_api.py`) use the `redis_db` fixture (`receipts/tests/conftest.py`): a real Redis at `REDIS_TEST_URL` (default `redis://127.0.0.1:6380/15`), flushed before and after each test, also installed as the cache the scan store runs on.
   They skip with the reason when no Redis answers, and fail instead with `REQUIRE_REDIS=1` (CI); the fixture refuses database 0 and the app's own cache and broker databases, comparing servers by their `run_id` rather than URLs by text, so `127.0.0.1` for `localhost` or a `?db=` option cannot slip past it (`test_redis_guard.py`).
-  The `aof_redis` fixture also needs `appendonly yes`; every test that uploads a scan (or calls `WAITAOF`) uses it, since an upload is refused on a Redis without AOF, and the others run without it.
   Coverage reaches 100% without them: `scan_store.py`'s Python side has mocked tests too.
-- `receipts/tests/conftest.py` also fails any receipts test that would publish a real Celery message (the broker is the developer's own Redis); a test that queues a task patches `receipts.scan_jobs._publish` or the task's `delay`.
+- `receipts/tests/conftest.py` also fails any receipts test that would publish a real Celery message (the broker is the developer's own Redis); a test that queues a task patches `receipts.scan_jobs._publish`, `destroy_later` (in `scan_jobs` and in `tasks`, which each hold their own reference) or the task's `delay`.
+  It also fails any receipts test that reaches the real Cloudinary API (`cloudinary.uploader._http.request`): the settings read `.env`, so real credentials are loaded in tests.
 - `test_tasks.py` runs the tasks through `.run` with a pushed request and `retry` patched, and the `worker_loop` fixture gives each test its own loop, closed afterwards (an unclosed loop is a `ResourceWarning`, which fails the suite).
 - `test_scan_api.py` runs a scan from upload to pickup on a real Redis and checks the background result equals the synchronous route's body.
 
@@ -240,10 +268,10 @@ pytest is configured in `pyproject.toml` (`DJANGO_SETTINGS_MODULE=settledown.set
 `.github/workflows/` has three workflows (details in README → Continuous integration):
 
 - `ci.yml` (PRs and `main`): lint (ruff, actionlint), mypy, pytest with the coverage gate, Django `check` + `makemigrations --check`.
-  The test job has a `redis:8` service container (pinned by digest) on port 6380, never the app's default 6379, so an unmocked cache or broker call still fails in CI; a service container cannot take a command, so a step turns AOF on with `scripts/turn-on-redis-aof.sh "$REDIS_CONTAINER"` (`job.services.redis.id`), and `REQUIRE_REDIS=1` makes the `redis` tests mandatory.
+  The test job has a `redis:8` service container (pinned by digest) on port 6380, never the app's default 6379, so an unmocked cache or broker call still fails in CI; it runs with Redis's default configuration, and `REQUIRE_REDIS=1` makes the `redis` tests mandatory.
   The `CI passed` job aggregates them for branch protection.
 - `security.yml` (PRs, `main`, weekly): pip-audit.
-- `nightly.yml`: latest-dependencies canary (`uv lock --upgrade`, then the tests and mypy), with the same Redis service, AOF step and `REQUIRE_REDIS=1` as the test job, so the `redis` tests run on the newest redis-py, kombu and Celery; keep the two jobs' Redis setup in sync.
+- `nightly.yml`: latest-dependencies canary (`uv lock --upgrade`, then the tests and mypy), with the same Redis service and `REQUIRE_REDIS=1` as the test job, so the `redis` tests run on the newest redis-py, kombu and Celery; keep the two jobs' Redis setup in sync.
   Live OCR tests (`-m live`) run only locally.
 
 All actions are pinned to exact version tags (e.g. `astral-sh/setup-uv@v10.3.3`), not commit SHAs.

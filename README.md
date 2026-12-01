@@ -4,7 +4,7 @@
 
 settledown is a Django REST API that turns a photo of a receipt into a settled group expense. It processes receipt images, extracts itemized costs via multimodal LLM analysis (with Japanese-to-English translation), and automatically creates transaction records in [Settle Up](https://settleup.io/). It handles group-based expense splitting with support for shared items, per-person itemization, and all-or-nothing tax computation, caching Settle Up group and member data in Redis to minimize Firebase API calls.
 
-A receipt can also be scanned in the background: the app uploads the photo, a Celery worker reads it even if the app is closed, and the result waits in Redis until the app picks it up, with a push notification when it is ready.
+A receipt can also be scanned in the background: the app uploads the photo, which is hosted on Cloudinary, a Celery worker reads it even if the app is closed, and the result waits in Redis until the app picks it up, with a push notification when it is ready.
 
 ## License
 
@@ -15,11 +15,11 @@ Add a standard license (MIT, Apache 2.0, etc.) if you intend to make it reusable
 ## Features
 
 - OCR receipt image processing with bilingual (Japanese/English) text extraction
-- Background receipt scans on a Celery worker, durable in Redis (AOF, `WAITAOF`), with an Expo push notification for each result
+- Background receipt scans on a Celery worker, with their state in Redis and an Expo push notification for each result
 - AI-powered line-item transcription; per-item, subset, coupon and points discounts are allocated to items in pure code and reconciled against the printed totals
 - Two-tier expense allocation: per-member itemization plus shared item splitting
 - Tax computation with floating-point equality verification against the declared total
-- Receipt image hosting via Cloudinary with a catbox.moe fallback
+- Receipt image hosting via Cloudinary, with a catbox.moe fallback for synchronous scans; a background scan's photo that never becomes a receipt is destroyed again
 - 24-hour Redis cache of Settle Up groups and group members
 - Firebase authentication for the Settle Up service account
 - Transaction weight computation via GCD-based rational simplification
@@ -73,7 +73,7 @@ There is no application database: all state lives in Firebase (Settle Up), Redis
 8. The API returns the items with `cost` set to what each line cost after every discount, plus shop names, tax %, the total paid, date, and image URL.
    A scan that does not reconcile allocates nothing (every `cost` is 0), so the app cannot file a guessed split; the review fields say why.
 
-Steps 2 to 8 are one pipeline, `receipts.services.scan_receipt`, which background scans (Flow 3) run too, so both return the same result.
+Background scans (Flow 3) run the same read, allocation and response (`receipts.services`), so both return the same result; only where the photo is hosted differs.
 
 ### Flow 2 - Transaction Creation
 
@@ -89,30 +89,61 @@ Steps 2 to 8 are one pipeline, `receipts.services.scan_receipt`, which backgroun
 ### Flow 3 - Background receipt scans
 
 1. The app generates a scan ID (a UUID) and uploads the photo with `PUT /api/v1/receipts/scans/{scan_id}`, naming its installation in `X-Installation-Id`.
-2. One Lua script stores the photo and a `queued` scan in Redis, under a global cap on the bytes of photos not yet read.
-   The web service then publishes a Celery message, stamps the scan on the same connection, and answers `202` only after `WAITAOF` confirms both writes are on the local AOF on disk.
+2. The web service first looks the scan ID up in Redis: a known ID is answered from there (a replay, a conflict or a deleted scan), and nothing is hosted.
+   A new ID is reserved for a minute, so a Redis that cannot take writes fails the upload before its photo is hosted.
+   A new scan's photo is hosted on Cloudinary, and one Lua script stores a `queued` scan with the photo's URL and public ID; Redis never holds the photo itself.
+   The web service then publishes a Celery message, stamps the scan with the time it was queued, and answers `202`.
    Anything short of that is a `503` with `Retry-After`, and the app uploads the same photo again, which is a replay rather than a second scan.
-3. A worker claims the scan (`queued` to `processing`, with a fresh fence token and a deadline), runs the same pipeline as Flow 1, and commits `ready`, `needs_review`, `unreadable` or `failed`.
-   The commit only applies while the fence still matches and the scan was not deleted, and it drops the photo.
+   A photo Cloudinary refuses (over the plan's size limit, or not an image it can read) is a `413` instead, since no upload of it can succeed, and the app asks for another photo.
+3. A worker claims the scan (`queued` to `processing`, with a fresh fence token and a deadline), downloads the photo from Cloudinary, reads and allocates it as Flow 1 does, and commits `ready`, `needs_review`, `unreadable` or `failed`.
+   The receipt's image is the photo the upload hosted, so nothing is uploaded again.
+   The commit only applies while the fence still matches and the scan was not deleted.
 4. A separate task sends the push notification to the installation's Expo push token, if it registered one.
 5. The app picks the result up with `GET /api/v1/receipts/scans/{scan_id}`, saves it, and deletes the scan; unclaimed results expire after 7 days.
 
 ```
-  App --PUT photo--> API --accept, publish, WAITAOF--> Redis: scan + photo (DB 1), message (DB 2)
-                                                                  |
-                                    Celery worker <---------------+
-                                      | claim (fence) -> scan pipeline: OpenRouter, Cloudinary / catbox
+  App --PUT photo--> API --new scan ID: host--> Cloudinary
+                      |
+                      +--accept, publish--> Redis: scan + photo URL (DB 1), message (DB 2)
+                                                         |
+                                    Celery worker <------+
+                                      | claim (fence) -> download from Cloudinary -> OpenRouter
                                       | commit (fence) -> Redis
                                       +-> push task -> Expo push API -> the phone
-  App --GET--> API --> Redis (re-queues a stuck scan)       App --DELETE--> API --> tombstone
+                                      +-> destroy task -> Cloudinary (unreadable or failed)
+  App --GET--> API --> Redis (re-queues a stuck scan)
+  App --DELETE--> API --> tombstone (and a destroy task if the scan had not finished)
 ```
 
 The scan state in Redis is the source of truth, and a Celery message is only a hint to look at it.
 A worker that dies leaves its message to be redelivered, and the redelivered message takes the scan back once the claim's deadline (the hard time limit plus a minute) has passed; until then it never touches a claim that may still commit.
-A temporary failure (model provider, network, image hosting, the soft time limit) is retried twice, 15 and 60 seconds later; a scan gets at most three claims, then ends `failed`.
+A temporary failure (model provider, network, a photo download that timed out or got a `408`, a `429` or a `5xx`, the soft time limit) is retried twice, 15 and 60 seconds later; a scan gets at most three claims, then ends `failed`.
+A photo download that gets any other `4xx` means the photo is gone from Cloudinary, and the scan ends `failed` at once.
 A worker that cannot reach Redis to claim, release or commit a scan retries the message 30 seconds later instead of dropping it.
 A commit is first tried again within the run, and the scan store acknowledges the same fence committing twice, so a commit whose reply was lost still sends the push.
+A run that ends after its commit applied (every reply to it lost, or the soft time limit) leaves the push and the destroy to the retried message, which finds the scan finished and queues them.
 There are no periodic jobs: a status check or an upload replay queues a stuck scan again (one `queued` for 10 minutes, or `processing` past its deadline).
+
+A photo that never becomes a receipt is destroyed on Cloudinary, with its CDN copy, by a `destroy_photo` task (a failure is retried three times, after 30, 120 and 300 seconds, then logged):
+
+- the photo an upload hosted when another request took its scan ID first (a concurrent upload, or a delete);
+- the photo of a scan that ended `unreadable` or `failed`, once the worker has recorded that, and again by any later message for the scan;
+- the photo of a scan deleted without a receipt: still `queued` or `processing`, or `unreadable` or `failed` (whose photo is usually gone already; destroying it again changes nothing).
+
+A `ready` or `needs_review` scan's photo is never destroyed: it is the receipt's image, which the app files to Settle Up.
+Nor is the photo of a scan stored before Redis last started: a restart from an older snapshot can bring back as unfinished a scan the app already picked up, so only a scan the running Redis stored itself has its photo destroyed.
+A destroy task that cannot be queued is logged and never fails the upload, the delete or the scan.
+A photo stays on Cloudinary when the web service hosted it but could not store the scan (it crashed, or Redis failed after the reservation; the retry hosts the photo again), when a scan expires unfinished or Redis loses it, when a scan stored before Redis last started ends without a receipt or is deleted unfinished, and when a destroy task cannot be queued or keeps failing.
+
+Redis runs with its default configuration, which saves a snapshot now and then and does not write each change to disk as it happens.
+A graceful restart keeps every scan and push token when Redis can save its snapshot to a volume.
+A crash loses what changed since the last snapshot, and a restart without a volume loses everything:
+
+- A scan in flight is gone, and its status check is a `404`.
+  The app keeps the photo until it has picked up the result, so it uploads the photo again under a new scan ID the next time it opens; the lost scan gets no push.
+- A scan can be read again and pushed twice when Redis comes back from a snapshot taken before it finished, which the app handles.
+  Its photo is kept whatever the second read finds, since the app may already have filed the receipt with it.
+- A lost push token comes back when the app next launches and registers it again.
 
 ## Tech Stack
 
@@ -123,17 +154,17 @@ There are no periodic jobs: a status check or an upload replay queues a stuck sc
 | Pydantic | Data validation and serialization for OCR output and API schemas |
 | Pydantic AI (`pydantic-ai-slim`) | Agent framework wrapping OpenAI-compatible providers (OpenRouter, OpenAI/LLM7) for structured LLM output |
 | django-redis | Redis cache backend for tokens and metadata |
-| redis-py | The background scan store: Lua scripts and `WAITAOF` on the cache's Redis |
+| redis-py | The background scan store: Lua scripts on the cache's Redis |
 | Celery | The background scan worker and its Redis broker |
 | requests | HTTP client for Firebase Auth, the Settle Up REST API and image uploads |
-| cloudinary | Cloudinary Python SDK for image uploads |
+| cloudinary | Cloudinary Python SDK for image uploads and deletions |
 | googletrans | Google Translate wrapper for Japanese-to-English translation |
 
 ## Prerequisites
 
 - **Python 3.14**, pinned in `.python-version`; `uv sync` downloads it if it is missing
 - **[uv](https://docs.astral.sh/uv/)** package manager
-- **Redis** (the cache backend is required for token and metadata caching); background scans need Redis 7.2 or later with AOF on (`appendonly yes`), as `docker-compose.yml` runs it
+- **Redis** (the cache backend is required for token and metadata caching); background scans need Redis 6.0 or later, with its default configuration
 - Credentials for the external services used by the app: an LLM API key, Cloudinary credentials, and Settle Up / Firebase credentials (see [Environment variables](#environment-variables))
 
 ## Getting Started
@@ -169,7 +200,7 @@ All variables are optional and default to an empty value unless noted otherwise.
 | `OPENROUTER_MODEL` | No | Model id sent to OpenRouter for the OCR flow | `google/gemini-3-flash-preview` |
 | `CLOUDINARY_API_SECRET` | No | Cloudinary API secret for image management | _(empty)_ |
 | `CLOUDINARY_API_KEY` | No | Cloudinary API key for image management | _(empty)_ |
-| `CLOUDINARY_CLOUD_NAME` | No | Cloudinary cloud the receipt photos are uploaded to; it must be the account the key and secret belong to, or every upload falls back to public catbox.moe (`CLOUDINARY_URL` is not read) | `dpbqobzo9` |
+| `CLOUDINARY_CLOUD_NAME` | No | Cloudinary cloud the receipt photos are uploaded to; it must be the account the key and secret belong to, or every synchronous scan's photo falls back to public catbox.moe and every background scan upload is a `503` (`CLOUDINARY_URL` is not read) | `dpbqobzo9` |
 | `SETTLE_UP_API_KEY` | No | Firebase web API key used to sign the Settle Up account in (Firebase Auth REST) | _(empty)_ |
 | `SETTLE_UP_API_DOMAIN` | No | Host of Settle Up's Firebase Realtime Database (e.g. `settle-up-live.firebaseio.com`) | _(empty)_ |
 | `SETTLE_UP_USER` | No | Username for Settle Up API authentication | _(empty)_ |
@@ -178,10 +209,8 @@ All variables are optional and default to an empty value unless noted otherwise.
 | `RECEIPT_IMAGE_MAX_BYTES` | No | Largest receipt photo the scan reads, in bytes; a larger one is refused with `413` | `20971520` (20 MiB) |
 | `REDIS_URL` | No | Connection string for the Redis cache backend (django_redis), which also holds the background scans | `redis://localhost:6379/1` |
 | `CELERY_BROKER_URL` | No | Broker of the background scan worker; set it when `REDIS_URL` is not a `redis://` or `rediss://` URL | `REDIS_URL` with database `2` |
-| `SCAN_PENDING_BYTES_MAX` | No | Bytes of accepted photos not yet read that Redis may hold; past it, an upload is a `503` with `Retry-After` | `209715200` (200 MiB) |
 | `SCAN_RESULT_TTL` | No | Seconds a finished scan's result, and a deleted scan's tombstone, are kept | `604800` (7 days) |
 | `SCAN_REQUEUE_AFTER` | No | Seconds after which a status check or upload replay queues a `queued` scan again | `600` |
-| `SCAN_WAITAOF_TIMEOUT_MS` | No | Milliseconds an upload waits for Redis to confirm its writes are on disk | `2000` |
 | `EXPO_ACCESS_TOKEN` | No | Sent as a bearer token to Expo's push API, when Expo push security is enabled | _(unset)_ |
 | `APP_AUTH` | No | Bearer token clients must send; when unset, every request is rejected | _(empty)_ |
 | `DJANGO_SECRET_KEY` | Yes, in production | Django `SECRET_KEY`; the fallback is an insecure key meant only for local development | _(insecure dev key)_ |
@@ -196,12 +225,11 @@ uv run python manage.py runserver 0.0.0.0:8000
 uv run hypercorn --bind 0.0.0.0:8000 settledown.asgi:application
 
 # The background scan worker, in a second terminal
-uv run celery -A settledown worker --pool prefork --concurrency 2 --loglevel INFO
+uv run celery -A settledown worker --concurrency 2 --loglevel INFO
 ```
 
 The API listens on port **8000**.
-Background scans need the worker running and a Redis with AOF on: `docker compose up redis` starts one.
-A Redis container created before AOF was added to `docker-compose.yml` keeps running without it, and every scan upload is then a `503` that stores nothing (the log says why); recreate it with `docker compose up -d --force-recreate redis`.
+Background scans need the worker running, Redis (`docker compose up redis` starts one) and working Cloudinary credentials, since each new scan's photo is hosted there.
 On macOS, Celery's prefork pool spawns its children instead of forking them; on Linux, as in production, it forks.
 
 ### Running with Docker
@@ -213,8 +241,7 @@ The simplest way to run the app together with Redis and the background scan work
 docker compose up --build
 ```
 
-Redis runs with `--appendonly yes --appendfsync everysec --maxmemory-policy noeviction` and keeps its data in the `redis-data` volume, as background scans need.
-The `worker` service runs `celery -A settledown worker --pool prefork --concurrency 2` from the same image, with the same environment as the app.
+The `worker` service runs `celery -A settledown worker --concurrency 2` from the same image, with the same environment as the app.
 
 The image holds no secrets: `.env` is excluded from the build, and Compose passes it to the app at run time when there is one, so `APP_AUTH` and the upstream credentials come from it.
 Compose parses `.env` itself and expands `$` in unquoted and double-quoted values, so single-quote a value that contains `$`; `load_dotenv` reads single quotes the same way.
@@ -228,11 +255,10 @@ To build and run the image manually (without Compose), you must create a network
 docker build -t settledown .
 
 docker network create settledown
-docker run -d --name redis --network settledown -v settledown-redis:/data redis:8 \
-  redis-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
+docker run -d --name redis --network settledown redis:8
 docker run -p 8000:8000 --network settledown --env-file .env -e REDIS_URL=redis://redis:6379/1 settledown
 docker run -d --network settledown --env-file .env -e REDIS_URL=redis://redis:6379/1 settledown \
-  uv run --no-sync celery -A settledown worker --pool prefork --concurrency 2
+  uv run --no-sync celery -A settledown worker --concurrency 2
 ```
 
 `docker run --env-file` keeps quotes as part of a value, so this recipe needs `.env` values written without quotes.
@@ -367,7 +393,7 @@ Every scan answer is a `ScanOut`:
 | `receipt` | `object \| null` | For `ready` (it reconciled) and `needs_review` (`reconciliation.status` is `needs_review` or `mismatch`), exactly what `POST /receipt-items/` returns; otherwise `null` |
 
 `unreadable` means the model run ended without a usable transcription: retake the photo.
-`failed` means a temporary problem (model provider, network, image hosting) outlasted the retries, or something unexpected went wrong: upload the photo again under a new scan ID.
+`failed` means a temporary problem (model provider, network, the photo host) outlasted the retries, the photo is gone from Cloudinary, or something unexpected went wrong: upload the photo again under a new scan ID.
 A result stored before a deploy that this version cannot read (a backward-incompatible change to the receipt's shape) is also answered as `failed`, so the app uploads the photo again.
 
 #### `PUT /api/v1/receipts/scans/{scan_id}`
@@ -380,13 +406,17 @@ Upload a receipt photo to be scanned in the background (`multipart/form-data`).
 | `captured_at` | `str` | When the photo was taken: ISO 8601 with the phone's UTC offset in whole minutes, such as `2026-11-28T19:05:42.123+09:00` (at most 64 characters) |
 | `captured_label` | `str` (optional) | The capture time as the phone shows it, such as `7:05 PM` or `19:05`, for the push (one line, at most 32 characters); a replay keeps the first one |
 
-- `202`: accepted, and safely on disk; the scan finishes even if the app closes.
+- `202`: accepted; the photo is hosted on Cloudinary and the scan finishes even if the app closes.
 - `200`: this photo was already uploaded under this ID (same SHA-256), so this is a replay and the body is the scan's current state.
 - `409`: a different photo was uploaded under this ID.
 - `410`: the scan was deleted.
-- `413`: the photo is larger than `RECEIPT_IMAGE_MAX_BYTES`; it is refused before it is stored.
-- `503`: try again after `Retry-After`: the pending photos fill `SCAN_PENDING_BYTES_MAX` (`Retry-After: 30`), or Redis or the broker cannot be reached, or Redis runs without AOF, or it did not confirm the writes on disk (`Retry-After: 5`).
+- `413`: the photo is larger than `RECEIPT_IMAGE_MAX_BYTES`, and refused before it is hosted or stored, or Cloudinary refused it (a `400`: over the plan's size limit, or not an image it can read), and nothing was stored.
+  No upload of this photo can succeed: take another one.
+- `503`: try again after `Retry-After`: Cloudinary did not take the photo for a reason that may pass (it could not be reached, a `5xx`, a rate limit, or the credentials; `Retry-After: 30`, since every retry sends the whole photo again), or Redis or the broker cannot be reached (`Retry-After: 5`).
   Retry with the same photo and scan ID.
+
+A replay, a conflict and a deleted scan are answered from Redis before anything is hosted.
+A new scan waits for its photo's upload to Cloudinary: each try to connect waits up to 5 seconds (four tries, so an unreachable Cloudinary is a `503` in about 20 seconds), and each read up to `UPSTREAM_HTTP_TIMEOUT`.
 
 ```bash
 curl -X PUT "http://localhost:8000/api/v1/receipts/scans/0f8fad5b-d9cb-469f-a165-70867728950e" \
@@ -408,7 +438,7 @@ curl -X PUT "http://localhost:8000/api/v1/receipts/scans/0f8fad5b-d9cb-469f-a165
 
 #### `GET /api/v1/receipts/scans/{scan_id}`
 
-The scan's state: `200` with `ScanOut`, `404` when it is unknown or expired, `410` when it was deleted, and `503` with `Retry-After` when Redis cannot be reached.
+The scan's state: `200` with `ScanOut`, `404` when it is unknown, expired or lost in a Redis crash (upload the photo again under a new scan ID), `410` when it was deleted, and `503` with `Retry-After` when Redis cannot be reached.
 A scan that is stuck (`queued` for `SCAN_REQUEUE_AFTER`, or `processing` past its deadline) is queued again first, so it may come back `queued`.
 
 ```json
@@ -448,8 +478,9 @@ A scan still going, or one that ended without a receipt, has `"receipt": null`, 
 #### `DELETE /api/v1/receipts/scans/{scan_id}`
 
 Always `204` (or `503` with `Retry-After`).
-It drops the photo and the result, suppresses the push, and leaves a tombstone for `SCAN_RESULT_TTL`, so the ID is refused with `410` from then on, even if the scan was unknown.
+It drops the result, suppresses the push, and leaves a tombstone for `SCAN_RESULT_TTL`, so the ID is refused with `410` from then on, even if the scan was unknown.
 A worker still reading the scan discards what it finds.
+The photo of a scan without a receipt (`queued`, `processing`, `unreadable` or `failed`) is destroyed on Cloudinary, unless Redis restarted since the scan was stored; a `ready` or `needs_review` scan's photo stays, since it is the receipt's image.
 
 #### `PUT /api/v1/receipts/push-token`
 
@@ -627,7 +658,7 @@ curl -X POST "http://localhost:8000/api/v1/settle-up/transactions/" \
 ## Testing
 
 Tests mock every external boundary (Firebase Auth, the Settle Up REST API via `requests`, the cache, the OCR agent, the image hosts, Expo's push API and the Celery broker), so **no live Redis or network access is required**.
-The tests marked `redis` are the exception: they run the scan store's Lua scripts, fencing, the pending-bytes cap and `WAITAOF` against a real Redis, and skip with the reason when none answers.
+The tests marked `redis` are the exception: they run the scan store's Lua scripts, replays, tombstones and fencing against a real Redis, and skip with the reason when none answers.
 The shared test fixture group has exactly two members: **Member 1** and **Member 2**.
 
 ```bash
@@ -640,9 +671,9 @@ uv run pytest --cov
 # Run a single test module
 uv run pytest settle_up/tests/test_transaction.py
 
-# A throwaway Redis with AOF for the tests marked redis (REDIS_TEST_URL defaults to
+# A throwaway Redis for the tests marked redis (REDIS_TEST_URL defaults to
 # redis://127.0.0.1:6380/15); they flush that one database before and after each test
-docker run -d --rm --name settledown-test-redis -p 127.0.0.1:6380:6379 redis:8 redis-server --appendonly yes
+docker run -d --rm --name settledown-test-redis -p 127.0.0.1:6380:6379 redis:8
 uv run pytest -m redis
 REQUIRE_REDIS=1 uv run pytest --cov   # as CI runs it: a missing Redis fails instead of skipping
 ```
@@ -707,8 +738,7 @@ Every job gets read-only repository access unless it needs more.
 
 Make **CI passed** the required status check for `main` in the branch protection settings: it is green only when every CI job passed.
 
-A service container cannot take a command, so both jobs turn AOF on with `scripts/turn-on-redis-aof.sh`, which runs `redis-cli CONFIG SET appendonly yes` in the service (`job.services.redis.id`) and waits for the AOF rewrite before the tests run.
-The same script turns AOF on in a local Redis container that was started without it.
+Both jobs run the `redis` tests on a `redis:8` service container with its default configuration.
 The service is published on port 6380, never the app's default 6379, so the default `REDIS_URL` and broker stay unreachable in CI and a test that forgets to mock the cache or the broker fails there.
 
 ## Deployment
@@ -716,14 +746,15 @@ The service is published on port 6380, never the app's default 6379, so the defa
 Production runs on Railway, from the one image this repository builds:
 
 - **Web service:** the image's default command, Hypercorn.
-- **Worker service:** the same image, started with `uv run --no-sync celery -A settledown worker --pool prefork --concurrency 2`, with the same variables as the web service.
+- **Worker service:** the same image, started with `uv run --no-sync celery -A settledown worker --concurrency 2`, with the same variables as the web service.
   Leave out `-Q`: without it the worker consumes both of its queues, `push` and `celery`.
   Each prefork child runs one long-lived event loop for its scans.
-- **Redis:** 7.2 or later (`WAITAOF`), with `appendonly yes`, `appendfsync everysec`, `maxmemory-policy noeviction` and a volume, so an accepted scan survives a restart and is never evicted.
+- **Redis:** 6.0 or later, with its default configuration.
   The broker uses database 2 of the same Redis unless `CELERY_BROKER_URL` says otherwise.
-  `SCAN_PENDING_BYTES_MAX` is the admission control for photos, not `maxmemory`: without a `maxmemory` (the default), `noeviction` changes nothing.
-  If you set one, keep it well above `SCAN_PENDING_BYTES_MAX` plus the cache, the broker and 7 days of results.
-  A full Redis refuses new uploads (`503`) but still lets workers finish scans and the app delete them, which frees memory; the broker on the same server, though, can neither publish nor deliver messages until it does.
+  Redis keeps each scan's state and its photo's Cloudinary URL and public ID, never the photo, so its memory stays small.
+  A volume is recommended, so a restart keeps the scans in flight and the push tokens; nothing breaks without one, and a lost scan is uploaded again by the app (see [Flow 3](#flow-3---background-receipt-scans)).
+- **Cloudinary:** background scans need working Cloudinary credentials on both services: the web service hosts each new scan's photo, and the worker destroys the photos that never become a receipt.
+  Without them every background scan upload is a `503`.
 - **Optional:** `EXPO_ACCESS_TOKEN`, when Expo push security is enabled.
 
 The broker's visibility timeout (900 s) sits above the hard time limit (300 s) plus the longest retry countdown, so a message normally comes back only when its worker is gone.
@@ -752,13 +783,13 @@ settledown/
 │   ├── api.py                  # Router (routes only): /receipt-items/, /allocations/, /scans/{scan_id}, /push-token
 │   ├── schemas.py              # Request/response schemas
 │   ├── scan_jobs.py            # Background scans from the web side: upload, status, discard
-│   ├── tasks.py                # Celery tasks: process_scan, notify_scan
-│   ├── services.py             # scan_receipt (the one scan pipeline), recalculate_receipt, response helpers
-│   ├── scan_store.py           # Background scans and push tokens in Redis (Lua scripts, fencing, WAITAOF)
+│   ├── tasks.py                # Celery tasks: process_scan, notify_scan, destroy_photo
+│   ├── services.py             # scan_receipt and scan_hosted_receipt (one read, allocation and response), recalculate_receipt
+│   ├── scan_store.py           # Background scans and push tokens in Redis (Lua scripts, fencing)
 │   ├── expo_push.py            # Sending a push through Expo's push API
 │   ├── notifications.py        # Pure push copy for a finished scan
 │   ├── ocr.py                  # Pydantic AI receipt agents (OpenRouter, OpenAI/LLM7), read_receipt
-│   ├── image_hosting.py        # Photo hosting: Cloudinary, falling back to catbox.moe
+│   ├── image_hosting.py        # Photo hosting on Cloudinary (catbox.moe fallback for synchronous scans), download, destroy
 │   ├── allocation.py           # Pure receipt money math: discount scope, allocation, reconciliation
 │   ├── transcription.py        # ReceiptScan: what the OCR model transcribes
 │   ├── llm7.py                 # LLM7ChatModel - LLM response parsing workaround
@@ -790,7 +821,9 @@ settledown/
 - **Shared items are split evenly** across all active members; there are no per-member overrides.
 - **A receipt image is required for a transaction** (the URL field is optional, but the OCR flow always provides it).
 - **LLM errors raise `ModelRetry`;** a failed translation is logged and the model translates the text itself, so a blocked translator never fails a scan.
-- **Background scans need a durable Redis:** without AOF, or on Redis older than 7.2, every upload is a `503` and nothing is stored, and `appendfsync everysec` adds up to a second to each upload while `WAITAOF` waits for the fsync.
+- **A Redis crash loses the scans in flight:** the app uploads them again the next time it opens, with no push for them, and a scan can be pushed twice when Redis comes back from an older snapshot (see [Flow 3](#flow-3---background-receipt-scans)).
+- **Some photos that never became a receipt stay on Cloudinary:** one hosted by an upload that could not store its scan, one whose scan expired unfinished or was lost by Redis, one whose scan was stored before Redis last restarted, and one whose destroy task could not be queued or kept failing (see [Flow 3](#flow-3---background-receipt-scans)).
+- **A background scan upload waits for Cloudinary:** a new scan is answered only once its photo is hosted, a Cloudinary outage makes every new upload a `503`, and a photo over the Cloudinary plan's size limit is a `413`, although it is under `RECEIPT_IMAGE_MAX_BYTES`.
 - **Push receipts are not checked**, since there are no periodic jobs: a push Expo accepted but could not deliver goes unnoticed, and the app still picks the result up on launch and foreground.
 
 ---

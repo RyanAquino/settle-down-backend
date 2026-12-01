@@ -25,9 +25,12 @@ class TestGetGroup:
         )
 
     def test_does_not_cache_firebase_error_body(self, settle_up_client, mock_settleup):
-        # Firebase RTDB signals auth/permission failures with a truthy error
-        # body rather than an HTTP error status. Caching that would pin the
-        # failure for the full ~24h group-cache timeout.
+        """A Firebase error body is returned but never cached.
+
+        Firebase RTDB signals auth/permission failures with a truthy error body
+        rather than an HTTP error status. Caching that would pin the failure for
+        the full ~24h group-cache timeout.
+        """
         mock_settleup.group_json.clear()
         mock_settleup.group_json["error"] = "Permission denied"
 
@@ -44,7 +47,13 @@ class TestGetGroup:
 
 class TestGetGroups:
     def test_returns_each_groups_currency(self, settle_up_client, mock_settleup):
-        # The fallback (non-/groups/) response serves the userGroups listing.
+        """Each listed group carries the currency of its group document.
+
+        The fallback (non-``/groups/``) response serves the ``userGroups``
+        listing. The test asserts on attributes, not on equality with a
+        constructed ``SettleUpGroup``: pydantic ignores an unknown ``currency=``
+        kwarg, so that comparison would pass even with no currency field at all.
+        """
         mock_settleup.requests.get.return_value.json.return_value = {
             "group-1": {"member": "user-1"}
         }
@@ -52,14 +61,16 @@ class TestGetGroups:
 
         groups = settle_up_client.get_groups()
 
-        # Assert on attributes, not on equality with a constructed SettleUpGroup:
-        # pydantic ignores an unknown `currency=` kwarg, so that comparison would
-        # pass even with no currency field at all.
         assert [(g.name, g.id, g.currency) for g in groups] == [
             ("Group A", "group-1", "TWD")
         ]
 
     def test_missing_currency_yields_none(self, settle_up_client, mock_settleup):
+        """A group without a currency is listed with None.
+
+        Tolerant here by design: one malformed group must not break the whole
+        listing. Strictness lives at transaction time.
+        """
         mock_settleup.requests.get.return_value.json.return_value = {
             "group-1": {"member": "user-1"}
         }
@@ -67,8 +78,6 @@ class TestGetGroups:
 
         groups = settle_up_client.get_groups()
 
-        # Tolerant here by design: one malformed group must not break the whole
-        # listing. Strictness lives at transaction time.
         assert [(g.name, g.id, g.currency) for g in groups] == [
             ("Group A", "group-1", None)
         ]
@@ -76,8 +85,11 @@ class TestGetGroups:
     def test_lists_the_newest_group_first_and_caches_the_list(
         self, settle_up_client, mock_settleup
     ):
-        # Firebase answers keys in order, and push ids sort by creation time.
-        # The app files a new receipt in the first group listed.
+        """The newest group is listed first, and the list is cached.
+
+        Firebase answers keys in order, and push ids sort by creation time.
+        The app files a new receipt in the first group listed.
+        """
         mock_settleup.requests.get.return_value.json.return_value = {
             "-Aolder": {"member": "user-1"},
             "-Bnewer": {"member": "user-1"},

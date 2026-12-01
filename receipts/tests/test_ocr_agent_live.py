@@ -52,6 +52,13 @@ def _receipt_image() -> Path | None:
     reason="live test: set OPENROUTER_API_KEY to run",
 )
 def test_openrouter_live_transcribes_a_receipt_that_can_be_allocated():
+    """A real read of a receipt photo gives a transcription that can be allocated.
+
+    If ``agent.run()`` returned at all, the ToolOutput schema was honored by the
+    model and the transcription could be read as money. One stochastic call
+    cannot pin exact amounts, so the test asserts what every outcome must
+    satisfy.
+    """
     image_path = _receipt_image()
     if image_path is None:
         pytest.skip(
@@ -75,9 +82,6 @@ def test_openrouter_live_transcribes_a_receipt_that_can_be_allocated():
     result = asyncio.run(_run())
     scan = result.output
 
-    # If agent.run() returned at all, the ToolOutput schema was honored by the
-    # model and the transcription could be read as money. One stochastic call
-    # cannot pin exact amounts, so assert what every outcome must satisfy.
     assert isinstance(scan, ReceiptScan)
     assert scan.items, "expected at least one transcribed item"
     _, allocation = allocate_scan(scan)

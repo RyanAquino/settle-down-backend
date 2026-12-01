@@ -4,24 +4,39 @@ Requests go through Django's test ``Client``, so the URL conf, middleware
 (including the one that parses multipart bodies on PUT) and bearer auth run.
 The first tests mock the web side of the scan store (``receipts.scan_jobs``)
 to pin every status code; the ones marked ``redis`` run the routes on a real
-Redis, with the Celery worker's task called in this process.
+Redis, with the Celery worker's task called in this process and Cloudinary
+mocked at the edge of ``receipts.image_hosting``.
+
+``STORED_RECEIPT`` is a finished scan's receipt as the worker stores it
+(``OCRReceiptPostOut`` as JSON).
 """
 
+import hashlib
 import json
 import logging
-import uuid
 from contextlib import contextmanager
 from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+import redis
+import requests
+from billiard.exceptions import SoftTimeLimitExceeded
+from celery.exceptions import Retry
+from django.conf import settings
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from django.test.client import encode_multipart
 from pydantic import ValidationError
+from pydantic_ai import UnexpectedModelBehavior
 
 from receipts import scan_store
+from receipts.image_hosting import (
+    HostedPhoto,
+    PhotoRefusedError,
+    cloudinary_upload_file,
+)
 from receipts.scan_jobs import ScanUnavailableError, Submitted
 from receipts.scan_store import ScanConflictError, ScanDeletedError, ScanRecord
 from receipts.tasks import notify_scan, process_scan
@@ -81,7 +96,6 @@ def _put(
 
 
 QUEUED = ScanRecord("queued", CAPTURED_AT, None)
-# A finished scan's receipt as the worker stores it (OCRReceiptPostOut as JSON).
 STORED_RECEIPT = {
     "receipt_items": [
         {
@@ -219,6 +233,17 @@ class TestUpload:
         assert response["Retry-After"] == str(retry_after)
         assert response.json() == {"detail": "Scans cannot be accepted right now."}
 
+    def test_a_photo_the_host_refuses_is_too_large_for_good(self, client, jobs):
+        """413 is the answer the phone already treats as final: it asks for
+        another photo instead of sending the same bytes again."""
+        jobs.submit.side_effect = PhotoRefusedError("File size too large")
+
+        response = _put(client)
+
+        assert response.status_code == 413
+        assert response.json() == {"detail": "The photo host refused this photo."}
+        assert "Retry-After" not in response
+
     @override_settings(RECEIPT_IMAGE_MAX_BYTES=len(b"jpeg-bytes") - 1)
     def test_a_photo_over_the_size_limit_is_refused_before_it_is_stored(
         self, client, jobs
@@ -232,7 +257,7 @@ class TestUpload:
     @pytest.mark.parametrize(
         "captured_at",
         [
-            "2026-11-28T19:05:42",  # no offset
+            "2026-11-28T19:05:42",
             "2026-11-28",
             "yesterday",
             "",
@@ -392,7 +417,6 @@ class TestStatus:
     @pytest.mark.parametrize(
         "receipt_json",
         [
-            # Stored before a deploy added a required response field.
             json.dumps(
                 {k: v for k, v in STORED_RECEIPT.items() if k != "decimal_places"}
             ),
@@ -404,7 +428,9 @@ class TestStatus:
     def test_a_stored_receipt_this_version_cannot_read_is_a_failed_scan(
         self, client, jobs, receipt_json, caplog
     ):
-        """The phone then uploads the photo again under a new scan ID."""
+        """A deploy that adds a required response field makes every receipt
+        stored before it unreadable. The phone then uploads the photo again
+        under a new scan ID."""
         jobs.status.return_value = ScanRecord("ready", CAPTURED_AT, receipt_json)
 
         with caplog.at_level(logging.ERROR, logger="receipts.api"):
@@ -534,9 +560,6 @@ class TestPushToken:
         assert response["Retry-After"] == "5"
 
 
-# On a real Redis, with the worker's task run in this process.
-
-
 RECEIPT = ReceiptScan.model_validate(
     {
         "jp_shop_name": "サンプルマート",
@@ -560,6 +583,9 @@ RECEIPT = ReceiptScan.model_validate(
 )
 
 
+HOSTED = HostedPhoto(url="https://res.cloudinary.com/r.jpg", public_id="r")
+
+
 @pytest.fixture
 def published():
     """Messages the routes publish, kept instead of sent to a broker."""
@@ -568,17 +594,40 @@ def published():
 
 
 @pytest.fixture
+def destroyed():
+    """Photos queued for destruction, by the routes or by the worker."""
+    destroy_later = MagicMock()
+    with (
+        patch("receipts.scan_jobs.destroy_later", destroy_later),
+        patch("receipts.tasks.destroy_later", destroy_later),
+    ):
+        yield destroy_later
+
+
+def _hosted_answer(content):
+    response = requests.Response()
+    response.status_code = 200
+    response._content = content
+    return response
+
+
+@pytest.fixture
 def model_and_hosts():
+    """The OCR model and Cloudinary: an upload hosts the photo, a download
+    returns it."""
     agent = MagicMock()
     agent.run = AsyncMock(return_value=SimpleNamespace(output=RECEIPT))
     with (
         patch("receipts.ocr.get_openrouter_receipt_agent", return_value=agent),
         patch(
-            "receipts.image_hosting.cloudinary_upload_file",
-            return_value="https://res.cloudinary.com/r.jpg",
+            "receipts.image_hosting.cloudinary_upload_file", return_value=HOSTED
         ) as cloudinary,
+        patch(
+            "receipts.image_hosting.requests.get",
+            return_value=_hosted_answer(b"jpeg-bytes"),
+        ) as download,
     ):
-        yield SimpleNamespace(agent=agent, cloudinary=cloudinary)
+        yield SimpleNamespace(agent=agent, cloudinary=cloudinary, download=download)
 
 
 @contextmanager
@@ -593,7 +642,7 @@ def _delivered(task, **request):
 
 def _run_worker(owner=OWNER, scan_id=SCAN_ID, task_id="task-1"):
     with (
-        _delivered(process_scan, id=task_id, retries=0),
+        _delivered(process_scan, id=task_id),
         patch.object(notify_scan, "delay") as notify,
     ):
         process_scan.run(owner, scan_id)
@@ -603,35 +652,49 @@ def _run_worker(owner=OWNER, scan_id=SCAN_ID, task_id="task-1"):
 @pytest.mark.redis
 @pytest.mark.usefixtures("worker_loop")
 class TestOnRedis:
-    """Every test that uploads a scan needs ``aof_redis``: an upload is refused
-    on a Redis that cannot confirm its writes on disk."""
-
     def test_a_scan_from_upload_to_pickup(
-        self, client, aof_redis, published, model_and_hosts
+        self, client, redis_db, published, model_and_hosts, destroyed
     ):
+        """An upload hosts the photo once, and Redis keeps only its reference.
+
+        The phone's retry of the same upload hosts, stores and queues nothing
+        new. The worker reads the hosted photo and uploads nothing, and its
+        receipt is the synchronous route's for the same photo. Once picked up,
+        the phone deletes the scan and the ID stays refused, but the photo
+        stays hosted: it is the receipt's image.
+        """
         accepted = _put(client)
         assert accepted.status_code == 202
         assert accepted.json() == _scan_body()
         published.assert_called_once_with(OWNER, SCAN_ID)
+        model_and_hosts.cloudinary.assert_called_once_with(b"jpeg-bytes", "receipt.jpg")
+        state = redis_db.hgetall(f"scan:{OWNER}:{SCAN_ID}")
+        assert (state[b"photo_url"], state[b"photo_id"]) == (
+            b"https://res.cloudinary.com/r.jpg",
+            b"r",
+        )
+        assert redis_db.keys("scan:*") == [f"scan:{OWNER}:{SCAN_ID}".encode()]
 
-        # The phone retries the same upload: nothing new is stored or queued.
         replay = _put(client)
         assert replay.status_code == 200
         assert replay.json() == _scan_body()
         published.assert_called_once()
 
         assert _put(client, data=b"other-bytes").status_code == 409
+        model_and_hosts.cloudinary.assert_called_once()
 
         notify = _run_worker()
         notify.assert_called_once_with(OWNER, SCAN_ID)
-        model_and_hosts.cloudinary.assert_called_once_with(b"jpeg-bytes", "receipt.jpg")
+        model_and_hosts.download.assert_called_once_with(
+            "https://res.cloudinary.com/r.jpg", timeout=settings.UPSTREAM_HTTP_TIMEOUT
+        )
+        model_and_hosts.cloudinary.assert_called_once()
 
         ready = client.get(SCAN_URL, **_headers())
         assert ready.status_code == 200
         body = ready.json()
         assert (body["status"], body["captured_at"]) == ("ready", CAPTURED_AT)
 
-        # The same pipeline as the synchronous route: the same receipt.
         synchronous = client.post(
             "/api/v1/receipts/receipt-items/",
             {"file": _photo()},
@@ -640,18 +703,18 @@ class TestOnRedis:
         assert synchronous.status_code == 200
         assert body["receipt"] == synchronous.json()
 
-        # Picked up: the phone deletes it, and the ID stays refused.
         assert client.delete(SCAN_URL, **_headers()).status_code == 204
         assert client.get(SCAN_URL, **_headers()).status_code == 410
         assert _put(client).status_code == 410
-        assert aof_redis.exists(f"scan:{OWNER}:{SCAN_ID}:photo") == 0
+        destroyed.assert_not_called()
+        assert model_and_hosts.cloudinary.call_count == 2
 
     @pytest.mark.parametrize(
         "captured_at",
         [CAPTURED_AT, "2026-11-28T19:05:42+23:59", "2026-11-28T19:05:42-23:59"],
     )
     def test_an_undated_receipt_reads_back_dated_when_its_photo_was_taken(
-        self, client, aof_redis, published, model_and_hosts, captured_at
+        self, client, redis_db, published, model_and_hosts, captured_at
     ):
         """Any capture time the upload accepts dates the receipt, and reads back."""
         undated = RECEIPT.model_copy(update={"receipt_date": None})
@@ -669,21 +732,41 @@ class TestOnRedis:
         )
 
     def test_another_installation_cannot_see_the_scan(
-        self, client, aof_redis, published
+        self, client, redis_db, published, model_and_hosts, destroyed
     ):
+        """Deleting under another owner tombstones only that owner's ID."""
         assert _put(client).status_code == 202
 
         assert client.get(SCAN_URL, **_headers(OTHER_OWNER)).status_code == 404
-        # Deleting under another owner tombstones only that owner's ID.
         assert client.delete(SCAN_URL, **_headers(OTHER_OWNER)).status_code == 204
         assert client.get(SCAN_URL, **_headers()).status_code == 200
+        destroyed.assert_not_called()
 
     def test_an_unknown_scan_is_not_found(self, client, redis_db):
         assert client.get(SCAN_URL, **_headers()).status_code == 404
 
-    def test_a_scan_deleted_while_it_is_read_is_never_finished(
-        self, client, aof_redis, published, model_and_hosts
+    def test_a_deleted_id_hosts_nothing(self, client, redis_db, model_and_hosts):
+        assert client.delete(SCAN_URL, **_headers()).status_code == 204
+
+        assert _put(client).status_code == 410
+        model_and_hosts.cloudinary.assert_not_called()
+
+    def test_a_scan_deleted_before_it_is_read_has_its_photo_destroyed(
+        self, client, redis_db, published, model_and_hosts, destroyed
     ):
+        assert _put(client).status_code == 202
+
+        assert client.delete(SCAN_URL, **_headers()).status_code == 204
+
+        destroyed.assert_called_once_with("r")
+        notify = _run_worker()
+        notify.assert_not_called()
+        model_and_hosts.download.assert_not_called()
+
+    def test_a_scan_deleted_while_it_is_read_is_never_finished(
+        self, client, redis_db, published, model_and_hosts, destroyed
+    ):
+        """The delete destroys the photo; the worker's outcome is dropped."""
         assert _put(client).status_code == 202
 
         async def delete_during_the_read(prompt, deps):
@@ -695,40 +778,285 @@ class TestOnRedis:
 
         notify.assert_not_called()
         assert client.get(SCAN_URL, **_headers()).status_code == 410
+        destroyed.assert_called_once_with("r")
 
-    def test_a_stuck_scan_is_queued_again_by_a_status_check(
-        self, client, aof_redis, published
+    @pytest.mark.parametrize(
+        ("read", "status"),
+        [
+            (SimpleNamespace(output=RECEIPT), "ready"),
+            (
+                SimpleNamespace(output=RECEIPT.model_copy(update={"amount_due": 999})),
+                "needs_review",
+            ),
+        ],
+    )
+    def test_a_finished_receipt_keeps_its_photo(
+        self, client, redis_db, published, model_and_hosts, destroyed, read, status
+    ):
+        model_and_hosts.agent.run.return_value = read
+        assert _put(client).status_code == 202
+
+        _run_worker()
+
+        assert client.get(SCAN_URL, **_headers()).json()["status"] == status
+        assert client.delete(SCAN_URL, **_headers()).status_code == 204
+        destroyed.assert_not_called()
+
+    def test_a_scan_without_a_receipt_has_its_photo_destroyed(
+        self, client, redis_db, published, model_and_hosts, destroyed
+    ):
+        """The worker destroys it when the scan ends, and the pickup's delete
+        again, in case that run ended before its destroy: Cloudinary answers
+        "not found" to the second."""
+        model_and_hosts.agent.run.side_effect = UnexpectedModelBehavior("blurred")
+        assert _put(client).status_code == 202
+
+        _run_worker()
+
+        assert client.get(SCAN_URL, **_headers()).json()["status"] == "unreadable"
+        destroyed.assert_called_once_with("r")
+        assert client.delete(SCAN_URL, **_headers()).status_code == 204
+        assert destroyed.call_args_list == [call("r"), call("r")]
+
+    @pytest.mark.parametrize("interruption", ["commit-replies-lost", "soft-limit"])
+    def test_a_run_that_ended_after_its_commit_leaves_the_retry_to_finish(
+        self, client, redis_db, published, model_and_hosts, destroyed, interruption
+    ):
+        """Redis applied the commit, but the run ended before the push and the
+        destroy: every reply to the commit was lost, or the soft time limit
+        struck. The retried message finds the scan finished and queues both."""
+        model_and_hosts.agent.run.side_effect = UnexpectedModelBehavior("blurred")
+        assert _put(client).status_code == 202
+        commit = scan_store.commit
+
+        def applied_but_lost(*args, **kwargs):
+            commit(*args, **kwargs)
+            raise redis.ConnectionError("reset")
+
+        ending = (
+            patch("receipts.tasks.scan_store.commit", side_effect=applied_but_lost)
+            if interruption == "commit-replies-lost"
+            else patch.object(notify_scan, "delay", side_effect=SoftTimeLimitExceeded)
+        )
+        with (
+            _delivered(process_scan, id="task-1"),
+            ending,
+            patch("receipts.tasks.time.sleep"),
+            patch.object(process_scan, "retry", side_effect=Retry()) as retry,
+            pytest.raises(Retry),
+        ):
+            process_scan.run(OWNER, SCAN_ID)
+
+        assert retry.call_args.kwargs["countdown"] == 30
+        assert client.get(SCAN_URL, **_headers()).json()["status"] == "unreadable"
+        destroyed.assert_not_called()
+
+        notify = _run_worker()
+
+        notify.assert_called_once_with(OWNER, SCAN_ID)
+        destroyed.assert_called_once_with("r")
+        model_and_hosts.agent.run.assert_awaited_once()
+
+    def test_a_delete_while_a_lost_commit_reply_is_tried_again_destroys_the_photo(
+        self, client, redis_db, published, model_and_hosts, destroyed
+    ):
+        """The first commit applied but its reply was lost; the phone picked the
+        result up and deleted the scan during the pause, so the commit tried
+        again loses and the run queues nothing. The delete destroys it."""
+        model_and_hosts.agent.run.side_effect = UnexpectedModelBehavior("blurred")
+        assert _put(client).status_code == 202
+        commit = scan_store.commit
+        replies: list[bool] = []
+
+        def first_reply_lost(*args, **kwargs):
+            committed = commit(*args, **kwargs)
+            if not replies:
+                replies.append(committed)
+                raise redis.ConnectionError("reset")
+            return committed
+
+        def phone_picks_up_and_deletes(pause):
+            assert client.get(SCAN_URL, **_headers()).json()["status"] == "unreadable"
+            assert client.delete(SCAN_URL, **_headers()).status_code == 204
+
+        with (
+            patch("receipts.tasks.scan_store.commit", side_effect=first_reply_lost),
+            patch("receipts.tasks.time.sleep", side_effect=phone_picks_up_and_deletes),
+        ):
+            notify = _run_worker()
+
+        notify.assert_not_called()
+        destroyed.assert_called_once_with("r")
+
+    @pytest.mark.parametrize("after_the_restart", ["re-read", "delete"])
+    def test_a_scan_redis_rolled_back_never_destroys_its_photo(
+        self,
+        client,
+        redis_db,
+        published,
+        model_and_hosts,
+        destroyed,
+        after_the_restart,
+    ):
+        """Redis came back from a snapshot taken before the scan finished.
+
+        The phone already picked the receipt up and may have filed it to
+        Settle Up with this photo as its image, so neither a re-read that ends
+        without a receipt nor a delete that finds the scan unfinished destroys
+        the photo.
+        """
+        key = f"scan:{OWNER}:{SCAN_ID}"
+        assert _put(client).status_code == 202
+        snapshot = redis_db.dump(key)
+        _run_worker()
+        picked_up = client.get(SCAN_URL, **_headers()).json()
+        assert picked_up["receipt"]["receipt_image_url"] == HOSTED.url
+
+        redis_db.restore(key, 0, snapshot, replace=True)
+        redis_db.hset(key, "redis_run_id", "0" * 40)
+        if after_the_restart == "re-read":
+            model_and_hosts.agent.run.side_effect = UnexpectedModelBehavior("blurred")
+            _run_worker()
+            assert client.get(SCAN_URL, **_headers()).json()["status"] == "unreadable"
+        assert client.delete(SCAN_URL, **_headers()).status_code == 204
+
+        destroyed.assert_not_called()
+
+    def test_a_photo_gone_from_its_host_fails_the_scan(
+        self, client, redis_db, published, model_and_hosts, destroyed
     ):
         assert _put(client).status_code == 202
+        gone = _hosted_answer(b"")
+        gone.status_code = 404
+        model_and_hosts.download.return_value = gone
+
+        _run_worker()
+
+        assert client.get(SCAN_URL, **_headers()).json()["status"] == "failed"
+        model_and_hosts.agent.run.assert_not_awaited()
+        destroyed.assert_called_once_with("r")
+
+    def test_a_stuck_scan_is_queued_again_by_a_status_check(
+        self, client, redis_db, published, model_and_hosts
+    ):
+        """Its worker died and the message was lost: the deadline passes."""
+        assert _put(client).status_code == 202
         assert scan_store.claim(OWNER, SCAN_ID, task_id="dead", fence="f")
-        # Its worker died and the message was lost: the deadline passes.
-        aof_redis.hset(f"scan:{OWNER}:{SCAN_ID}", "deadline_ms", 1)
+        redis_db.hset(f"scan:{OWNER}:{SCAN_ID}", "deadline_ms", 1)
 
         response = client.get(SCAN_URL, **_headers())
 
         assert response.json()["status"] == "queued"
         assert published.call_count == 2
 
-    @override_settings(SCAN_PENDING_BYTES_MAX=15)
-    def test_a_full_store_asks_the_phone_to_wait(self, client, aof_redis, published):
-        assert _put(client).status_code == 202
+    def test_a_photo_host_that_fails_asks_the_phone_to_wait(
+        self, client, redis_db, published, model_and_hosts
+    ):
+        """Nothing is stored, so the retry is a new upload."""
+        model_and_hosts.cloudinary.side_effect = RuntimeError("Cloudinary is down")
 
-        other = f"/api/v1/receipts/scans/{uuid.uuid4()}"
-        response = _put(client, data=b"more-bytes", url=other)
+        response = _put(client)
 
         assert response.status_code == 503
         assert response["Retry-After"] == "30"
+        assert client.get(SCAN_URL, **_headers()).status_code == 404
+        published.assert_not_called()
 
-    def test_an_upload_is_confirmed_on_disk(self, client, aof_redis, published):
-        with patch(
-            "receipts.scan_jobs.scan_store.wait_for_disk",
-            wraps=scan_store.wait_for_disk,
-        ) as wait_for_disk:
-            response = _put(client)
+        model_and_hosts.cloudinary.side_effect = None
+        assert _put(client).status_code == 202
 
-        # WAITAOF confirmed the writes: unconfirmed, the answer is a 503.
-        assert response.status_code == 202
-        wait_for_disk.assert_called_once()
+    @override_settings(
+        CLOUDINARY_CLOUD_NAME="cloud",
+        CLOUDINARY_API_KEY="key",
+        CLOUDINARY_API_SECRET="secret",
+    )
+    def test_a_photo_cloudinary_refuses_is_final_on_every_retry(
+        self, client, redis_db, published, model_and_hosts, destroyed
+    ):
+        """The real SDK: Cloudinary answers 400 for a photo over the plan's
+        size limit, so every upload of it is a 413, never a 503 to wait out."""
+        model_and_hosts.cloudinary.side_effect = cloudinary_upload_file
+        refusal = SimpleNamespace(
+            status=400,
+            data=b'{"error": {"message": "File size too large. Got 11534336. '
+            b'Maximum is 10485760."}}',
+            headers={},
+        )
+
+        with patch("cloudinary.uploader._http.request", return_value=refusal) as sdk:
+            first = _put(client)
+            again = _put(client)
+
+        assert (first.status_code, again.status_code) == (413, 413)
+        assert first.json() == {"detail": "The photo host refused this photo."}
+        assert "Retry-After" not in first
+        assert sdk.call_count == 2
+        assert client.get(SCAN_URL, **_headers()).status_code == 404
+        published.assert_not_called()
+        destroyed.assert_not_called()
+
+    def test_a_redis_that_refuses_writes_hosts_nothing(
+        self, client, redis_db, published, model_and_hosts, destroyed
+    ):
+        """It still serves reads (a failed snapshot, a replica after a failover),
+        so the upload fails before its photo is hosted: no retry leaves another
+        photo on Cloudinary that nothing refers to."""
+        redis_db.config_set("min-replicas-to-write", 1)
+        try:
+            responses = [_put(client) for _ in range(3)]
+        finally:
+            redis_db.config_set("min-replicas-to-write", 0)
+
+        assert [r.status_code for r in responses] == [503, 503, 503]
+        assert [r["Retry-After"] for r in responses] == ["5", "5", "5"]
+        model_and_hosts.cloudinary.assert_not_called()
+        published.assert_not_called()
+
+        assert _put(client).status_code == 202
+        model_and_hosts.cloudinary.assert_called_once()
+        destroyed.assert_not_called()
+
+    def test_an_upload_that_lost_the_race_destroys_its_photo(
+        self, client, redis_db, published, model_and_hosts, destroyed
+    ):
+        """A concurrent upload of the same photo stored the scan first: this
+        one answers as a replay, and the photo it hosted is destroyed."""
+
+        def concurrent_upload(photo, filename):
+            first = scan_store.accept(
+                OWNER,
+                SCAN_ID,
+                digest=hashlib.sha256(photo).hexdigest(),
+                photo_url="https://res.cloudinary.com/first.jpg",
+                photo_id="first",
+                captured_at=CAPTURED_AT,
+                captured_label=None,
+            )
+            assert first.created
+            return HOSTED
+
+        model_and_hosts.cloudinary.side_effect = concurrent_upload
+
+        response = _put(client)
+
+        assert response.status_code == 200
+        assert response.json() == _scan_body()
+        destroyed.assert_called_once_with("r")
+        state = redis_db.hgetall(f"scan:{OWNER}:{SCAN_ID}")
+        assert state[b"photo_id"] == b"first"
+
+    def test_an_upload_deleted_while_hosting_destroys_its_photo(
+        self, client, redis_db, published, model_and_hosts, destroyed
+    ):
+        def deleted_meanwhile(photo, filename):
+            assert client.delete(SCAN_URL, **_headers()).status_code == 204
+            return HOSTED
+
+        model_and_hosts.cloudinary.side_effect = deleted_meanwhile
+
+        assert _put(client).status_code == 410
+        destroyed.assert_called_once_with("r")
+        published.assert_not_called()
 
     def test_push_tokens(self, client, redis_db):
         assert _put_token(client, "ExponentPushToken[a]").status_code == 204

@@ -6,8 +6,15 @@ schemas: ``cost`` is what each line cost after every adjustment. A receipt that
 does not reconcile allocates nothing: every cost is 0 and the review step reads
 ``list_price``.
 
-``scan_receipt`` is the one scan pipeline: the synchronous route and the
-background worker both call it, so their results cannot drift.
+The synchronous route (``scan_receipt``) and the background worker
+(``scan_hosted_receipt``) share the read, the allocation and the response, so
+their results cannot drift; they differ only in where the photo is hosted.
+
+``_CURRENCY_CODES`` holds the ISO 4217 currencies a receipt can be printed in:
+every active code but the funds, precious metals, SDR and testing ones, plus
+ANG and BGN, replaced by XCG in 2025 and the euro in 2026, which older receipts
+still print. A group records one of these, so a code that is not here (YEN,
+RMB, NTD) could match no group.
 """
 
 from datetime import datetime
@@ -43,29 +50,44 @@ class ReceiptCorrectionError(Exception):
     """A person's choice of items cannot be applied to the receipt."""
 
 
-async def scan_receipt(
-    photo: bytes, filename: str, captured_at: datetime | None = None
-) -> OCRReceiptPostOut:
+async def scan_receipt(photo: bytes, filename: str) -> OCRReceiptPostOut:
     """Read a receipt photo, host it, and say what each line cost.
 
     The photo is hosted only after a usable read, so a failed scan uploads
     nothing. The hosts' SDK and ``requests`` are blocking, so the upload runs
     in a worker thread, off the event loop; once started it cannot be
-    cancelled, which is the other reason it waits for the read.
-
-    A receipt with no printed date is dated when its photo was taken: the
-    ``captured_at`` a background scan was uploaded with, which can be long
-    before a worker reads it, or now for the synchronous route.
+    cancelled, which is the other reason it waits for the read. A receipt with
+    no printed date is dated now.
 
     Raises what ``read_receipt`` raises when no read was usable, and what
     ``upload_receipt_image`` raises when neither host took the photo.
     """
     scan = await read_receipt(photo)
     image_url = await sync_to_async(upload_receipt_image)(photo, filename)
+    return _scanned_receipt(scan, image_url, timezone.now())
+
+
+async def scan_hosted_receipt(
+    photo: bytes, image_url: str, captured_at: datetime
+) -> OCRReceiptPostOut:
+    """Read a photo hosted at ``image_url`` and say what each line cost.
+
+    The background worker's scan: the upload hosted the photo, and nothing is
+    uploaded again. A receipt with no printed date is dated ``captured_at``,
+    when its photo was taken, which can be long before the worker reads it.
+
+    Raises what ``read_receipt`` raises when no read was usable.
+    """
+    scan = await read_receipt(photo)
+    return _scanned_receipt(scan, image_url, captured_at)
+
+
+def _scanned_receipt(
+    scan: ReceiptScan, image_url: str, captured_at: datetime
+) -> OCRReceiptPostOut:
+    """Allocate a read receipt and map it onto the public scan response."""
     receipt, allocation = allocate_scan(scan)
-    return _scan_response(
-        scan, receipt, allocation, image_url, captured_at or timezone.now()
-    )
+    return _scan_response(scan, receipt, allocation, image_url, captured_at)
 
 
 def recalculate_receipt(payload: ReceiptCorrectionIn) -> ReceiptAllocationOut:
@@ -110,6 +132,11 @@ def item_costs(
 def adjustments_out(
     receipt: PrintedReceipt, allocation: Allocation
 ) -> list[ReceiptAdjustmentOut]:
+    """Each printed adjustment as the response shows it.
+
+    Its shares (``allocations``) only mean something once the whole receipt
+    reconciles, so they are empty otherwise.
+    """
     places = receipt.decimal_places
     reconciled = allocation.status == "reconciled"
     return [
@@ -129,7 +156,6 @@ def adjustments_out(
             ),
             item_orders=list(entry.item_orders),
             status=entry.status,
-            # Shares only mean something once the whole receipt reconciles.
             allocations=(
                 [
                     ReceiptAllocationShareOut(
@@ -212,10 +238,6 @@ def _allocation_response(
     )
 
 
-# The ISO 4217 currencies a receipt can be printed in: every active code but the
-# funds, precious metals, SDR and testing ones, plus ANG and BGN, replaced by XCG
-# in 2025 and the euro in 2026, which older receipts still print. A group records
-# one of these, so a code that is not here (YEN, RMB, NTD) could match no group.
 # fmt: off
 _CURRENCY_CODES = frozenset({
     "AED", "AFN", "ALL", "AMD", "ANG", "AOA", "ARS", "AUD", "AWG", "AZN", "BAM", "BBD",
