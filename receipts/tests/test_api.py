@@ -292,7 +292,7 @@ class TestReceiptEndpoint:
             client.post(RECEIPT_URL, {"file": _upload()}, **AUTH)
 
     def test_requires_a_file(self, client, ocr_agent):
-        response = client.post(RECEIPT_URL, {}, **AUTH)
+        response = client.post(RECEIPT_URL, **AUTH)
 
         assert response.status_code == 422
         ocr_agent.run.assert_not_awaited()
@@ -948,6 +948,6 @@ class TestCorrections:
         assert message in response.json()["detail"]
 
     def test_corrections_need_the_app_token(self, client):
-        response = client.post(ALLOCATIONS_URL, {}, content_type="application/json")
+        response = client.post(ALLOCATIONS_URL, content_type="application/json")
 
         assert response.status_code == 401

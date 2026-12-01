@@ -35,6 +35,7 @@ from receipts.schemas import OCRReceiptPostOut
 from receipts.tasks import (
     DESTROY_RETRY_COUNTDOWNS,
     MAX_CLAIMS,
+    PUSH_RETRY_COUNTDOWNS,
     classify,
     destroy_later,
     destroy_photo,
@@ -137,7 +138,7 @@ def destroy():
 
 
 def _process(task_id: str | None = "task-1") -> None:
-    with _request(process_scan, id=task_id, retries=0):
+    with _request(process_scan, id=task_id):
         process_scan.run(OWNER, SCAN_ID)
 
 
@@ -651,7 +652,7 @@ def _notify(retries: int = 0) -> None:
 
 class TestNotifyScan:
     def test_a_ready_scan_names_its_merchant(self, store, push):
-        store.claim_push.return_value = _finished("ready", _receipt())
+        store.claim_push.return_value = _finished(receipt=_receipt())
         store.push_token.return_value = "ExponentPushToken[abc]"
 
         _notify()
@@ -779,6 +780,13 @@ class TestNotifyScan:
 
         retry.assert_called_once_with(countdown=120, exc=error)
         push.assert_not_called()
+
+    def test_celerys_own_retry_cap_lets_every_countdown_run(self):
+        """The task stops retrying itself after its countdowns, and Celery's
+        default cap must not stop it sooner."""
+        assert notify_scan.max_retries == Task.max_retries
+        assert Task.max_retries is not None
+        assert len(PUSH_RETRY_COUNTDOWNS) <= Task.max_retries
 
     def test_gives_up_after_three_retries(self, store, push, caplog):
         store.claim_push.return_value = _finished()

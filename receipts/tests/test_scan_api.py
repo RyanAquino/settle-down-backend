@@ -642,7 +642,7 @@ def _delivered(task, **request):
 
 def _run_worker(owner=OWNER, scan_id=SCAN_ID, task_id="task-1"):
     with (
-        _delivered(process_scan, id=task_id, retries=0),
+        _delivered(process_scan, id=task_id),
         patch.object(notify_scan, "delay") as notify,
     ):
         process_scan.run(owner, scan_id)
@@ -839,7 +839,7 @@ class TestOnRedis:
             else patch.object(notify_scan, "delay", side_effect=SoftTimeLimitExceeded)
         )
         with (
-            _delivered(process_scan, id="task-1", retries=0),
+            _delivered(process_scan, id="task-1"),
             ending,
             patch("receipts.tasks.time.sleep"),
             patch.object(process_scan, "retry", side_effect=Retry()) as retry,

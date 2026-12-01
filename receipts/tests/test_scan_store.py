@@ -595,9 +595,9 @@ class TestFencingOnRedis:
         first delivery still waited for a child or ran, or one whose worker
         died. It looks again once the claim's deadline passes."""
         _accept_real()
-        _claim(task_id="task-1", fence="fence-1")
+        _claim()
 
-        copy = _claim(task_id="task-1", fence="fence-2")
+        copy = _claim(fence="fence-2")
 
         assert isinstance(copy, Held)
         # The hard time limit plus a minute, less the time this test took.
@@ -608,9 +608,7 @@ class TestFencingOnRedis:
             OWNER, SCAN_ID, fence="fence-1", status="ready", receipt_json="{}"
         )
         # Looking again, the copy finds the scan finished.
-        assert _claim(task_id="task-1", fence="fence-3") == AlreadyFinished(
-            "ready", None
-        )
+        assert _claim(fence="fence-3") == AlreadyFinished("ready", None)
 
     @pytest.mark.parametrize(
         ("status", "photo_id"),
@@ -628,23 +626,23 @@ class TestFencingOnRedis:
         a later message queues what that run did not: a receipt's photo is
         never named."""
         _accept_real()
-        _claim(task_id="task-1", fence="fence-1")
+        _claim()
         assert scan_store.commit(
             OWNER, SCAN_ID, fence="fence-1", status=status, receipt_json=None
         )
 
-        again = _claim(task_id="task-1", fence="fence-2")
+        again = _claim(fence="fence-2")
 
         assert again == AlreadyFinished(status, photo_id)
         assert redis_db.hget(STATE, "attempts") == b"1"
 
     def test_only_the_current_claim_commits(self, redis_db):
         _accept_real()
-        _claim(task_id="task-1", fence="fence-1")
+        _claim()
         # The worker died and the claim's deadline passed: the redelivered
         # message (the same task ID) takes the scan back.
         redis_db.hset(STATE, "deadline_ms", 1)
-        retaken = _claim(task_id="task-1", fence="fence-2")
+        retaken = _claim(fence="fence-2")
         assert retaken is not None
         assert retaken.attempts == 2
 
@@ -669,7 +667,7 @@ class TestFencingOnRedis:
     def test_a_commit_tried_again_is_acknowledged_and_changes_nothing(self, redis_db):
         """Its first reply was lost: the worker still queues the push."""
         _accept_real()
-        _claim(task_id="task-1", fence="fence-1")
+        _claim()
         assert scan_store.commit(
             OWNER, SCAN_ID, fence="fence-1", status="ready", receipt_json='{"a": 1}'
         )
@@ -688,7 +686,7 @@ class TestFencingOnRedis:
         self, redis_db
     ):
         _accept_real()
-        _claim(task_id="task-1", fence="fence-1")
+        _claim()
         assert scan_store.commit(
             OWNER, SCAN_ID, fence="fence-1", status="ready", receipt_json="{}"
         )
@@ -733,7 +731,7 @@ class TestFencingOnRedis:
 
     def test_a_release_puts_the_scan_back_for_its_retry(self, redis_db):
         _accept_real()
-        _claim(task_id="task-1", fence="fence-1")
+        _claim()
 
         assert scan_store.release(OWNER, SCAN_ID, fence="other") is False
         assert scan_store.release(OWNER, SCAN_ID, fence="fence-1") is True
@@ -741,13 +739,13 @@ class TestFencingOnRedis:
         record, stuck = _lookup_real()
         assert (record.status, stuck) == ("queued", False)
         # The retry keeps its task ID and claims it again.
-        again = _claim(task_id="task-1", fence="fence-2")
+        again = _claim(fence="fence-2")
         assert again is not None
         assert again.attempts == 2
 
     def test_a_claim_past_its_deadline_can_be_taken_by_another_message(self, redis_db):
         _accept_real()
-        _claim(task_id="task-1", fence="fence-1")
+        _claim()
         redis_db.hset(STATE, "deadline_ms", 1)
 
         taken = _claim(task_id="task-9", fence="fence-9")
@@ -773,7 +771,7 @@ class TestRequeueOnRedis:
 
     def test_a_scan_processing_past_its_deadline_goes_back_to_the_queue(self, redis_db):
         _accept_real()
-        _claim(task_id="task-1", fence="fence-1")
+        _claim()
         assert _lookup_real()[1] is False
         redis_db.hset(STATE, "deadline_ms", 1)
         assert _lookup_real()[1] is True

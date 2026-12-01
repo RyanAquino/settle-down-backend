@@ -38,8 +38,6 @@ services:
       - -A
       - settledown
       - worker
-      - --pool
-      - prefork
       - --concurrency
       - "2"
       - --loglevel

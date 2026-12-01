@@ -114,7 +114,7 @@ def test_translate_tool_returns_the_english_text():
         result = asyncio.run(_translate_tool()("おにぎり"))
 
     assert result == "rice ball"
-    translator.translate.assert_awaited_once_with("おにぎり", dest="en")
+    translator.translate.assert_awaited_once_with("おにぎり")
     translator.__aexit__.assert_awaited_once()
 
 

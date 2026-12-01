@@ -225,7 +225,7 @@ uv run python manage.py runserver 0.0.0.0:8000
 uv run hypercorn --bind 0.0.0.0:8000 settledown.asgi:application
 
 # The background scan worker, in a second terminal
-uv run celery -A settledown worker --pool prefork --concurrency 2 --loglevel INFO
+uv run celery -A settledown worker --concurrency 2 --loglevel INFO
 ```
 
 The API listens on port **8000**.
@@ -241,7 +241,7 @@ The simplest way to run the app together with Redis and the background scan work
 docker compose up --build
 ```
 
-The `worker` service runs `celery -A settledown worker --pool prefork --concurrency 2` from the same image, with the same environment as the app.
+The `worker` service runs `celery -A settledown worker --concurrency 2` from the same image, with the same environment as the app.
 
 The image holds no secrets: `.env` is excluded from the build, and Compose passes it to the app at run time when there is one, so `APP_AUTH` and the upstream credentials come from it.
 Compose parses `.env` itself and expands `$` in unquoted and double-quoted values, so single-quote a value that contains `$`; `load_dotenv` reads single quotes the same way.
@@ -258,7 +258,7 @@ docker network create settledown
 docker run -d --name redis --network settledown redis:8
 docker run -p 8000:8000 --network settledown --env-file .env -e REDIS_URL=redis://redis:6379/1 settledown
 docker run -d --network settledown --env-file .env -e REDIS_URL=redis://redis:6379/1 settledown \
-  uv run --no-sync celery -A settledown worker --pool prefork --concurrency 2
+  uv run --no-sync celery -A settledown worker --concurrency 2
 ```
 
 `docker run --env-file` keeps quotes as part of a value, so this recipe needs `.env` values written without quotes.
@@ -746,7 +746,7 @@ The service is published on port 6380, never the app's default 6379, so the defa
 Production runs on Railway, from the one image this repository builds:
 
 - **Web service:** the image's default command, Hypercorn.
-- **Worker service:** the same image, started with `uv run --no-sync celery -A settledown worker --pool prefork --concurrency 2`, with the same variables as the web service.
+- **Worker service:** the same image, started with `uv run --no-sync celery -A settledown worker --concurrency 2`, with the same variables as the web service.
   Leave out `-Q`: without it the worker consumes both of its queues, `push` and `celery`.
   Each prefork child runs one long-lived event loop for its scans.
 - **Redis:** 6.0 or later, with its default configuration.

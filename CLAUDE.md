@@ -26,7 +26,7 @@ uv sync --no-dev                          # runtime deps only (prod parity)
 
 uv run python manage.py runserver         # local dev server (async views work under runserver)
 uv run hypercorn settledown.asgi:application --bind 0.0.0.0:8000   # how prod/Docker runs it
-uv run celery -A settledown worker --pool prefork --concurrency 2 --loglevel INFO   # the background scan worker
+uv run celery -A settledown worker --concurrency 2 --loglevel INFO   # the background scan worker
 
 uv run pytest                             # tests (no Redis/network needed; all boundaries mocked; `live` deselected)
 uv run pytest --cov                       # with the 100% line+branch coverage gate CI enforces

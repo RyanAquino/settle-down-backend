@@ -394,7 +394,7 @@ return 0
 
 
 def _connection() -> redis.Redis:
-    return cast(redis.Redis, get_redis_connection("default"))
+    return cast(redis.Redis, get_redis_connection())
 
 
 def _state_key(owner: str, scan_id: str) -> str:

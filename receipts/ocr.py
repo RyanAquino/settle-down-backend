@@ -158,7 +158,7 @@ def _build_agent(model: Model) -> Agent[ScanAttempts, ReceiptScan]:
             # The Translator owns an HTTP client; leaving the block closes it,
             # or every call would leave its connection open.
             async with Translator() as translator:
-                text_result = await translator.translate(text, dest="en")
+                text_result = await translator.translate(text)
         except Exception:
             # googletrans scrapes an unofficial endpoint and fails in many
             # ways. The model reads Japanese itself, so it translates on its

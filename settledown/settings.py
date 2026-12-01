@@ -85,7 +85,6 @@ ROOT_URLCONF = "settledown.urls"
 TEMPLATES = [
     {
         "BACKEND": "django.template.backends.django.DjangoTemplates",
-        "DIRS": [],
         "APP_DIRS": True,
         "OPTIONS": {
             "context_processors": [
@@ -127,13 +126,7 @@ AUTH_PASSWORD_VALIDATORS = [
 ]
 
 
-LANGUAGE_CODE = "en-us"
-
 TIME_ZONE = "UTC"
-
-USE_I18N = True
-
-USE_TZ = True
 
 
 STATIC_URL = "static/"
@@ -174,7 +167,6 @@ CACHES: dict[str, dict[str, Any]] = {
         "BACKEND": "django_redis.cache.RedisCache",
         "LOCATION": REDIS_URL,
         "OPTIONS": {
-            "CLIENT_CLASS": "django_redis.client.DefaultClient",
             "SOCKET_CONNECT_TIMEOUT": 5,
             "SOCKET_TIMEOUT": 5,
         },
@@ -217,9 +209,6 @@ CELERY_WORKER_PREFETCH_MULTIPLIER = 1
 # and the priority strategy below makes it look at "push" first.
 CELERY_TASK_QUEUES = (Queue("push"), Queue("celery"))
 CELERY_TASK_ROUTES = {"receipts.notify_scan": {"queue": "push"}}
-CELERY_TASK_SERIALIZER = "json"
-CELERY_RESULT_SERIALIZER = "json"
-CELERY_ACCEPT_CONTENT = ["json"]
 CELERY_TASK_IGNORE_RESULT = True
 # A scan's deadline. The soft limit interrupts the scan, which then retries;
 # the hard limit kills the child.
