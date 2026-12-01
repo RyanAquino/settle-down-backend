@@ -160,10 +160,10 @@ def test_the_printed_shop_name_stands_in_for_a_missing_english_one():
     [
         ("2026-11-28T19:05:42.123+09:00", "19:05"),
         ("2026-11-28T07:05:00-05:00", "07:05"),
-        # The phone's own offset, never the server's or UTC.
         ("2026-11-28T23:59:59+14:00", "23:59"),
         ("2026-11-28T00:00:00Z", "00:00"),
     ],
 )
 def test_the_time_is_the_capture_time_in_the_phones_offset(captured_at, time):
+    """The phone's own offset, never the server's or UTC."""
     assert capture_time(captured_at) == time

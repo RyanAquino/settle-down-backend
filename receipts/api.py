@@ -1,3 +1,9 @@
+"""The receipts routes: a scan, its review step, and background scans.
+
+The owner of background scans and push tokens is the ``X-Installation-Id``
+header (``InstallationId``): the app installation today.
+"""
+
 import logging
 from uuid import UUID
 
@@ -38,7 +44,6 @@ logger = logging.getLogger(__name__)
 
 router = Router(tags=["receipts"])
 
-# The owner of background scans and push tokens: the app installation today.
 InstallationId = HeaderEx[
     UUID,
     P(

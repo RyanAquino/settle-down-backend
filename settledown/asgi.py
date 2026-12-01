@@ -29,7 +29,8 @@ async def application(scope: Scope, receive: Receive, send: Send) -> None:
     Hypercorn opens a lifespan scope at every start, which Django refuses with
     an error, and Hypercorn then logs a warning. There is nothing to start or
     stop, so startup and shutdown are acknowledged here; every other scope
-    goes to Django.
+    goes to Django. ``lifespan.shutdown`` is the only lifespan message other
+    than ``lifespan.startup``, so any other message ends the scope.
     """
     if scope["type"] != "lifespan":
         await django_application(scope, receive, send)
@@ -38,6 +39,6 @@ async def application(scope: Scope, receive: Receive, send: Send) -> None:
         message = await receive()
         if message["type"] == "lifespan.startup":
             await send({"type": "lifespan.startup.complete"})
-        else:  # lifespan.shutdown, the only other lifespan message
+        else:
             await send({"type": "lifespan.shutdown.complete"})
             return

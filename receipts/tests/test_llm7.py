@@ -17,8 +17,11 @@ def model():
 
 
 def _completion(*, created, choices, model_name="gpt-5-mini"):
-    # model_construct skips validation, which is how a non-compliant LLM7
-    # payload reaches pydantic-ai in the first place.
+    """A chat completion built with ``model_construct``, which skips validation.
+
+    That is how a non-compliant LLM7 payload reaches pydantic-ai in the first
+    place.
+    """
     return chat.ChatCompletion.model_construct(
         id="cmpl-1",
         object="chat.completion",

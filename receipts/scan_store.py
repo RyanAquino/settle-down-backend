@@ -27,7 +27,8 @@ and ``delete`` leave ``photo_id`` out for any other.
   place of the reservation, or answers as ``recognise`` does when the ID
   became known in the meantime.
 - ``claim`` moves a scan from ``queued`` to ``processing`` with a fresh fence
-  token and a deadline (the hard time limit plus a minute), so a duplicate
+  token and a deadline (the hard time limit plus ``CLAIM_GRACE_SECONDS``, a
+  minute for the worker to notice and record what happened), so a duplicate
   message finds it taken. It also takes back a scan whose deadline has passed.
   A message whose own task holds the scan (the same task ID: a copy Celery put
   back after the visibility timeout while the first delivery still waited or
@@ -79,8 +80,6 @@ PUSH_TOKEN_TTL_SECONDS = 90 * 24 * 60 * 60
 RESERVATION_SECONDS = 60
 """How long ``recognise`` reserves a new ID; a scan accepted after it expired
 is stored all the same, so it only bounds what a failed upload leaves."""
-# How long a claim holds a scan: the hard time limit, plus a minute for the
-# worker to notice and record what happened.
 CLAIM_GRACE_SECONDS = 60
 
 
@@ -94,18 +93,28 @@ class ScanConflictError(Exception):
 
 @dataclass(frozen=True)
 class ScanRecord:
+    """A scan's status, capture time and receipt.
+
+    ``receipt_json`` is the receipt as JSON, once the scan is ready or needs
+    review.
+    """
+
     status: ScanStatus
     captured_at: str
-    # The receipt as JSON, once the scan is ready or needs review.
     receipt_json: str | None
 
 
 @dataclass(frozen=True)
 class Accepted:
+    """An upload under a scan ID, as the scan store answers it.
+
+    ``created`` is False when this photo was already uploaded under this ID (a
+    replay), and ``needs_message`` is True when the scan needs a new message:
+    new, or stuck (see ``lookup``).
+    """
+
     record: ScanRecord
-    # False when this photo was already uploaded under this ID (a replay).
     created: bool
-    # True when the scan needs a new message: new, or stuck (see ``lookup``).
     needs_message: bool
 
 
@@ -115,9 +124,9 @@ class Held:
 
     A delivery of the same message still waits for a worker child or reads the
     scan, or died while reading it; the claim's deadline settles which.
+    ``seconds_left`` counts the whole seconds until that deadline.
     """
 
-    # Whole seconds until the claim's deadline.
     seconds_left: int
 
 
@@ -262,16 +271,12 @@ return {'accepted', 1, r[1], r[2], r[3]}
 """Returns ``{'accepted', 1, status, captured_at, result}`` for a new scan, and
 otherwise what ``_RECOGNISE`` returns for a known ID."""
 
-# KEYS: state. ARGV: requeue_after_ms.
-# Returns {status, captured_at, result, needs_message}.
 _LOOKUP = _LUA_HELPERS + """
 local r = record(KEYS[1])
 local again = stuck(KEYS[1], now(), tonumber(ARGV[1])) and 1 or 0
 return {r[1], r[2], r[3], again}
 """
 
-# KEYS: state.
-# Returns {status, captured_at, result}.
 _CONFIRM = _LUA_HELPERS + """
 local status = redis.call('HGET', KEYS[1], 'status')
 if not status or status == 'deleted' then
@@ -321,9 +326,6 @@ with no ``photo_id`` for a scan an earlier Redis process stored,
 photo_id}`` when the scan is not waiting to be read, with a ``photo_id`` only
 for an ``unreadable`` or ``failed`` scan the running Redis stored."""
 
-# KEYS: state. Returns {status, captured_at, result, captured_label} once for a
-# finished scan, claiming its push, and nil when it is unknown, deleted, still
-# going or its push was claimed already.
 _CLAIM_PUSH = _LUA_HELPERS + """
 local status = redis.call('HGET', KEYS[1], 'status')
 if status ~= 'ready' and status ~= 'needs_review' and status ~= 'unreadable'
@@ -338,7 +340,6 @@ r[4] = redis.call('HGET', KEYS[1], 'captured_label')
 return r
 """
 
-# KEYS: state. ARGV: fence. Returns 1 when the scan went back to the queue.
 _RELEASE = _LUA_HELPERS + """
 local f = redis.call('HMGET', KEYS[1], 'status', 'fence')
 if f[1] ~= 'processing' or f[2] ~= ARGV[1] then
@@ -384,7 +385,6 @@ return before
 """Returns ``{status, photo_id}`` as the scan was before the delete, with no
 ``photo_id`` for a scan an earlier Redis process stored."""
 
-# KEYS: push token. ARGV: token. Deletes the token only if it is still this one.
 _DELETE_IF_UNCHANGED = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then
   return redis.call('DEL', KEYS[1])
@@ -624,10 +624,15 @@ def delete(owner: str, scan_id: str) -> Discarded:
 
 @dataclass(frozen=True)
 class FinishedScan:
+    """A finished scan as ``claim_push`` hands it to its push.
+
+    ``captured_label`` is the capture time as the phone shows it, when it sent
+    one with the photo.
+    """
+
     status: FinishedStatus
     captured_at: str
     receipt_json: str | None
-    # The capture time as the phone shows it, when it sent one with the photo.
     captured_label: str | None = None
 
 

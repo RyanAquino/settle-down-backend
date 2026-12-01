@@ -14,6 +14,13 @@ There is no app-owned data in a database; state lives in Firebase (via Settle Up
 A Celery worker, run from the same image, reads the photos of background scans.
 The SQLite DB exists only for Django's built-in apps and is untouched by the tests.
 
+## Conventions
+
+- Python code has no `#` comments, only docstrings; tool directives such as `# noqa`, `# type: ignore` and `# pragma: no cover` stay.
+  Reasoning a comment would have carried goes into the nearest module, class or function docstring.
+  A ninja `Schema`'s class docstring becomes its OpenAPI description, so reasoning about a schema goes in its module docstring.
+- Code never passes a setting, flag or argument that only restates the library's default.
+
 ## Commands
 
 Everything runs through **uv** on Python 3.14, pinned in `.python-version` (uv installs it if missing).

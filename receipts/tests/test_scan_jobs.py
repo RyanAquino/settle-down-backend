@@ -3,6 +3,9 @@
 What the scripts do is tested in ``test_scan_store.py``; these tests pin the
 order of the steps an upload takes, how every failure becomes "try again", and
 which photos are destroyed.
+
+``PHOTO_SHA256`` is the sha256 of ``b"jpeg-bytes"``: a replay is recognised by
+the photo's digest.
 """
 
 import logging
@@ -39,7 +42,6 @@ from receipts.tasks import destroy_photo, process_scan
 OWNER = "8d1f2b8e-5f6a-4c47-9a39-0d6a3f0b7c11"
 SCAN_ID = "0f8fad5b-d9cb-469f-a165-70867728950e"
 CAPTURED_AT = "2026-11-28T19:05:42+09:00"
-# sha256 of b"jpeg-bytes": a replay is recognised by the photo's digest.
 PHOTO_SHA256 = "0111dbc398b94eacda6759809c050530868ee7e313b3381c2f95ce8b55331c50"
 QUEUED = ScanRecord("queued", CAPTURED_AT, None)
 READY = ScanRecord("ready", CAPTURED_AT, "{}")

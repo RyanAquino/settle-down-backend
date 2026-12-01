@@ -1,3 +1,22 @@
+"""The request and response schemas of the receipts routes.
+
+The scan response is the public contract the mobile app is built against. It
+is deliberately separate from the DTO the OCR model fills in, so rewording a
+prompt-facing field description never changes the API contract.
+
+A correction sends back what the scan returned, with the items each adjustment
+applies to as a person chose them; unknown fields are ignored, so the scan's
+own objects can be posted back as they are.
+
+Background scans: the phone uploads a photo under an ID it generates, then
+picks the result up from GET, or a push tells it the scan finished.
+``CapturedAt`` is when the photo was taken, kept exactly as the phone sent it;
+it is parsed to word the push, and to date a receipt that has no printed date.
+``CapturedLabel`` is the capture time as the phone shows it ("12:13 AM",
+"0:13"), for the push: only the phone knows whether it uses a 12- or 24-hour
+clock. It is one short line of text.
+"""
+
 from datetime import datetime, timedelta
 from typing import Annotated, Literal
 from uuid import UUID
@@ -6,11 +25,6 @@ from ninja import Schema
 from pydantic import AfterValidator, Field, FiniteFloat
 
 AdjustmentKind = Literal["discount", "points", "surcharge"]
-
-
-# The scan response is the public contract the mobile app is built against. It
-# is deliberately separate from the DTO the OCR model fills in, so rewording a
-# prompt-facing field description never changes the API contract.
 
 
 class OCRReceiptItemOut(Schema):
@@ -133,11 +147,6 @@ class OCRReceiptPostOut(Schema):
     reconciliation: ReconciliationOut
 
 
-# A correction sends back what the scan returned, with the items each
-# adjustment applies to as a person chose them; unknown fields are ignored, so
-# the scan's own objects can be posted back as they are.
-
-
 class ReceiptCorrectionItemIn(Schema):
     item_order: int
     list_price: FiniteFloat
@@ -185,9 +194,6 @@ class ReceiptAllocationOut(Schema):
     total_amount: float
 
 
-# Background scans: the phone uploads a photo under an ID it generates, then
-# picks the result up from GET, or a push tells it the scan finished.
-
 ScanStatus = Literal[
     "queued", "processing", "ready", "needs_review", "unreadable", "failed"
 ]
@@ -213,12 +219,8 @@ def _require_utc_offset(value: str) -> str:
     return value
 
 
-# When the photo was taken. Kept exactly as the phone sent it; parsed to word
-# the push, and to date a receipt that has no printed date.
 CapturedAt = Annotated[str, Field(max_length=64), AfterValidator(_require_utc_offset)]
 
-# The capture time as the phone shows it ("12:13 AM", "0:13"), for the push: only
-# the phone knows whether it uses a 12- or 24-hour clock. One short line of text.
 CapturedLabel = Annotated[str, Field(max_length=32, pattern=r"^[^\x00-\x1f\x7f]*$")]
 
 

@@ -106,7 +106,10 @@ def _no_real_cloudinary() -> Iterator[None]:
 
 @pytest.fixture
 def redis_db(request: pytest.FixtureRequest) -> Iterator[redis.Redis]:
-    """An empty test database, also used as the cache the scan store runs on."""
+    """An empty test database, also used as the cache the scan store runs on.
+
+    It never flushes a database the app itself uses.
+    """
     if request.node.get_closest_marker("redis") is None:
         pytest.fail("A test using a real Redis must be marked redis")
     client = redis.Redis.from_url(REDIS_TEST_URL)
@@ -115,7 +118,6 @@ def redis_db(request: pytest.FixtureRequest) -> Iterator[redis.Redis]:
     except redis.RedisError as error:
         client.close()
         _unusable(f"no Redis answers at {REDIS_TEST_URL} ({error})")
-    # Never flush a database the app itself uses.
     try:
         refuse_an_app_database(
             REDIS_TEST_URL, (settings.REDIS_URL, settings.CELERY_BROKER_URL)

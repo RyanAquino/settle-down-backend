@@ -367,16 +367,17 @@ class TestWorkerReplies:
                 [b"ready", CAPTURED_AT.encode(), b"{}", b"7:05 PM"],
                 FinishedScan("ready", CAPTURED_AT, "{}", "7:05 PM"),
             ),
-            # Uploaded without the phone's time, or before it was kept.
             (
                 [b"failed", CAPTURED_AT.encode(), None, None],
                 FinishedScan("failed", CAPTURED_AT, None),
             ),
-            # Unknown, deleted, still going, or its push already claimed.
             (None, None),
         ],
     )
     def test_claim_push(self, scripted, reply, finished):
+        """A scan with no label was uploaded without the phone's time, or before
+        it was kept. No reply means the scan is unknown, deleted or still going,
+        or its push was claimed already."""
         client = scripted(reply)
 
         assert scan_store.claim_push(OWNER, SCAN_ID) == finished
@@ -421,9 +422,6 @@ class TestPushTokenCommands:
         ((source, keys, args),) = client.calls
         assert source is scan_store._DELETE_IF_UNCHANGED
         assert (keys, args) == ([f"push-token:{OWNER}"], ["ExponentPushToken[a]"])
-
-
-# Against a real Redis.
 
 
 def _accept_real(owner=OWNER, scan_id=SCAN_ID, digest="digest-1", label=None):
@@ -570,6 +568,7 @@ def _claim(task_id="task-1", fence="fence-1"):
 @pytest.mark.redis
 class TestFencingOnRedis:
     def test_a_claim_takes_the_scan_once(self, redis_db):
+        """A duplicate message finds it taken."""
         _accept_real()
         _confirm_real()
 
@@ -583,7 +582,6 @@ class TestFencingOnRedis:
             captured_at=CAPTURED_AT,
         )
         assert _lookup_real()[0].status == "processing"
-        # A duplicate message finds it taken.
         assert _claim(task_id="task-2", fence="fence-2") is None
 
     def test_an_unknown_scan_cannot_be_claimed(self, redis_db):
@@ -593,21 +591,21 @@ class TestFencingOnRedis:
     def test_a_redelivered_copy_never_takes_a_live_claim(self, redis_db):
         """The same task ID: a copy the visibility timeout put back while the
         first delivery still waited for a child or ran, or one whose worker
-        died. It looks again once the claim's deadline passes."""
+        died. It looks again once the claim's deadline passes (the hard time
+        limit plus a minute, less the time this test took), and then finds the
+        scan finished."""
         _accept_real()
         _claim()
 
         copy = _claim(fence="fence-2")
 
         assert isinstance(copy, Held)
-        # The hard time limit plus a minute, less the time this test took.
         assert 355 <= copy.seconds_left <= 360
         state = redis_db.hgetall(STATE)
         assert (state[b"fence"], state[b"attempts"]) == (b"fence-1", b"1")
         assert scan_store.commit(
             OWNER, SCAN_ID, fence="fence-1", status="ready", receipt_json="{}"
         )
-        # Looking again, the copy finds the scan finished.
         assert _claim(fence="fence-3") == AlreadyFinished("ready", None)
 
     @pytest.mark.parametrize(
@@ -637,10 +635,11 @@ class TestFencingOnRedis:
         assert redis_db.hget(STATE, "attempts") == b"1"
 
     def test_only_the_current_claim_commits(self, redis_db):
+        """After the worker died and the claim's deadline passed, the
+        redelivered message (the same task ID) took the scan back: the old
+        claim can no longer commit."""
         _accept_real()
         _claim()
-        # The worker died and the claim's deadline passed: the redelivered
-        # message (the same task ID) takes the scan back.
         redis_db.hset(STATE, "deadline_ms", 1)
         retaken = _claim(fence="fence-2")
         assert retaken is not None
@@ -730,6 +729,7 @@ class TestFencingOnRedis:
         assert scan_store.claim_push(OWNER, SCAN_ID) is None
 
     def test_a_release_puts_the_scan_back_for_its_retry(self, redis_db):
+        """The retry keeps its task ID and claims the scan again."""
         _accept_real()
         _claim()
 
@@ -738,7 +738,6 @@ class TestFencingOnRedis:
 
         record, stuck = _lookup_real()
         assert (record.status, stuck) == ("queued", False)
-        # The retry keeps its task ID and claims it again.
         again = _claim(fence="fence-2")
         assert again is not None
         assert again.attempts == 2
@@ -770,6 +769,7 @@ class TestRequeueOnRedis:
             assert _lookup_real()[1] is True
 
     def test_a_scan_processing_past_its_deadline_goes_back_to_the_queue(self, redis_db):
+        """The claim it lost can no longer commit."""
         _accept_real()
         _claim()
         assert _lookup_real()[1] is False
@@ -780,7 +780,6 @@ class TestRequeueOnRedis:
 
         assert record.status == "queued"
         assert _lookup_real()[1] is False
-        # The claim it lost can no longer commit.
         assert (
             scan_store.commit(
                 OWNER, SCAN_ID, fence="fence-1", status="ready", receipt_json="{}"
@@ -820,7 +819,8 @@ class TestRequeueOnRedis:
 @pytest.mark.redis
 class TestPushClaimOnRedis:
     def test_a_finished_scan_gives_its_push_once(self, redis_db):
-        """A duplicate notify message (a redelivered copy) sends nothing."""
+        """A duplicate notify message (a redelivered copy) sends nothing. A push
+        Expo could not take yet is released for its retry."""
         _accept_real()
         _claim()
         scan_store.commit(
@@ -831,13 +831,12 @@ class TestPushClaimOnRedis:
         assert scan_store.claim_push(OWNER, SCAN_ID) == finished
         assert scan_store.claim_push(OWNER, SCAN_ID) is None
 
-        # A push Expo could not take yet is released for its retry.
         scan_store.release_push(OWNER, SCAN_ID)
         assert scan_store.claim_push(OWNER, SCAN_ID) == finished
 
     def test_the_push_claim_carries_how_the_phone_shows_the_time(self, redis_db):
+        """A replay keeps the label the scan was first stored with."""
         _accept_real(label="7:05 PM")
-        # A replay keeps the label the scan was first stored with.
         _accept_real(label="19:05")
         _claim()
         scan_store.commit(

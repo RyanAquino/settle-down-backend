@@ -16,6 +16,9 @@ Outcomes:
   the soft time limit) outlasted the retries, the photo is gone from its host,
   or something unexpected went wrong.
 
+A ``failed`` scan is logged with its scan ID, claim count and traceback
+(``_ENDINGS``), an ``unreadable`` one as a warning without one.
+
 A scan that ends ``unreadable`` or ``failed`` has its photo destroyed by
 ``destroy_photo``, since no receipt will show it.
 
@@ -26,16 +29,21 @@ sent, and Cloudinary answers "not found" for a photo already destroyed, so the
 repeats are harmless.
 
 A scan gets at most ``MAX_CLAIMS`` claims, counting the ones a dying worker
-lost, so a photo that keeps killing the worker cannot loop forever. A message
-whose own earlier delivery holds the scan (a copy the broker put back after
-the visibility timeout, or a redelivery after its worker died) waits for that
-claim's deadline before it looks again.
+lost, so a photo that keeps killing the worker cannot loop forever. After a
+temporary failure the next claim comes ``RETRY_COUNTDOWNS`` seconds later: two
+retries. A message whose own earlier delivery holds the scan (a copy the
+broker put back after the visibility timeout, or a redelivery after its worker
+died) waits for that claim's deadline before it looks again.
 
 Celery acknowledges a task that raised, so a scan store call that fails on a
-dropped connection or a timeout must not end the task: that would leave the
-scan stuck until the phone asks about it, with no push. The message is
-retried instead, and the next run finds in the scan store what is left to do.
-A commit is first tried again within the run, so the outcome is not lost.
+dropped connection or a timeout (``_REDIS_UNREACHABLE``) must not end the task:
+that would leave the scan stuck until the phone asks about it, with no push.
+The message is retried instead, ``REDIS_RETRY_COUNTDOWN`` seconds later, and
+the next run finds in the scan store what is left to do. A run the soft time
+limit strikes just after the read is retried the same way (``_INTERRUPTED`` is
+what ends a run early outside the read itself). A commit is first tried again within the run,
+``COMMIT_RETRY_PAUSES`` seconds apart, so the outcome is not lost. A
+``ResponseError`` is a bug, and ends the task.
 """
 
 import asyncio
@@ -66,7 +74,6 @@ from receipts.services import scan_hosted_receipt
 logger = logging.getLogger(__name__)
 
 MAX_CLAIMS = 3
-# Seconds before the next claim after a temporary failure: two retries.
 RETRY_COUNTDOWNS = (15, 60)
 PUSH_RETRY_COUNTDOWNS = (30, 120, 300)
 """Seconds before each push retry, below the visibility timeout.
@@ -80,21 +87,13 @@ DESTROY_RETRY_COUNTDOWNS = (30, 120, 300)
 No more of them than Celery's default ``max_retries`` (3), which would cut the
 last ones short.
 """
-# Seconds before a scan whose scan store call failed is looked at again.
 REDIS_RETRY_COUNTDOWN = 30
-# Seconds between the tries of a commit whose call failed, within one run.
 COMMIT_RETRY_PAUSES = (0.5, 2.0)
-# A scan store call that may work when tried again: a dropped connection or a
-# timeout (a ``ResponseError`` is a bug, and ends the task).
 _REDIS_UNREACHABLE = (redis.ConnectionError, redis.TimeoutError)
-# What ends a run early outside the read itself: a scan store call that failed,
-# or the soft time limit striking just after the read.
 _INTERRUPTED = (*_REDIS_UNREACHABLE, SoftTimeLimitExceeded)
 
 Outcome = Literal["temporary", "unreadable", "failed"]
 
-# How a scan that failed ended, logged with its scan ID, claim count and
-# traceback. An unreadable one is logged as a warning, without one.
 _ENDINGS: dict[Outcome, str] = {
     "temporary": "Scan %s failed: a temporary problem outlasted claim %d",
     "failed": "Scan %s failed (claim %d)",
@@ -177,15 +176,22 @@ def process_scan(self: Task[[str, str], None], owner: str, scan_id: str) -> None
 
 
 def _process_scan(task: Task[[str, str], None], owner: str, scan_id: str) -> None:
+    """Claim the scan, read its photo and finish it, unless the claim says otherwise.
+
+    A redelivered message keeps its task ID, so it finds a scan its own earlier
+    delivery holds; a run without one never matches another. A message that
+    finds the scan ``Held`` is a copy the visibility timeout put back while the
+    first delivery still waited or ran, or a redelivery after it died: it looks
+    again once the claim has ended, never while it may still commit.
+
+    An unreadable scan (a blurred photo, or not a receipt: the phone asks for
+    another one) is an outcome, not a fault, so it is logged as one line with
+    the reason (its repr, without the model's whole response) and no traceback.
+    """
     fence = secrets.token_hex(16)
-    # A redelivered message keeps its task ID, so it finds a scan its own
-    # earlier delivery holds; a run without one never matches another.
     task_id = task.request.id or secrets.token_hex(16)
     claim = scan_store.claim(owner, scan_id, task_id=task_id, fence=fence)
     if isinstance(claim, Held):
-        # A copy the visibility timeout put back while the first delivery still
-        # waited or ran, or a redelivery after it died: look again once the
-        # claim has ended, never while it may still commit.
         countdown = claim.seconds_left + 1
         logger.info(
             "Scan %s is held by an earlier delivery of this message; "
@@ -236,9 +242,6 @@ def _process_scan(task: Task[[str, str], None], owner: str, scan_id: str) -> Non
                 ) from error
             return
         if outcome == "unreadable":
-            # A blurred photo, or not a receipt: the phone asks for another
-            # one. An outcome, not a fault, so one line with the reason (its
-            # repr, without the model's whole response) and no traceback.
             logger.warning(
                 "Scan %s is unreadable (claim %d): %r", scan_id, claim.attempts, error
             )

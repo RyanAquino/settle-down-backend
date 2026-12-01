@@ -6,6 +6,9 @@ The first tests mock the web side of the scan store (``receipts.scan_jobs``)
 to pin every status code; the ones marked ``redis`` run the routes on a real
 Redis, with the Celery worker's task called in this process and Cloudinary
 mocked at the edge of ``receipts.image_hosting``.
+
+``STORED_RECEIPT`` is a finished scan's receipt as the worker stores it
+(``OCRReceiptPostOut`` as JSON).
 """
 
 import hashlib
@@ -93,7 +96,6 @@ def _put(
 
 
 QUEUED = ScanRecord("queued", CAPTURED_AT, None)
-# A finished scan's receipt as the worker stores it (OCRReceiptPostOut as JSON).
 STORED_RECEIPT = {
     "receipt_items": [
         {
@@ -255,7 +257,7 @@ class TestUpload:
     @pytest.mark.parametrize(
         "captured_at",
         [
-            "2026-11-28T19:05:42",  # no offset
+            "2026-11-28T19:05:42",
             "2026-11-28",
             "yesterday",
             "",
@@ -415,7 +417,6 @@ class TestStatus:
     @pytest.mark.parametrize(
         "receipt_json",
         [
-            # Stored before a deploy added a required response field.
             json.dumps(
                 {k: v for k, v in STORED_RECEIPT.items() if k != "decimal_places"}
             ),
@@ -427,7 +428,9 @@ class TestStatus:
     def test_a_stored_receipt_this_version_cannot_read_is_a_failed_scan(
         self, client, jobs, receipt_json, caplog
     ):
-        """The phone then uploads the photo again under a new scan ID."""
+        """A deploy that adds a required response field makes every receipt
+        stored before it unreadable. The phone then uploads the photo again
+        under a new scan ID."""
         jobs.status.return_value = ScanRecord("ready", CAPTURED_AT, receipt_json)
 
         with caplog.at_level(logging.ERROR, logger="receipts.api"):
@@ -555,9 +558,6 @@ class TestPushToken:
 
         assert response.status_code == 503
         assert response["Retry-After"] == "5"
-
-
-# On a real Redis, with the worker's task run in this process.
 
 
 RECEIPT = ReceiptScan.model_validate(

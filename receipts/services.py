@@ -9,6 +9,12 @@ does not reconcile allocates nothing: every cost is 0 and the review step reads
 The synchronous route (``scan_receipt``) and the background worker
 (``scan_hosted_receipt``) share the read, the allocation and the response, so
 their results cannot drift; they differ only in where the photo is hosted.
+
+``_CURRENCY_CODES`` holds the ISO 4217 currencies a receipt can be printed in:
+every active code but the funds, precious metals, SDR and testing ones, plus
+ANG and BGN, replaced by XCG in 2025 and the euro in 2026, which older receipts
+still print. A group records one of these, so a code that is not here (YEN,
+RMB, NTD) could match no group.
 """
 
 from datetime import datetime
@@ -126,6 +132,11 @@ def item_costs(
 def adjustments_out(
     receipt: PrintedReceipt, allocation: Allocation
 ) -> list[ReceiptAdjustmentOut]:
+    """Each printed adjustment as the response shows it.
+
+    Its shares (``allocations``) only mean something once the whole receipt
+    reconciles, so they are empty otherwise.
+    """
     places = receipt.decimal_places
     reconciled = allocation.status == "reconciled"
     return [
@@ -145,7 +156,6 @@ def adjustments_out(
             ),
             item_orders=list(entry.item_orders),
             status=entry.status,
-            # Shares only mean something once the whole receipt reconciles.
             allocations=(
                 [
                     ReceiptAllocationShareOut(
@@ -228,10 +238,6 @@ def _allocation_response(
     )
 
 
-# The ISO 4217 currencies a receipt can be printed in: every active code but the
-# funds, precious metals, SDR and testing ones, plus ANG and BGN, replaced by XCG
-# in 2025 and the euro in 2026, which older receipts still print. A group records
-# one of these, so a code that is not here (YEN, RMB, NTD) could match no group.
 # fmt: off
 _CURRENCY_CODES = frozenset({
     "AED", "AFN", "ALL", "AMD", "ANG", "AOA", "ARS", "AUD", "AWG", "AZN", "BAM", "BBD",

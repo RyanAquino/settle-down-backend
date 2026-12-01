@@ -50,8 +50,13 @@ class ScanUnavailableError(Exception):
 
 @dataclass(frozen=True)
 class Submitted:
+    """A scan as its upload left it.
+
+    ``created`` is False when the same photo was already uploaded under this
+    ID.
+    """
+
     record: ScanRecord
-    # False when the same photo was already uploaded under this ID.
     created: bool
 
 
@@ -160,9 +165,10 @@ def _accept_new(
 def scan_status(owner: str, scan_id: str) -> ScanRecord:
     """The scan, after queuing it again if it is stuck.
 
-    Raises ``KeyError`` for an unknown or expired scan, ``ScanDeletedError``
-    for a deleted one, and ``ScanUnavailableError`` when Redis cannot be
-    reached.
+    A stuck scan whose message cannot be published is answered as it is: the
+    next status check tries again. Raises ``KeyError`` for an unknown or
+    expired scan, ``ScanDeletedError`` for a deleted one, and
+    ``ScanUnavailableError`` when Redis cannot be reached.
     """
     try:
         record, stuck = scan_store.lookup(owner, scan_id)
@@ -171,7 +177,6 @@ def scan_status(owner: str, scan_id: str) -> ScanRecord:
         try:
             _publish(owner, scan_id)
         except OperationalError:
-            # The next status check tries again.
             logger.exception("Could not queue stuck scan %s again", scan_id)
             return record
         logger.warning("Queued stuck scan %s again", scan_id)

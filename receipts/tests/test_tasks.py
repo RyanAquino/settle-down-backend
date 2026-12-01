@@ -530,7 +530,8 @@ class TestProcessScan:
     def test_a_redis_call_that_fails_retries_the_message_instead_of_ending_it(
         self, store, pipeline, notify, step, error, caplog
     ):
-        """Celery acknowledges a task that raised, which would strand the scan."""
+        """Celery acknowledges a task that raised, which would strand the scan.
+        The outcome is kept while the commit is tried again in this run."""
         if step == "release":
             pipeline.side_effect = ModelHTTPError(503, "model")
         getattr(store, step).side_effect = error
@@ -549,7 +550,6 @@ class TestProcessScan:
             f"Scan {SCAN_ID} was interrupted outside the read; trying again in 30 s"
         )
         if step == "commit":
-            # The outcome is kept while the commit is tried again in this run.
             assert store.commit.call_count == len(tasks.COMMIT_RETRY_PAUSES) + 1
             assert [c.args for c in sleep.call_args_list] == [
                 (pause,) for pause in tasks.COMMIT_RETRY_PAUSES
@@ -652,6 +652,7 @@ def _notify(retries: int = 0) -> None:
 
 class TestNotifyScan:
     def test_a_ready_scan_names_its_merchant(self, store, push):
+        """Once sent, the push claim stays, so a duplicate message sends nothing."""
         store.claim_push.return_value = _finished(receipt=_receipt())
         store.push_token.return_value = "ExponentPushToken[abc]"
 
@@ -669,7 +670,6 @@ class TestNotifyScan:
             "status": "ready",
         }
         store.forget_push_token.assert_not_called()
-        # Sent: the claim stays, so a duplicate message sends nothing.
         store.release_push.assert_not_called()
 
     def test_an_unreadable_scan_names_the_capture_time(self, store, push):
@@ -745,6 +745,7 @@ class TestNotifyScan:
     def test_a_temporary_failure_is_retried_within_the_visibility_timeout(
         self, store, push, retries, countdown, settings
     ):
+        """The push claim is given back first, so the retry can claim it again."""
         store.claim_push.return_value = _finished()
         store.push_token.return_value = "ExponentPushToken[abc]"
         error = PushTemporaryError("503")
@@ -756,7 +757,6 @@ class TestNotifyScan:
         ):
             _notify(retries=retries)
 
-        # Given back first, so the retry can claim it again.
         store.release_push.assert_called_once_with(OWNER, SCAN_ID)
         retry.assert_called_once_with(countdown=countdown, exc=error)
         visibility = settings.CELERY_BROKER_TRANSPORT_OPTIONS["visibility_timeout"]
@@ -929,7 +929,8 @@ class TestWorkerLoop:
     def test_an_interrupted_loop_cancels_the_scan_before_the_error_propagates(
         self, worker_loop
     ):
-        """The soft time limit raises from a signal handler while the loop waits."""
+        """The soft time limit raises from a signal handler while the loop waits:
+        the scan is cancelled and cleaned up, not left to resume later."""
         cleaned_up = []
 
         async def slow_scan():
@@ -950,7 +951,6 @@ class TestWorkerLoop:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, previous)
 
-        # The scan was cancelled and cleaned up, not left to resume later.
         assert cleaned_up == [True]
         assert asyncio.all_tasks(worker_loop.get()) == set()
 
