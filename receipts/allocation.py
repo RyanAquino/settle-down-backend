@@ -734,6 +734,12 @@ def _reading(
     tax added on top, printed with a rate or without, explains the amount due
     as read: points equal to that tax fit both, and nothing printed tells
     them apart, so neither is.
+
+    One entry is one printed line, and a line without a rate beside lines
+    with one is their total, not more tax. So whenever a rate is printed only
+    the lines that print one are the tax (``rated_tax``), and every line added
+    up (``all_tax``) is the tax only when none prints a rate. "before points"
+    is checked against both sums, which can only withhold it.
     """
     complete = _complete_tax_lines(tax_lines)
     includes_tax = _prices_include_tax(
@@ -741,7 +747,7 @@ def _reading(
     )
     rates = sorted({line.rate for line in tax_lines if line.rate})
     rated_tax = sum(line.tax_amount or 0 for line in tax_lines if line.rate is not None)
-    unrated_tax = sum(line.tax_amount or 0 for line in tax_lines)
+    all_tax = sum(line.tax_amount or 0 for line in tax_lines)
     before_points = bool(
         points
         and includes_tax is not False
@@ -764,15 +770,15 @@ def _reading(
             return None if before_points else "added"
     if (
         not any(line.rate is not None for line in tax_lines)
-        and unrated_tax
+        and all_tax
         and subtotal
-        and subtotal + unrated_tax == due
+        and subtotal + all_tax == due
     ):
         return None if before_points else "spread"
     if includes_tax is False and complete is not None and subtotal + rated_tax == due:
         return "spread by rate"
     if before_points and (
-        includes_tax is True or due - subtotal not in (rated_tax, unrated_tax)
+        includes_tax is True or due - subtotal not in (rated_tax, all_tax)
     ):
         return "before points"
     return None
