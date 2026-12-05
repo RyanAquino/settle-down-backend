@@ -41,7 +41,10 @@ lost, so a photo that keeps killing the worker cannot loop forever. After a
 temporary failure the next claim comes ``RETRY_COUNTDOWNS`` seconds later: two
 retries. A message whose own earlier delivery holds the scan (a copy the
 broker put back after the visibility timeout, or a redelivery after its worker
-died) waits for that claim's deadline before it looks again.
+child died or its worker lost the broker connection) waits for that claim's
+deadline before it looks again. A whole worker that is killed puts nothing
+back: its messages, a push it was sending among them, come back only after
+the visibility timeout, by when every claim it held has ended.
 
 Celery acknowledges a task that raised, so a scan store call that fails
 because Redis cannot serve it for now (``_STORE_UNAVAILABLE``: a dropped

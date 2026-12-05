@@ -509,8 +509,9 @@ That task runs from its own `push` queue, which the worker checks before the sca
 It is sent only if the scan still exists, has finished and was not deleted, so a scan the app already picked up gets no push.
 The task claims the scan's push before sending it, for itself and until a deadline (the hard time limit plus a minute, as for a scan), and records the push once Expo has answered for good.
 A duplicate message therefore sends nothing: it finds the push sent, or held by the first delivery, and then looks again at the deadline.
-A claim that nobody ended (the worker died while sending, or could not reach Redis to learn that it held the push or to give it back) delays the push until that deadline, about six minutes, and does not lose it.
-The push can then arrive twice, when the worker that died had already sent it, which the app handles; the app also picks the result up on launch and foreground.
+A claim that nobody ended (a worker child died while sending, or the worker could not reach Redis to learn that it held the push or to give it back) delays the push until that deadline, about six minutes, and does not lose it.
+A whole worker that is killed while sending has its message handed out again only after the broker's visibility timeout, so that push goes out 15 to 17 minutes late (see [Flow 3](#flow-3---background-receipt-scans)).
+Either push can arrive twice, when the worker that died had already sent it, which the app handles; the app also picks the result up on launch and foreground.
 A `DeviceNotRegistered` ticket forgets the token; network errors, `429`, `5xx` and `MessageRateExceeded` are retried up to 3 times (after 30, 120 and 300 seconds), and waiting for a held push uses one of those retries.
 
 ```json
@@ -843,7 +844,8 @@ settledown/
 - **A Redis crash loses the scans in flight:** the app uploads them again the next time it opens, with no push for them, and a scan can be pushed twice when Redis comes back from an older snapshot (see [Flow 3](#flow-3---background-receipt-scans)).
 - **A Redis that refuses writes stops the worker:** the broker is the same Redis unless `CELERY_BROKER_URL` says otherwise, and Celery's Redis transport ends the worker when its read from the queue is refused (after a snapshot Redis could not save, or on a replica).
   The worker has to be restarted (`restart: always` in `docker-compose.yml` does it), and the messages it held come back once the visibility timeout (15 minutes) has passed, so their scans and pushes are late, not lost.
-- **A push can be late or arrive twice:** when a worker dies while sending one, or cannot reach Redis around the send, the push goes out when its claim ends, about six minutes later, and a second time if the first had reached Expo (see [The push notification](#the-push-notification)).
+- **A push can be late or arrive twice:** when a worker child dies while sending one, or the worker cannot reach Redis around the send, the push goes out when its claim ends, about six minutes later; when the whole worker is killed, it goes out when the broker hands the message out again, 15 to 17 minutes later.
+  It arrives a second time if the first had reached Expo (see [The push notification](#the-push-notification)).
 - **Some photos that never became a receipt stay on Cloudinary:** one hosted by an upload that could not store its scan, one whose scan expired unfinished or was lost by Redis, one whose scan was stored before Redis last restarted, and one whose destroy task could not be queued or kept failing (see [Flow 3](#flow-3---background-receipt-scans)).
 - **A background scan upload waits for Cloudinary:** a new scan is answered only once its photo is hosted, a Cloudinary outage makes every new upload a `503`, and a photo over the Cloudinary plan's size limit is a `413`, although it is under `RECEIPT_IMAGE_MAX_BYTES`.
 - **Push receipts are not checked**, since there are no periodic jobs: a push Expo accepted but could not deliver goes unnoticed, and the app still picks the result up on launch and foreground.

@@ -141,7 +141,8 @@ The contract the app is built against is `openapi.json` plus the README's API re
   A message that finds the push held gets `scan_store.PushHeld`, sends nothing and retries at the deadline (one of its three retries), so a copy of the message never sends while the first delivery may.
   A claim ends in three ways only: it is given back (`release_push`, fenced, after a temporary Expo failure, so the retry claims at once), the push is recorded (`commit_push` sets `pushed_ms` once Expo answered for good, after which no message is handed it), or its deadline passes.
   **Never let a task ID or a retry count take a live push claim**: a copy the visibility timeout puts back has the task ID of the delivery it copies, and a copy of a retry has its retry count too, so nothing a message carries tells its own retry from a copy that runs while the first delivery sends.
-  A claim nobody ended therefore delays the push to its deadline, where it used to lose it: a worker that died while sending, a claim whose reply was lost on every try of the run (`tasks._insist` asks again under the same fence, which `_CLAIM_PUSH` answers again), or a claim that could not be given back.
+  A claim nobody ended therefore delays the push to its deadline, where it used to lose it: a worker child that died while sending (its message is requeued at once and finds the push held), a claim whose reply was lost on every try of the run (`tasks._insist` asks again under the same fence, which `_CLAIM_PUSH` answers again), or a claim that could not be given back.
+  A whole worker that is killed while sending puts nothing back (see Celery below), so its notify message comes back only after the visibility timeout, long after the claim ended, and that push is 15 to 17 minutes late.
   Only a message with no retry left that finds the push held gives up, with an error log.
   Such a push can arrive twice (the worker that died had sent it), which the app handles; a missing push is silent, so when in doubt the code sends.
   A push that was sent but could not be recorded does not fail the run: its retry would send the push again for certain.
@@ -156,7 +157,7 @@ The contract the app is built against is `openapi.json` plus the README's API re
   A worker started without `-Q` consumes every declared queue; never start one with `-Q celery`, or pushes are never sent.
 - `task_acks_late` + `task_reject_on_worker_lost` + `task_acks_on_timeout = False` redeliver a killed worker's scan.
   A dead child's message is requeued at once, finds the scan `Held` and claims it when the deadline has passed (361 s after the first claim).
-  A whole worker that is killed puts nothing back: kombu restores its unacknowledged messages (the scans being read, and every ETA retry it held in memory) only once they are older than `visibility_timeout`, on a sweep a running worker makes about every 100 s (`unacked_restore_interval` x `unacked_restore_throttle`), so 900 to 1000 s after their delivery, unless the app's `GET` re-queues the scan at its deadline first.
+  A whole worker that is killed puts nothing back: kombu restores its unacknowledged messages (the scans being read, a push being sent, and every ETA retry it held in memory) only once they are older than `visibility_timeout`, on a sweep a running worker makes about every 100 s (`unacked_restore_interval` x `unacked_restore_throttle`), so 900 to 1000 s after their delivery, unless the app's `GET` re-queues the scan at its deadline first.
   Don't set `task_acks_on_failure_or_timeout`: Celery 5.7 deprecates it with a `CPendingDeprecationWarning`, which fails the suite.
 - **A stopped worker needs longer than the hard time limit.**
   SIGTERM, which `uv run` forwards as the container's PID 1, starts Celery's warm shutdown: it takes no more messages, waits for the scans being read (each ends within `CELERY_TASK_TIME_LIMIT`) and puts the ETA retries it holds back on their queues, which took about 2 s after the last scan when measured.
@@ -276,7 +277,8 @@ The mocked members endpoint returns exactly **Member 1 and Member 2** (`GROUP_ME
   `receipts/tests/test_api.py` backs this with an autouse fixture that fails any test reaching the real catbox upload.
 
 - **Tests marked `redis`** (`test_scan_store.py`, `test_scan_api.py`) use the `redis_db` fixture (`receipts/tests/conftest.py`): a real Redis at `REDIS_TEST_URL` (default `redis://127.0.0.1:6380/15`), flushed before and after each test, also installed as the cache the scan store runs on.
-  **It must be a server of the tests' own, never a spare database on the app's**: the `refusing_writes` fixture makes the whole server refuse writes for a moment (`min-replicas-to-write`, or `REPLICAOF` a master that is not there), which every database on it feels, the app's cache and broker included.
+  **It must be a server of the tests' own, never a spare database on the app's**: the `refusing_writes` fixture (`conftest.REFUSALS`) has the whole server serve reads and refuse writes inside a `with` block, as too few replicas (`NOREPLICAS`, with `min-replicas-to-write`) or as a replica (`READONLY`, with `REPLICAOF` a master that is not there), which every database on it feels, the app's cache and broker included.
+  `MISCONF` needs a Redis started for it, so it is tested with the server's own message.
   A test never calls `config_set` or `REPLICAOF` itself: anything server-wide goes through a fixture like that one, which depends on `redis_db` (so the guard ran) and puts the server back as it found it, never at a fixed value, however its block ends (`test_refusing_writes.py`).
   They skip with the reason when no Redis answers, and fail instead with `REQUIRE_REDIS=1` (CI); the fixture refuses database 0 and every database of a server the app's `REDIS_URL` or broker reaches, comparing servers by their `run_id` rather than URLs by text, so `127.0.0.1` for `localhost` cannot slip past it (`test_redis_guard.py`), and an app server that does not answer (CI) is no match.
   That is all the guard can see, so the server is shared with nothing else, and with no second test run at the same time.
@@ -286,7 +288,7 @@ The mocked members endpoint returns exactly **Member 1 and Member 2** (`GROUP_ME
 - `test_tasks.py` runs the tasks through `.run` with a pushed request and `retry` patched, and the `worker_loop` fixture gives each test its own loop, closed afterwards (an unclosed loop is a `ResourceWarning`, which fails the suite).
 - `test_scan_api.py` runs a scan from upload to pickup on a real Redis and checks the background result equals the synchronous route's body.
   Its `TestPushOnRedis` runs the notify message's deliveries on that Redis: a claim whose reply was lost, a claim that could not be given back, a copy that runs while the first delivery sends, and a worker that died.
-  The `refusing_writes` fixture (`conftest.REFUSALS`) has that Redis serve reads and refuse writes inside a `with` block, as too few replicas (`NOREPLICAS`) or as a replica (`READONLY`); `MISCONF` needs a Redis started for it, so it is tested with the server's own message.
+  Its `TestRefusedWritesOnRedis` runs both tasks while that Redis refuses writes (`refusing_writes`): a scan claim, a commit and a push claim that are refused, then served.
 
 pytest is configured in `pyproject.toml` (`DJANGO_SETTINGS_MODULE=settledown.settings`, `testpaths`, `-m "not live"`, strict markers/config, the `live` and `redis` markers).
 

@@ -34,8 +34,9 @@ and ``delete`` leave ``photo_id`` out for any other.
   message finds it taken. It also takes back a scan whose deadline has passed.
   A message whose own task holds the scan (the same task ID: a copy Celery put
   back after the visibility timeout while the first delivery still waited or
-  ran, or a redelivery after its worker died) finds it ``held`` and looks
-  again at the deadline, so a live claim is never taken. Every claim counts.
+  ran, or a redelivery after its worker child died or its worker lost the
+  broker connection) finds it ``held`` and looks again at the deadline, so a
+  live claim is never taken. Every claim counts.
   A message that finds the scan finished learns its status (and the photo of
   one without a receipt), so it can queue what the run that finished it may
   not have.
