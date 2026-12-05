@@ -21,6 +21,7 @@ from receipts.scan_store import (
     Discarded,
     FinishedScan,
     Held,
+    PushHeld,
     ScanConflictError,
     ScanDeletedError,
     ScanRecord,
@@ -360,37 +361,52 @@ class TestWorkerReplies:
         assert source is scan_store._DELETE
         assert (keys, args) == ([STATE], [60_000])
 
+    @override_settings(CELERY_TASK_TIME_LIMIT=300)
     @pytest.mark.parametrize(
-        ("reply", "finished"),
+        ("reply", "claimed"),
         [
             (
-                [b"ready", CAPTURED_AT.encode(), b"{}", b"7:05 PM"],
+                [1, b"ready", CAPTURED_AT.encode(), b"{}", b"7:05 PM"],
                 FinishedScan("ready", CAPTURED_AT, "{}", "7:05 PM"),
             ),
             (
-                [b"failed", CAPTURED_AT.encode(), None, None],
+                [1, b"failed", CAPTURED_AT.encode(), None, None],
                 FinishedScan("failed", CAPTURED_AT, None),
             ),
+            ([0, 359_001], PushHeld(seconds_left=360)),
+            ([0, 1], PushHeld(seconds_left=1)),
             (None, None),
         ],
     )
-    def test_claim_push(self, scripted, reply, finished):
-        """A scan with no label was uploaded without the phone's time, or before
-        it was kept. No reply means the scan is unknown, deleted or still going,
-        or its push was claimed already."""
+    def test_claim_push(self, scripted, reply, claimed):
+        """The push is held as long as a scan: the hard time limit plus a
+        minute. A scan with no label was uploaded without the phone's time. No
+        reply means there is no push to send: the scan is unknown, deleted or
+        still going, or its push was sent."""
         client = scripted(reply)
 
-        assert scan_store.claim_push(OWNER, SCAN_ID) == finished
+        assert scan_store.claim_push(OWNER, SCAN_ID, fence="fence-1") == claimed
         ((source, keys, args),) = client.calls
         assert source is scan_store._CLAIM_PUSH
+        assert (keys, args) == ([STATE], ["fence-1", 360_000])
+
+    def test_commit_push(self, scripted):
+        client = scripted(None)
+
+        scan_store.commit_push(OWNER, SCAN_ID)
+
+        ((source, keys, args),) = client.calls
+        assert source is scan_store._COMMIT_PUSH
         assert (keys, args) == ([STATE], [])
 
-    def test_release_push(self):
-        client = MagicMock()
-        with patch("receipts.scan_store.get_redis_connection", return_value=client):
-            scan_store.release_push(OWNER, SCAN_ID)
+    def test_release_push(self, scripted):
+        client = scripted(None)
 
-        client.hdel.assert_called_once_with(STATE, "push_claimed_ms")
+        scan_store.release_push(OWNER, SCAN_ID, fence="fence-1")
+
+        ((source, keys, args),) = client.calls
+        assert source is scan_store._RELEASE_PUSH
+        assert (keys, args) == ([STATE], ["fence-1"])
 
 
 class TestPushTokenCommands:
@@ -524,7 +540,7 @@ class TestAcceptOnRedis:
         with pytest.raises(KeyError):
             _confirm_real()
         assert _claim() is None
-        assert scan_store.claim_push(OWNER, SCAN_ID) is None
+        assert _claim_push() is None
 
         accepted = _accept_real()
 
@@ -563,6 +579,10 @@ class TestAcceptOnRedis:
 
 def _claim(task_id="task-1", fence="fence-1"):
     return scan_store.claim(OWNER, SCAN_ID, task_id=task_id, fence=fence)
+
+
+def _claim_push(fence="push-1"):
+    return scan_store.claim_push(OWNER, SCAN_ID, fence=fence)
 
 
 @pytest.mark.redis
@@ -726,7 +746,7 @@ class TestFencingOnRedis:
         )
         with pytest.raises(ScanDeletedError):
             _lookup_real()
-        assert scan_store.claim_push(OWNER, SCAN_ID) is None
+        assert _claim_push() is None
 
     def test_a_release_puts_the_scan_back_for_its_retry(self, redis_db):
         """The retry keeps its task ID and claims the scan again."""
@@ -816,23 +836,91 @@ class TestRequeueOnRedis:
             _confirm_real()
 
 
+FINISHED = FinishedScan("ready", CAPTURED_AT, '{"a": 1}')
+
+
+@pytest.fixture
+def finished_scan(redis_db):
+    """A scan that ended ``ready``, whose push nobody has claimed yet."""
+    _accept_real()
+    _claim()
+    assert scan_store.commit(
+        OWNER, SCAN_ID, fence="fence-1", status="ready", receipt_json='{"a": 1}'
+    )
+    return redis_db
+
+
 @pytest.mark.redis
 class TestPushClaimOnRedis:
-    def test_a_finished_scan_gives_its_push_once(self, redis_db):
-        """A duplicate notify message (a redelivered copy) sends nothing. A push
-        Expo could not take yet is released for its retry."""
-        _accept_real()
-        _claim()
-        scan_store.commit(
-            OWNER, SCAN_ID, fence="fence-1", status="ready", receipt_json='{"a": 1}'
-        )
-        finished = FinishedScan("ready", CAPTURED_AT, '{"a": 1}')
+    @override_settings(CELERY_TASK_TIME_LIMIT=300)
+    def test_a_finished_scan_gives_its_push_to_one_run_at_a_time(self, finished_scan):
+        """A duplicate notify message (a copy the broker put back while the
+        first delivery still sends) is never handed the push while that run
+        may send it: it looks again when the claim ends, the hard time limit
+        plus a minute after it was taken (less the time this test took)."""
+        assert _claim_push() == FINISHED
 
-        assert scan_store.claim_push(OWNER, SCAN_ID) == finished
-        assert scan_store.claim_push(OWNER, SCAN_ID) is None
+        copy = _claim_push(fence="push-2")
 
-        scan_store.release_push(OWNER, SCAN_ID)
-        assert scan_store.claim_push(OWNER, SCAN_ID) == finished
+        assert isinstance(copy, PushHeld)
+        assert 355 <= copy.seconds_left <= 360
+        assert finished_scan.hget(STATE, "push_fence") == b"push-1"
+
+    def test_a_push_claim_whose_reply_was_lost_is_answered_again(self, finished_scan):
+        """The run never learned it holds the push, so it asks again under the
+        same fence, and no other fence gets the push meanwhile."""
+        assert _claim_push() == FINISHED
+
+        assert _claim_push() == FINISHED
+        assert isinstance(_claim_push(fence="push-2"), PushHeld)
+
+    def test_a_push_given_back_can_be_claimed_at_once(self, finished_scan):
+        """Expo could not take it yet, and the message's retry sends it. Only
+        the fence that holds the push gives it back."""
+        _claim_push()
+
+        scan_store.release_push(OWNER, SCAN_ID, fence="push-2")
+        assert isinstance(_claim_push(fence="push-2"), PushHeld)
+
+        scan_store.release_push(OWNER, SCAN_ID, fence="push-1")
+        assert _claim_push(fence="push-2") == FINISHED
+
+    def test_a_push_claim_nobody_ended_lasts_until_its_deadline(self, finished_scan):
+        """Its run died while sending, never learned it held the push, or could
+        not reach Redis to give it back: the next message to look after the
+        deadline sends the push. The run that lost the claim cannot give the
+        new one back."""
+        _claim_push()
+        finished_scan.hset(STATE, "push_deadline_ms", 1)
+
+        assert _claim_push(fence="push-2") == FINISHED
+
+        scan_store.release_push(OWNER, SCAN_ID, fence="push-1")
+        assert isinstance(_claim_push(fence="push-3"), PushHeld)
+
+    def test_a_push_that_was_sent_is_never_handed_out_again(self, finished_scan):
+        """Not to the run that sent it, not to a later message, and not once
+        the claim's deadline has passed."""
+        _claim_push()
+
+        scan_store.commit_push(OWNER, SCAN_ID)
+
+        assert _claim_push() is None
+        assert _claim_push(fence="push-2") is None
+        state = finished_scan.hgetall(STATE)
+        assert b"pushed_ms" in state
+        assert state.keys().isdisjoint({b"push_fence", b"push_deadline_ms"})
+
+    def test_a_push_sent_after_its_claim_was_lost_still_counts(self, finished_scan):
+        """The run outlived its claim and another took the push: once either
+        has sent it, neither message sends it again."""
+        _claim_push()
+        finished_scan.hset(STATE, "push_deadline_ms", 1)
+        assert _claim_push(fence="push-2") == FINISHED
+
+        scan_store.commit_push(OWNER, SCAN_ID)
+
+        assert _claim_push(fence="push-2") is None
 
     def test_the_push_claim_carries_how_the_phone_shows_the_time(self, redis_db):
         """A replay keeps the label the scan was first stored with."""
@@ -843,21 +931,39 @@ class TestPushClaimOnRedis:
             OWNER, SCAN_ID, fence="fence-1", status="failed", receipt_json=None
         )
 
-        assert scan_store.claim_push(OWNER, SCAN_ID) == FinishedScan(
-            "failed", CAPTURED_AT, None, "7:05 PM"
-        )
+        assert _claim_push() == FinishedScan("failed", CAPTURED_AT, None, "7:05 PM")
 
     def test_a_scan_still_going_unknown_or_deleted_gives_no_push(self, redis_db):
-        assert scan_store.claim_push(OWNER, SCAN_ID) is None
-        _accept_real()
-        assert scan_store.claim_push(OWNER, SCAN_ID) is None
-        _claim()
-        assert scan_store.claim_push(OWNER, SCAN_ID) is None
-        scan_store.delete(OWNER, SCAN_ID)
-        assert scan_store.claim_push(OWNER, SCAN_ID) is None
+        """Nor does recording or giving back a push bring such a scan back: an
+        unknown one stays unknown, and a tombstone stays as it is."""
+        assert _claim_push() is None
+        scan_store.commit_push(OWNER, SCAN_ID)
+        scan_store.release_push(OWNER, SCAN_ID, fence="push-1")
+        assert redis_db.keys("scan:*") == []
 
-        scan_store.release_push(OWNER, SCAN_ID)
+        _accept_real()
+        assert _claim_push() is None
+        _claim()
+        assert _claim_push() is None
+        scan_store.commit_push(OWNER, SCAN_ID)
+        assert not redis_db.hexists(STATE, "pushed_ms")
+
+        scan_store.delete(OWNER, SCAN_ID)
+        assert _claim_push() is None
+        scan_store.commit_push(OWNER, SCAN_ID)
+        scan_store.release_push(OWNER, SCAN_ID, fence="push-1")
         assert redis_db.hgetall(STATE).keys() == {b"status", b"deleted_ms"}
+
+    def test_a_scan_deleted_while_its_push_is_sent_keeps_only_its_tombstone(
+        self, finished_scan
+    ):
+        """The phone picked the result up before the push went out."""
+        _claim_push()
+        scan_store.delete(OWNER, SCAN_ID)
+
+        scan_store.commit_push(OWNER, SCAN_ID)
+
+        assert finished_scan.hgetall(STATE).keys() == {b"status", b"deleted_ms"}
 
 
 @pytest.mark.redis

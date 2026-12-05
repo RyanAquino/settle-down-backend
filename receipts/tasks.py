@@ -25,8 +25,16 @@ A scan that ends ``unreadable`` or ``failed`` has its photo destroyed by
 A message that finds its scan already finished queues the push again, and for
 a scan without a receipt the destroy: the run that finished it may have ended
 right after its commit, before it queued them. A push is claimed before it is
-sent, and Cloudinary answers "not found" for a photo already destroyed, so the
-repeats are harmless.
+sent and recorded once it is, and Cloudinary answers "not found" for a photo
+already destroyed, so the repeats are harmless.
+
+A push is claimed for one run at a time, until a deadline, as a scan is. A
+message that finds the push held (a copy the broker put back while the first
+delivery still sends, or a claim nobody ended: its run died, or lost the reply
+to its claim, or could not give it back) looks again at that deadline, then
+sends the push unless it was sent meanwhile. Such a push is late, and can
+arrive twice when the run that died had sent it, which the app handles; it is
+lost only when the message that waits for it has no retry left.
 
 A scan gets at most ``MAX_CLAIMS`` claims, counting the ones a dying worker
 lost, so a photo that keeps killing the worker cannot loop forever. After a
@@ -41,9 +49,10 @@ that would leave the scan stuck until the phone asks about it, with no push.
 The message is retried instead, ``REDIS_RETRY_COUNTDOWN`` seconds later, and
 the next run finds in the scan store what is left to do. A run the soft time
 limit strikes just after the read is retried the same way (``_INTERRUPTED`` is
-what ends a run early outside the read itself). A commit is first tried again within the run,
-``COMMIT_RETRY_PAUSES`` seconds apart, so the outcome is not lost. A
-``ResponseError`` is a bug, and ends the task.
+what ends a run early outside the read itself). A commit and the calls that
+claim, give back and record a push are first tried again within the run,
+``STORE_RETRY_PAUSES`` seconds apart (``_insist``), so the outcome is not lost
+and the push is not late. A ``ResponseError`` is a bug, and ends the task.
 """
 
 import asyncio
@@ -53,7 +62,7 @@ import logging
 import os
 import secrets
 import time
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from datetime import datetime
 from typing import Any, Literal
 
@@ -68,7 +77,7 @@ from receipts.allocation import TranscriptionError
 from receipts.expo_push import PushTemporaryError, send_push
 from receipts.image_hosting import cloudinary_destroy_file, download_receipt_image
 from receipts.notifications import scan_result_message
-from receipts.scan_store import AlreadyFinished, Held
+from receipts.scan_store import AlreadyFinished, Held, PushHeld
 from receipts.services import scan_hosted_receipt
 
 logger = logging.getLogger(__name__)
@@ -88,7 +97,7 @@ No more of them than Celery's default ``max_retries`` (3), which would cut the
 last ones short.
 """
 REDIS_RETRY_COUNTDOWN = 30
-COMMIT_RETRY_PAUSES = (0.5, 2.0)
+STORE_RETRY_PAUSES = (0.5, 2.0)
 _REDIS_UNREACHABLE = (redis.ConnectionError, redis.TimeoutError)
 _INTERRUPTED = (*_REDIS_UNREACHABLE, SoftTimeLimitExceeded)
 
@@ -285,8 +294,19 @@ def _finish(
     the claim gave no ``photo_id`` (an earlier Redis process stored the scan).
     A lost claim leaves the photo alone: the scan was deleted, and its delete
     destroys the photo, or another claim still has to read it.
+
+    When every try of the commit fails, the error ends the run and the message
+    is retried: the retry reads the scan again if no try applied, and queues
+    the push and destroy if one did.
     """
-    if not _commit(owner, scan_id, fence, status, receipt_json):
+    committed = _insist(
+        lambda: scan_store.commit(
+            owner, scan_id, fence=fence, status=status, receipt_json=receipt_json
+        ),
+        "commit",
+        scan_id,
+    )
+    if not committed:
         logger.info(
             "Scan %s was deleted or claimed again; dropping its %s outcome",
             scan_id,
@@ -312,36 +332,27 @@ def _queue_ending(
         destroy_later(photo_id)
 
 
-def _commit(
-    owner: str,
-    scan_id: str,
-    fence: str,
-    status: scan_store.FinishedStatus,
-    receipt_json: str | None,
-) -> bool:
-    """``scan_store.commit``, tried again within the run when its call fails.
+def _insist[T](call: Callable[[], T], doing: str, scan_id: str) -> T:
+    """A scan store call, tried again within the run when Redis cannot be reached.
 
-    The scan store acknowledges the same fence committing again, so a try whose
-    reply was lost still reports the outcome as recorded. When every try fails,
-    the error ends the run and the message is retried: the retry reads the scan
-    again if no try applied, and queues the push and destroy if one did.
+    Only for calls the scan store answers the same when they are repeated: it
+    acknowledges the same fence committing or claiming again, so a try whose
+    reply was lost still learns what it did. When every try fails, the last
+    error is raised.
     """
-    for pause in COMMIT_RETRY_PAUSES:
+    for pause in STORE_RETRY_PAUSES:
         try:
-            return scan_store.commit(
-                owner, scan_id, fence=fence, status=status, receipt_json=receipt_json
-            )
+            return call()
         except _REDIS_UNREACHABLE:
             logger.warning(
-                "Could not commit scan %s; trying again in %.1f s",
+                "Could not %s scan %s; trying again in %.1f s",
+                doing,
                 scan_id,
                 pause,
                 exc_info=True,
             )
             time.sleep(pause)
-    return scan_store.commit(
-        owner, scan_id, fence=fence, status=status, receipt_json=receipt_json
-    )
+    return call()
 
 
 @shared_task(bind=True, name="receipts.notify_scan")
@@ -349,10 +360,12 @@ def notify_scan(self: Task[[str, str], None], owner: str, scan_id: str) -> None:
     """Tell the owner's phone that a scan finished, if it still wants to know.
 
     A scan the phone already picked up was deleted, so it gets no push. A push
-    Expo could not take yet, or a scan store call that failed, is retried.
+    Expo could not take yet, or a scan store call that failed, is retried. A
+    push another run holds is looked at again when that claim ends, which
+    counts as one of the retries.
     """
     try:
-        _send_scan_push(owner, scan_id)
+        held = _send_scan_push(owner, scan_id)
     except (PushTemporaryError, *_REDIS_UNREACHABLE) as error:
         if self.request.retries < len(PUSH_RETRY_COUNTDOWNS):
             logger.warning(
@@ -364,20 +377,47 @@ def notify_scan(self: Task[[str, str], None], owner: str, scan_id: str) -> None:
                 countdown=PUSH_RETRY_COUNTDOWNS[self.request.retries], exc=error
             ) from error
         logger.exception("Gave up sending the push for scan %s", scan_id)
+        return
+    if held is None:
+        return
+    if self.request.retries < len(PUSH_RETRY_COUNTDOWNS):
+        countdown = held.seconds_left + 1
+        logger.info(
+            "The push for scan %s is held by another run; looking again in %d s",
+            scan_id,
+            countdown,
+        )
+        raise self.retry(countdown=countdown)
+    logger.error(
+        "Gave up on the push for scan %s, which another run still holds", scan_id
+    )
 
 
-def _send_scan_push(owner: str, scan_id: str) -> None:
-    """Send the push once: it is claimed first, so a duplicate message sends none.
+def _send_scan_push(owner: str, scan_id: str) -> PushHeld | None:
+    """Send the scan's push, unless it was sent or another run holds it.
 
-    A worker that dies while sending loses that push; the app still picks the
-    result up on launch and foreground.
+    The push is claimed first, under a fence of this run's own, so a copy of
+    the message never sends while this run may: it is answered ``PushHeld``,
+    which is returned for the message to look again when the claim ends. A
+    push Expo cannot take yet is given back, for the retry to claim at once. A
+    push Expo answered for good (sent, or refused) is recorded, and no later
+    message sends it again.
+
+    A push that was sent but could not be recorded is left at that: failing
+    the run would have its retry send it again for certain, where now only
+    another message for the scan, after the claim has ended, would.
     """
     token = scan_store.push_token(owner)
     if token is None:
-        return
-    record = scan_store.claim_push(owner, scan_id)
-    if record is None:
-        return
+        return None
+    fence = secrets.token_hex(16)
+    record = _insist(
+        lambda: scan_store.claim_push(owner, scan_id, fence=fence),
+        "claim the push of",
+        scan_id,
+    )
+    if record is None or isinstance(record, PushHeld):
+        return record
     shop: dict[str, Any] = {}
     if record.receipt_json is not None:
         shop = json.loads(record.receipt_json)
@@ -392,11 +432,29 @@ def _send_scan_push(owner: str, scan_id: str) -> None:
     try:
         delivery = send_push(token, message)
     except PushTemporaryError:
-        scan_store.release_push(owner, scan_id)
+        _insist(
+            lambda: scan_store.release_push(owner, scan_id, fence=fence),
+            "give back the push of",
+            scan_id,
+        )
         raise
+    try:
+        _insist(
+            lambda: scan_store.commit_push(owner, scan_id),
+            "record the push of",
+            scan_id,
+        )
+    except _REDIS_UNREACHABLE:
+        logger.warning(
+            "The push for scan %s was sent but could not be recorded; "
+            "another message for the scan may send it again",
+            scan_id,
+            exc_info=True,
+        )
     if delivery == "device_not_registered":
         logger.info("The push token for scan %s is no longer valid", scan_id)
         scan_store.forget_push_token(owner, token)
+    return None
 
 
 @shared_task(bind=True, name="receipts.destroy_photo")

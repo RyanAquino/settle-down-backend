@@ -4,8 +4,8 @@ Requests go through Django's test ``Client``, so the URL conf, middleware
 (including the one that parses multipart bodies on PUT) and bearer auth run.
 The first tests mock the web side of the scan store (``receipts.scan_jobs``)
 to pin every status code; the ones marked ``redis`` run the routes on a real
-Redis, with the Celery worker's task called in this process and Cloudinary
-mocked at the edge of ``receipts.image_hosting``.
+Redis, with the Celery worker's tasks called in this process, Cloudinary
+mocked at the edge of ``receipts.image_hosting`` and Expo at ``send_push``.
 
 ``STORED_RECEIPT`` is a finished scan's receipt as the worker stores it
 (``OCRReceiptPostOut`` as JSON).
@@ -32,6 +32,7 @@ from pydantic import ValidationError
 from pydantic_ai import UnexpectedModelBehavior
 
 from receipts import scan_store
+from receipts.expo_push import PushTemporaryError
 from receipts.image_hosting import (
     HostedPhoto,
     PhotoRefusedError,
@@ -1064,3 +1065,223 @@ class TestOnRedis:
 
         assert client.delete(PUSH_TOKEN_URL, **_headers()).status_code == 204
         assert redis_db.get(f"push-token:{OWNER}") is None
+
+
+STATE = f"scan:{OWNER}:{SCAN_ID}"
+
+
+@pytest.fixture
+def finished_scan(redis_db):
+    """A scan that ended without a receipt, for an owner with a push token."""
+    scan_store.accept(
+        OWNER,
+        SCAN_ID,
+        digest="digest-1",
+        photo_url=HOSTED.url,
+        photo_id=HOSTED.public_id,
+        captured_at=CAPTURED_AT,
+        captured_label="7:05 PM",
+    )
+    scan_store.claim(OWNER, SCAN_ID, task_id="task-1", fence="fence-1")
+    assert scan_store.commit(
+        OWNER, SCAN_ID, fence="fence-1", status="unreadable", receipt_json=None
+    )
+    scan_store.set_push_token(OWNER, "ExponentPushToken[a]")
+    return redis_db
+
+
+@pytest.fixture
+def expo():
+    """Expo's push API, which takes every push unless a test says otherwise."""
+    with (
+        patch("receipts.tasks.send_push", return_value="sent") as send_push,
+        patch("receipts.tasks.time.sleep"),
+    ):
+        yield send_push
+
+
+def _deliver_push(retries=0):
+    """One delivery of the scan's notify message, as a worker runs it.
+
+    Returns the countdown of the retry it asks for, or None when it is done.
+    Every delivery has the same task ID, as a retry and a copy the broker puts
+    back both do.
+    """
+    with (
+        _delivered(notify_scan, id="push-1", retries=retries),
+        patch.object(notify_scan, "retry", side_effect=Retry()) as retry,
+    ):
+        try:
+            notify_scan.run(OWNER, SCAN_ID)
+        except Retry:
+            return retry.call_args.kwargs["countdown"]
+    return None
+
+
+def _the_push_claim_ends(redis_db):
+    """Let the push claim's deadline pass, as the hard time limit plus a minute does."""
+    assert redis_db.hexists(STATE, "push_deadline_ms")
+    redis_db.hset(STATE, "push_deadline_ms", 1)
+
+
+@pytest.mark.redis
+class TestPushOnRedis:
+    """The push of a finished scan is sent, late if it must be, and once.
+
+    A copy of the notify message has the task ID of the delivery it copies and
+    can run while that delivery sends, so nothing a message carries tells its
+    own retry from a copy: a claim only ever ends by being given back, by the
+    push being recorded, or at its deadline.
+    """
+
+    def test_a_finished_scan_is_pushed_once(self, finished_scan, expo):
+        assert _deliver_push() is None
+
+        expo.assert_called_once()
+        token, message = expo.call_args.args
+        assert token == "ExponentPushToken[a]"
+        assert message.body == (
+            "Your receipt from 7:05 PM needs another photo. Tap to retake it."
+        )
+        assert _deliver_push() is None
+        expo.assert_called_once()
+
+    def test_a_push_claim_whose_reply_was_lost_still_sends_the_push(
+        self, finished_scan, expo
+    ):
+        """Redis applied the claim and its reply never reached the worker (a
+        stall past the socket timeout, or a connection that dropped): the run
+        asks again and sends the push."""
+        claim_push = scan_store.claim_push
+        replies: list[object] = []
+
+        def first_reply_lost(*args, **kwargs):
+            claimed = claim_push(*args, **kwargs)
+            replies.append(claimed)
+            if len(replies) == 1:
+                raise redis.TimeoutError("Timeout reading from socket")
+            return claimed
+
+        with patch(
+            "receipts.tasks.scan_store.claim_push", side_effect=first_reply_lost
+        ):
+            asked = _deliver_push()
+
+        assert asked is None
+        expo.assert_called_once()
+
+    def test_a_push_claimed_by_a_run_that_never_learned_it_is_sent_after_the_deadline(
+        self, finished_scan, expo
+    ):
+        """Redis applied the claim, then could not be reached for the rest of
+        the run. The message's retry is another run: it finds the push held,
+        cannot tell that run from a copy still sending, and looks again when
+        the claim has ended. The push is late, not lost."""
+        claim_push = scan_store.claim_push
+
+        def applied_but_lost(*args, **kwargs):
+            claim_push(*args, **kwargs)
+            raise redis.ConnectionError("reset")
+
+        with patch(
+            "receipts.tasks.scan_store.claim_push", side_effect=applied_but_lost
+        ):
+            assert _deliver_push() == 30
+        expo.assert_not_called()
+
+        held = _deliver_push(retries=1)
+
+        assert held is not None
+        assert 355 <= held <= 361
+        expo.assert_not_called()
+
+        _the_push_claim_ends(finished_scan)
+
+        assert _deliver_push(retries=2) is None
+        expo.assert_called_once()
+
+    def test_a_push_that_could_not_be_given_back_is_sent_after_the_deadline(
+        self, finished_scan, expo
+    ):
+        """Expo could not take the push, and Redis could not be reached to give
+        the claim back for the retry."""
+        expo.side_effect = PushTemporaryError("503")
+
+        with patch(
+            "receipts.tasks.scan_store.release_push",
+            side_effect=redis.ConnectionError("reset"),
+        ):
+            assert _deliver_push() == 30
+
+        expo.side_effect = None
+        held = _deliver_push(retries=1)
+        assert held is not None
+        assert 355 <= held <= 361
+        assert expo.call_count == 1
+
+        _the_push_claim_ends(finished_scan)
+
+        assert _deliver_push(retries=2) is None
+        assert expo.call_count == 2
+
+    def test_a_push_expo_could_not_take_is_sent_by_the_retry(self, finished_scan, expo):
+        """The claim is given back, so the retry does not wait for its deadline."""
+        expo.side_effect = [PushTemporaryError("503"), "sent"]
+
+        assert _deliver_push() == 30
+        assert _deliver_push(retries=1) is None
+
+        assert expo.call_count == 2
+        assert _deliver_push(retries=2) is None
+        assert expo.call_count == 2
+
+    def test_a_copy_of_the_message_never_sends_while_the_first_delivery_does(
+        self, finished_scan, expo
+    ):
+        """The broker put a copy back while the first delivery was sending: the
+        same task ID and the same retry count. It sends nothing, and when it
+        looks again the push is recorded as sent."""
+        copies: list[int | None] = []
+
+        def a_copy_arrives_meanwhile(token, message):
+            copies.append(_deliver_push())
+            return "sent"
+
+        expo.side_effect = a_copy_arrives_meanwhile
+
+        assert _deliver_push() is None
+
+        (held,) = copies
+        assert held is not None
+        assert 355 <= held <= 361
+        expo.assert_called_once()
+        assert _deliver_push(retries=1) is None
+        expo.assert_called_once()
+
+    def test_a_push_whose_worker_died_while_sending_is_sent_after_the_deadline(
+        self, finished_scan, expo
+    ):
+        """The worker claimed the push and was killed. Its message is delivered
+        again, waits for the claim to end, and sends the push: a second time
+        if the dead worker had sent it, which the app handles."""
+        assert scan_store.claim_push(OWNER, SCAN_ID, fence="the-dead-run") is not None
+
+        held = _deliver_push()
+
+        assert held is not None
+        assert 355 <= held <= 361
+        expo.assert_not_called()
+
+        _the_push_claim_ends(finished_scan)
+
+        assert _deliver_push(retries=1) is None
+        expo.assert_called_once()
+
+    def test_a_scan_the_phone_picked_up_gets_no_push(self, finished_scan, expo, client):
+        with patch("receipts.scan_jobs.destroy_later"):
+            assert client.delete(SCAN_URL, **_headers()).status_code == 204
+
+        assert _deliver_push() is None
+
+        expo.assert_not_called()
+        assert finished_scan.hgetall(STATE).keys() == {b"status", b"deleted_ms"}

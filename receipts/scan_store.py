@@ -45,9 +45,15 @@ and ``delete`` leave ``photo_id`` out for any other.
   scan existed, so a late upload of a discarded scan stays refused. It says
   what the scan was, so the caller can destroy the photo of one without a
   receipt.
-- ``claim_push`` hands a finished scan to one push: a duplicate message finds
-  the push claimed and sends nothing. ``release_push`` gives it back for a
-  retry.
+- ``claim_push`` hands a finished scan's push to one run at a time, under a
+  fence and until a deadline, as ``claim`` does the scan: a message that finds
+  the push held looks again at the deadline, so a duplicate never sends while
+  the first run may. A claim nobody ended (its run died, or its last scan
+  store call failed) therefore delays the push, and never loses it. The same
+  fence claiming again is handed the scan again, so a claim whose reply was
+  lost can be tried again. ``commit_push`` records that the push was sent,
+  after which no message is handed it, and ``release_push`` gives a claim back
+  for a retry.
 - ``lookup`` says whether a scan is stuck: ``queued`` with no enqueue for
   ``SCAN_REQUEUE_AFTER``, or ``processing`` past its deadline. ``confirm``
   records a new enqueue after its message was published.
@@ -186,6 +192,11 @@ local function record(key)
   return redis.call('HMGET', key, 'status', 'captured_at', 'result')
 end
 
+local function finished(status)
+  return status == 'ready' or status == 'needs_review'
+    or status == 'unreadable' or status == 'failed'
+end
+
 local function stuck(key, at, requeue_after)
   local f = redis.call('HMGET', key, 'status', 'enqueued_ms', 'deadline_ms')
   if f[1] == 'queued' then
@@ -226,6 +237,7 @@ local function known(key, digest, at, requeue_after)
 end
 """
 """Shared by the scripts below. ``now()`` is Redis's clock in milliseconds,
+``finished`` whether a status is one a scan ends with,
 ``run_id()`` the running Redis process's ID, ``disposable_photo`` a scan's
 photo ID only when that process stored the scan, and ``known`` answers an
 upload under a known ID, or returns nil for a new one."""
@@ -327,17 +339,39 @@ photo_id}`` when the scan is not waiting to be read, with a ``photo_id`` only
 for an ``unreadable`` or ``failed`` scan the running Redis stored."""
 
 _CLAIM_PUSH = _LUA_HELPERS + """
-local status = redis.call('HGET', KEYS[1], 'status')
-if status ~= 'ready' and status ~= 'needs_review' and status ~= 'unreadable'
-    and status ~= 'failed' then
+local key = KEYS[1]
+local fence, hold_ms = ARGV[1], tonumber(ARGV[2])
+local f = redis.call('HMGET', key, 'status', 'pushed_ms', 'push_fence',
+  'push_deadline_ms')
+if f[2] or not finished(f[1]) then
   return false
 end
-if redis.call('HSETNX', KEYS[1], 'push_claimed_ms', now()) == 0 then
-  return false
+local at = now()
+if f[3] ~= fence and f[4] and at < tonumber(f[4]) then
+  return {0, tonumber(f[4]) - at}
 end
-local r = record(KEYS[1])
-r[4] = redis.call('HGET', KEYS[1], 'captured_label')
-return r
+redis.call('HSET', key, 'push_fence', fence, 'push_deadline_ms', at + hold_ms)
+local r = record(key)
+return {1, r[1], r[2], r[3], redis.call('HGET', key, 'captured_label')}
+"""
+"""Returns ``{1, status, captured_at, result, captured_label}`` for a claim,
+also when ``fence`` already holds it, ``{0, ms_left}`` while another fence
+does, and nothing for a scan with no push to send: unknown, deleted, still
+going, or pushed already."""
+
+_COMMIT_PUSH = _LUA_HELPERS + """
+if finished(redis.call('HGET', KEYS[1], 'status')) then
+  redis.call('HSET', KEYS[1], 'pushed_ms', now())
+  redis.call('HDEL', KEYS[1], 'push_fence', 'push_deadline_ms')
+end
+"""
+"""Writes nothing to a scan that is gone or deleted: a tombstone stays as it
+is, and an expired scan is not brought back as a key with no expiry."""
+
+_RELEASE_PUSH = """
+if redis.call('HGET', KEYS[1], 'push_fence') == ARGV[1] then
+  redis.call('HDEL', KEYS[1], 'push_fence', 'push_deadline_ms')
+end
 """
 
 _RELEASE = _LUA_HELPERS + """
@@ -407,6 +441,11 @@ def _push_token_key(owner: str) -> str:
 
 def _run(script: str, keys: Sequence[str], args: Sequence[str | int]) -> object:
     return _connection().register_script(script)(keys=list(keys), args=list(args))
+
+
+def _hold_ms() -> int:
+    """How long a claim lasts: until the run that took it is certainly over."""
+    return (settings.CELERY_TASK_TIME_LIMIT + CLAIM_GRACE_SECONDS) * 1000
 
 
 def _text(value: object) -> str:
@@ -556,9 +595,8 @@ def claim(
     ``AlreadyFinished`` for a scan an earlier run finished, and None when the
     scan is unknown, deleted, or held by another message.
     """
-    hold_ms = (settings.CELERY_TASK_TIME_LIMIT + CLAIM_GRACE_SECONDS) * 1000
     reply = _reply(
-        _run(_CLAIM, (_state_key(owner, scan_id),), (task_id, fence, hold_ms))
+        _run(_CLAIM, (_state_key(owner, scan_id),), (task_id, fence, _hold_ms()))
     )
     if reply[0] != 1:
         status = None if reply[1] is None else _text(reply[1])
@@ -636,16 +674,36 @@ class FinishedScan:
     captured_label: str | None = None
 
 
-def claim_push(owner: str, scan_id: str) -> FinishedScan | None:
-    """The finished scan, once: its push is claimed for the caller to send.
+@dataclass(frozen=True)
+class PushHeld:
+    """Another run holds the scan's push, and its claim has not ended.
 
-    None when the scan is unknown, deleted or still going, or another message
-    claimed its push already, so a duplicate message sends nothing.
+    That run is sending the push, or it ended without saying what came of it:
+    it died, or its last scan store call failed. The claim's deadline settles
+    which. ``seconds_left`` counts the whole seconds until that deadline.
     """
-    reply = _run(_CLAIM_PUSH, (_state_key(owner, scan_id),), ())
+
+    seconds_left: int
+
+
+def claim_push(
+    owner: str, scan_id: str, *, fence: str
+) -> FinishedScan | PushHeld | None:
+    """Take a finished scan's push for the caller to send, under ``fence``.
+
+    ``PushHeld`` while another run's claim lasts (look again after it), and
+    None when there is no push to send: the scan is unknown, deleted or still
+    going, or its push was sent. The same fence is handed the scan again, so a
+    caller that lost the reply can ask again. A claim lasts as long as a scan's
+    (see ``claim``), so it has ended by itself once its run cannot be sending.
+    """
+    reply = _run(_CLAIM_PUSH, (_state_key(owner, scan_id),), (fence, _hold_ms()))
     if reply is None:
         return None
-    status, captured_at, result, label = _reply(reply)
+    claimed, *rest = _reply(reply)
+    if claimed != 1:
+        return PushHeld(seconds_left=math.ceil(cast(int, rest[0]) / 1000))
+    status, captured_at, result, label = rest
     record = _record(status, captured_at, result)
     return FinishedScan(
         status=cast(FinishedStatus, record.status),
@@ -655,9 +713,18 @@ def claim_push(owner: str, scan_id: str) -> FinishedScan | None:
     )
 
 
-def release_push(owner: str, scan_id: str) -> None:
-    """Give a claimed push back, so the message's retry can claim it again."""
-    _connection().hdel(_state_key(owner, scan_id), "push_claimed_ms")
+def commit_push(owner: str, scan_id: str) -> None:
+    """Record that the scan's push was sent, so no message is handed it again.
+
+    It needs no fence: a push that was sent stays sent, whoever holds the
+    claim by now.
+    """
+    _run(_COMMIT_PUSH, (_state_key(owner, scan_id),), ())
+
+
+def release_push(owner: str, scan_id: str, *, fence: str) -> None:
+    """Give the push claimed under ``fence`` back, so a retry can claim it at once."""
+    _run(_RELEASE_PUSH, (_state_key(owner, scan_id),), (fence,))
 
 
 def set_push_token(owner: str, token: str) -> None:

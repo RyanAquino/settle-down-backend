@@ -118,8 +118,8 @@ The contract the app is built against is `openapi.json` plus the README's API re
   A message with the live claim's own task ID (a copy the visibility timeout put back while the first delivery still waited for a worker child, a redelivery after its child died, or one after its worker lost the broker connection) gets `scan_store.Held` and retries at the deadline, so a live claim is never taken.
 - **A failed scan store call never ends a task.** Celery acknowledges a task that raised, which would leave the scan stuck until the phone asks, with no push.
   `process_scan` retries its message on a dropped connection or a timeout (`redis.ConnectionError`, `redis.TimeoutError`) or the soft limit outside the read (`tasks.REDIS_RETRY_COUNTDOWN`), and `notify_scan` retries them like a temporary push failure; a `ResponseError` is a bug and still ends the task.
-  A commit is first tried again within the run (`tasks.COMMIT_RETRY_PAUSES`), and `_COMMIT` stores `committed_fence` and acknowledges the same fence again, so a lost reply still queues the push.
-  A run can still end after its commit applied (every try's reply lost, or the soft limit right after it), so a message whose `claim` finds the scan finished gets `scan_store.AlreadyFinished` and queues the push again, and for `unreadable` or `failed` the destroy (`tasks._queue_ending`); the push claim and Cloudinary's "not found" make the repeats harmless.
+  A commit is first tried again within the run (`tasks._insist`, `tasks.STORE_RETRY_PAUSES` apart), and `_COMMIT` stores `committed_fence` and acknowledges the same fence again, so a lost reply still queues the push.
+  A run can still end after its commit applied (every try's reply lost, or the soft limit right after it), so a message whose `claim` finds the scan finished gets `scan_store.AlreadyFinished` and queues the push again, and for `unreadable` or `failed` the destroy (`tasks._queue_ending`); a push already sent is recorded and Cloudinary answers "not found", so the repeats are harmless.
 - **At most 3 claims** (`tasks.MAX_CLAIMS`), counting the ones killed workers lost; a temporary failure (`tasks.classify`) releases the scan and retries after 15 s, then 60 s.
   `unreadable` is a model run with no usable transcription (`UnexpectedModelBehavior`); anything unexpected, or a non-retryable provider 4xx, is `failed` at once.
 - **A photo that never becomes a receipt is destroyed** by `tasks.destroy_photo` (`receipts.destroy_photo`, on the default `celery` queue): `cloudinary.uploader.destroy` with the credentials per call and `invalidate=True`; any Cloudinary error is retried 3 times (`tasks.DESTROY_RETRY_COUNTDOWNS`), then logged.
@@ -133,8 +133,14 @@ The contract the app is built against is `openapi.json` plus the README's API re
 - **No periodic jobs.** `GET` and an upload replay re-queue a stuck scan (`queued` with no enqueue for `SCAN_REQUEUE_AFTER`, or `processing` past its deadline).
 - **Stored results outlive deploys.** A finished scan's receipt is stored as `OCRReceiptPostOut` JSON for `SCAN_RESULT_TTL` and validated again on every `GET` and replay (`api._scan_out`).
   A backward-incompatible `OCRReceiptPostOut` change (a new required field, a renamed or retyped one) turns every result stored before it into a `failed` scan, which the app uploads again under a new scan ID; deploy the worker before the web service, so new results already carry the change.
-- **The push** is its own task (`notify_scan`), so a push retry never reruns OCR; right before sending, `scan_store.claim_push` checks the scan still exists, finished and was not deleted, and claims its push (`HSETNX push_claimed_ms`), so a duplicate message sends nothing.
-  A temporary failure gives the claim back (`release_push`) for the retry; a worker that dies while sending loses that push.
+- **The push** is its own task (`notify_scan`), so a push retry never reruns OCR; right before sending, `scan_store.claim_push` checks the scan still exists, finished, was not deleted and was not pushed yet, and claims its push for this run: a fence of the run's own (`push_fence`) and a deadline (`push_deadline_ms`, as long as a scan's claim: the hard limit + 60 s).
+  A message that finds the push held gets `scan_store.PushHeld`, sends nothing and retries at the deadline (one of its three retries), so a copy of the message never sends while the first delivery may.
+  A claim ends in three ways only: it is given back (`release_push`, fenced, after a temporary Expo failure, so the retry claims at once), the push is recorded (`commit_push` sets `pushed_ms` once Expo answered for good, after which no message is handed it), or its deadline passes.
+  **Never let a task ID or a retry count take a live push claim**: a copy the visibility timeout puts back has the task ID of the delivery it copies, and a copy of a retry has its retry count too, so nothing a message carries tells its own retry from a copy that runs while the first delivery sends.
+  A claim nobody ended therefore delays the push to its deadline, where it used to lose it: a worker that died while sending, a claim whose reply was lost on every try of the run (`tasks._insist` asks again under the same fence, which `_CLAIM_PUSH` answers again), or a claim that could not be given back.
+  Only a message with no retry left that finds the push held gives up, with an error log.
+  Such a push can arrive twice (the worker that died had sent it), which the app handles; a missing push is silent, so when in doubt the code sends.
+  A push that was sent but could not be recorded does not fail the run: its retry would send the push again for certain.
   The copy is pure (`notifications.py`), uses the curly apostrophe (allowed in ruff's `allowed-confusables`), and tests pin every string.
   Its time is the `captured_label` the phone uploaded (its own 12- or 24-hour clock), kept in the scan hash beside `captured_at` and returned by `claim_push`; a scan without one falls back to HH:MM of `captured_at`.
 
@@ -272,6 +278,7 @@ The mocked members endpoint returns exactly **Member 1 and Member 2** (`GROUP_ME
   It also fails any receipts test that reaches the real Cloudinary API (`cloudinary.uploader._http.request`): the settings read `.env`, so real credentials are loaded in tests.
 - `test_tasks.py` runs the tasks through `.run` with a pushed request and `retry` patched, and the `worker_loop` fixture gives each test its own loop, closed afterwards (an unclosed loop is a `ResourceWarning`, which fails the suite).
 - `test_scan_api.py` runs a scan from upload to pickup on a real Redis and checks the background result equals the synchronous route's body.
+  Its `TestPushOnRedis` runs the notify message's deliveries on that Redis: a claim whose reply was lost, a claim that could not be given back, a copy that runs while the first delivery sends, and a worker that died.
 
 pytest is configured in `pyproject.toml` (`DJANGO_SETTINGS_MODULE=settledown.settings`, `testpaths`, `-m "not live"`, strict markers/config, the `live` and `redis` markers).
 

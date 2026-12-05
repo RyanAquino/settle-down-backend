@@ -30,7 +30,7 @@ from receipts import tasks
 from receipts.allocation import TranscriptionError
 from receipts.expo_push import PushTemporaryError
 from receipts.image_hosting import PhotoGoneError, download_receipt_image
-from receipts.scan_store import AlreadyFinished, Claim, FinishedScan, Held
+from receipts.scan_store import AlreadyFinished, Claim, FinishedScan, Held, PushHeld
 from receipts.schemas import OCRReceiptPostOut
 from receipts.tasks import (
     DESTROY_RETRY_COUNTDOWNS,
@@ -550,9 +550,9 @@ class TestProcessScan:
             f"Scan {SCAN_ID} was interrupted outside the read; trying again in 30 s"
         )
         if step == "commit":
-            assert store.commit.call_count == len(tasks.COMMIT_RETRY_PAUSES) + 1
+            assert store.commit.call_count == len(tasks.STORE_RETRY_PAUSES) + 1
             assert [c.args for c in sleep.call_args_list] == [
-                (pause,) for pause in tasks.COMMIT_RETRY_PAUSES
+                (pause,) for pause in tasks.STORE_RETRY_PAUSES
             ]
             pipeline.assert_awaited_once()
 
@@ -566,7 +566,7 @@ class TestProcessScan:
 
         first, second = store.commit.call_args_list
         assert first == second
-        sleep.assert_called_once_with(tasks.COMMIT_RETRY_PAUSES[0])
+        sleep.assert_called_once_with(tasks.STORE_RETRY_PAUSES[0])
         notify.assert_called_once_with(OWNER, SCAN_ID)
 
     def test_the_soft_time_limit_outside_the_read_retries_the_message(
@@ -650,18 +650,36 @@ def _notify(retries: int = 0) -> None:
         notify_scan.run(OWNER, SCAN_ID)
 
 
+TOKEN = "ExponentPushToken[abc]"
+
+
+@pytest.fixture
+def notified(store):
+    """The scan store for a push: the owner has a token, and the push is free."""
+    store.push_token.return_value = TOKEN
+    store.claim_push.return_value = _finished()
+    return store
+
+
+def _push_fence(store):
+    return store.claim_push.call_args.kwargs["fence"]
+
+
 class TestNotifyScan:
-    def test_a_ready_scan_names_its_merchant(self, store, push):
-        """Once sent, the push claim stays, so a duplicate message sends nothing."""
-        store.claim_push.return_value = _finished(receipt=_receipt())
-        store.push_token.return_value = "ExponentPushToken[abc]"
+    def test_a_ready_scan_names_its_merchant(self, notified, push):
+        """The push is claimed under a fence of the run's own, and recorded once
+        Expo took it, so no later message sends it again."""
+        notified.claim_push.return_value = _finished(receipt=_receipt())
 
         _notify()
 
-        store.push_token.assert_called_once_with(OWNER)
-        store.claim_push.assert_called_once_with(OWNER, SCAN_ID)
+        notified.push_token.assert_called_once_with(OWNER)
+        notified.claim_push.assert_called_once_with(
+            OWNER, SCAN_ID, fence=_push_fence(notified)
+        )
+        assert len(_push_fence(notified)) == 32
         token, message = push.call_args.args
-        assert token == "ExponentPushToken[abc]"
+        assert token == TOKEN
         assert message.title == "Receipt ready"
         assert message.body == "Your Sample Mart receipt is ready to split."
         assert message.data == {
@@ -669,12 +687,21 @@ class TestNotifyScan:
             "scanId": SCAN_ID,
             "status": "ready",
         }
-        store.forget_push_token.assert_not_called()
-        store.release_push.assert_not_called()
+        notified.commit_push.assert_called_once_with(OWNER, SCAN_ID)
+        notified.forget_push_token.assert_not_called()
+        notified.release_push.assert_not_called()
 
-    def test_an_unreadable_scan_names_the_capture_time(self, store, push):
-        store.claim_push.return_value = _finished("unreadable")
-        store.push_token.return_value = "ExponentPushToken[abc]"
+    def test_each_run_claims_under_its_own_fence(self, notified, push):
+        """A copy of the message is another run, so it never passes for the
+        one that holds the push."""
+        _notify()
+        _notify()
+
+        first, second = (c.kwargs["fence"] for c in notified.claim_push.call_args_list)
+        assert first != second
+
+    def test_an_unreadable_scan_names_the_capture_time(self, notified, push):
+        notified.claim_push.return_value = _finished("unreadable")
 
         _notify()
 
@@ -683,14 +710,13 @@ class TestNotifyScan:
             "Your receipt from 19:05 needs another photo. Tap to retake it."
         )
 
-    def test_the_push_shows_the_time_as_the_phone_does(self, store, push):
-        store.claim_push.return_value = FinishedScan(
+    def test_the_push_shows_the_time_as_the_phone_does(self, notified, push):
+        notified.claim_push.return_value = FinishedScan(
             status="failed",
             captured_at=CAPTURED_AT,
             receipt_json=None,
             captured_label="7:05 PM",
         )
-        store.push_token.return_value = "ExponentPushToken[abc]"
 
         _notify()
 
@@ -701,16 +727,62 @@ class TestNotifyScan:
         )
 
     def test_a_scan_that_is_gone_unfinished_or_already_pushed_gets_no_push(
-        self, store, push
+        self, notified, push
     ):
-        """The phone picked it up (deleted), it expired, or a duplicate message
-        (a redelivered copy) claimed its push first."""
-        store.push_token.return_value = "ExponentPushToken[abc]"
-        store.claim_push.return_value = None
+        """The phone picked it up (deleted), it expired, or another message
+        sent its push already."""
+        notified.claim_push.return_value = None
 
-        _notify()
+        with patch.object(notify_scan, "retry") as retry:
+            _notify()
 
         push.assert_not_called()
+        retry.assert_not_called()
+        notified.commit_push.assert_not_called()
+
+    def test_a_push_another_run_holds_is_looked_at_again_at_its_deadline(
+        self, notified, push, caplog
+    ):
+        """A copy of the message the broker put back while the first delivery
+        still sends, or a claim nobody ended (its run died, lost the reply or
+        could not give it back): this message sends nothing now, and looks
+        again once that claim has ended."""
+        notified.claim_push.return_value = PushHeld(seconds_left=42)
+
+        with (
+            patch.object(notify_scan, "retry", side_effect=Retry()) as retry,
+            caplog.at_level(logging.INFO, logger="receipts.tasks"),
+            pytest.raises(Retry),
+        ):
+            _notify()
+
+        retry.assert_called_once_with(countdown=43)
+        push.assert_not_called()
+        notified.commit_push.assert_not_called()
+        notified.release_push.assert_not_called()
+        (record,) = caplog.records
+        assert record.getMessage() == (
+            f"The push for scan {SCAN_ID} is held by another run; "
+            "looking again in 43 s"
+        )
+
+    def test_a_held_push_is_given_up_once_the_retries_are_spent(
+        self, notified, push, caplog
+    ):
+        notified.claim_push.return_value = PushHeld(seconds_left=42)
+
+        with (
+            patch.object(notify_scan, "retry") as retry,
+            caplog.at_level(logging.ERROR, logger="receipts.tasks"),
+        ):
+            _notify(retries=len(PUSH_RETRY_COUNTDOWNS))
+
+        retry.assert_not_called()
+        push.assert_not_called()
+        (record,) = caplog.records
+        assert record.getMessage() == (
+            f"Gave up on the push for scan {SCAN_ID}, which another run still holds"
+        )
 
     def test_an_owner_without_a_token_gets_no_push(self, store, push):
         store.push_token.return_value = None
@@ -720,34 +792,32 @@ class TestNotifyScan:
         store.claim_push.assert_not_called()
         push.assert_not_called()
 
-    def test_a_token_expo_no_longer_knows_is_forgotten(self, store, push):
-        store.claim_push.return_value = _finished()
-        store.push_token.return_value = "ExponentPushToken[abc]"
+    def test_a_token_expo_no_longer_knows_is_forgotten(self, notified, push):
+        """Expo answered for good, so the push is over all the same."""
         push.return_value = "device_not_registered"
 
         _notify()
 
-        store.forget_push_token.assert_called_once_with(OWNER, "ExponentPushToken[abc]")
+        notified.commit_push.assert_called_once_with(OWNER, SCAN_ID)
+        notified.forget_push_token.assert_called_once_with(OWNER, TOKEN)
 
-    def test_a_rejected_push_is_not_retried(self, store, push):
-        store.claim_push.return_value = _finished()
-        store.push_token.return_value = "ExponentPushToken[abc]"
+    def test_a_rejected_push_is_not_retried(self, notified, push):
         push.return_value = "rejected"
 
         with patch.object(notify_scan, "retry") as retry:
             _notify()
 
         retry.assert_not_called()
-        store.forget_push_token.assert_not_called()
-        store.release_push.assert_not_called()
+        notified.commit_push.assert_called_once_with(OWNER, SCAN_ID)
+        notified.forget_push_token.assert_not_called()
+        notified.release_push.assert_not_called()
 
     @pytest.mark.parametrize(("retries", "countdown"), [(0, 30), (1, 120), (2, 300)])
     def test_a_temporary_failure_is_retried_within_the_visibility_timeout(
-        self, store, push, retries, countdown, settings
+        self, notified, push, retries, countdown, settings
     ):
-        """The push claim is given back first, so the retry can claim it again."""
-        store.claim_push.return_value = _finished()
-        store.push_token.return_value = "ExponentPushToken[abc]"
+        """The push is given back first, under the fence that claimed it, so
+        the retry can claim it at once."""
         error = PushTemporaryError("503")
         push.side_effect = error
 
@@ -757,7 +827,10 @@ class TestNotifyScan:
         ):
             _notify(retries=retries)
 
-        store.release_push.assert_called_once_with(OWNER, SCAN_ID)
+        notified.release_push.assert_called_once_with(
+            OWNER, SCAN_ID, fence=_push_fence(notified)
+        )
+        notified.commit_push.assert_not_called()
         retry.assert_called_once_with(countdown=countdown, exc=error)
         visibility = settings.CELERY_BROKER_TRANSPORT_OPTIONS["visibility_timeout"]
         assert countdown < visibility
@@ -767,19 +840,112 @@ class TestNotifyScan:
     )
     @pytest.mark.parametrize("step", ["push_token", "claim_push"])
     def test_a_redis_call_that_fails_is_retried_like_a_temporary_failure(
-        self, store, push, step, error
+        self, notified, push, step, error
     ):
-        store.push_token.return_value = "ExponentPushToken[abc]"
-        getattr(store, step).side_effect = error
+        """The claim is first tried again within the run, under the same fence."""
+        getattr(notified, step).side_effect = error
 
         with (
             patch.object(notify_scan, "retry", side_effect=Retry()) as retry,
+            patch("receipts.tasks.time.sleep") as sleep,
             pytest.raises(Retry),
         ):
             _notify(retries=1)
 
         retry.assert_called_once_with(countdown=120, exc=error)
         push.assert_not_called()
+        if step == "claim_push":
+            first, *others = notified.claim_push.call_args_list
+            assert others == [first] * len(tasks.STORE_RETRY_PAUSES)
+            assert [c.args for c in sleep.call_args_list] == [
+                (pause,) for pause in tasks.STORE_RETRY_PAUSES
+            ]
+
+    def test_a_push_claim_whose_reply_was_lost_is_asked_for_again(
+        self, notified, push, caplog
+    ):
+        """Redis applied the claim and the reply never came: the run asks again
+        under the same fence, is handed the scan, and sends the push, where a
+        new fence would find the push held."""
+        notified.claim_push.side_effect = [redis.TimeoutError("slow"), _finished()]
+
+        with (
+            patch.object(notify_scan, "retry") as retry,
+            patch("receipts.tasks.time.sleep") as sleep,
+            caplog.at_level(logging.WARNING, logger="receipts.tasks"),
+        ):
+            _notify()
+
+        first, second = notified.claim_push.call_args_list
+        assert first == second
+        sleep.assert_called_once_with(tasks.STORE_RETRY_PAUSES[0])
+        push.assert_called_once()
+        notified.commit_push.assert_called_once_with(OWNER, SCAN_ID)
+        retry.assert_not_called()
+        (record,) = caplog.records
+        assert record.getMessage() == (
+            f"Could not claim the push of scan {SCAN_ID}; trying again in 0.5 s"
+        )
+
+    def test_a_push_that_cannot_be_given_back_is_still_retried(self, notified, push):
+        """Expo could not take the push and Redis cannot be reached to give it
+        back, however often the run tries: the message is retried all the
+        same, and its retry finds the push held until the claim ends."""
+        push.side_effect = PushTemporaryError("503")
+        error = redis.ConnectionError("reset")
+        notified.release_push.side_effect = error
+
+        with (
+            patch.object(notify_scan, "retry", side_effect=Retry()) as retry,
+            patch("receipts.tasks.time.sleep"),
+            pytest.raises(Retry),
+        ):
+            _notify()
+
+        assert notified.release_push.call_count == len(tasks.STORE_RETRY_PAUSES) + 1
+        retry.assert_called_once_with(countdown=30, exc=error)
+
+    def test_a_push_given_back_on_a_later_try_is_retried_for_expo(self, notified, push):
+        error = PushTemporaryError("503")
+        push.side_effect = error
+        notified.release_push.side_effect = [redis.TimeoutError("slow"), None]
+
+        with (
+            patch.object(notify_scan, "retry", side_effect=Retry()) as retry,
+            patch("receipts.tasks.time.sleep"),
+            pytest.raises(Retry),
+        ):
+            _notify()
+
+        first, second = notified.release_push.call_args_list
+        assert first == second
+        retry.assert_called_once_with(countdown=30, exc=error)
+
+    @pytest.mark.parametrize("delivery", ["sent", "device_not_registered"])
+    def test_a_push_that_was_sent_but_not_recorded_is_not_sent_again(
+        self, notified, push, delivery, caplog
+    ):
+        """Redis cannot be reached to record it: failing the run would have its
+        retry send the push a second time for certain, so the run ends, and
+        what a ticket still asks for (forgetting a dead token) is done."""
+        push.return_value = delivery
+        notified.commit_push.side_effect = redis.ConnectionError("reset")
+
+        with (
+            patch.object(notify_scan, "retry") as retry,
+            patch("receipts.tasks.time.sleep"),
+            caplog.at_level(logging.WARNING, logger="receipts.tasks"),
+        ):
+            _notify()
+
+        retry.assert_not_called()
+        push.assert_called_once()
+        assert notified.commit_push.call_count == len(tasks.STORE_RETRY_PAUSES) + 1
+        assert caplog.records[-1].getMessage() == (
+            f"The push for scan {SCAN_ID} was sent but could not be recorded; "
+            "another message for the scan may send it again"
+        )
+        assert notified.forget_push_token.called is (delivery != "sent")
 
     def test_celerys_own_retry_cap_lets_every_countdown_run(self):
         """The task stops retrying itself after its countdowns, and Celery's
@@ -788,9 +954,7 @@ class TestNotifyScan:
         assert Task.max_retries is not None
         assert len(PUSH_RETRY_COUNTDOWNS) <= Task.max_retries
 
-    def test_gives_up_after_three_retries(self, store, push, caplog):
-        store.claim_push.return_value = _finished()
-        store.push_token.return_value = "ExponentPushToken[abc]"
+    def test_gives_up_after_three_retries(self, notified, push, caplog):
         push.side_effect = PushTemporaryError("503")
 
         with (

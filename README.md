@@ -507,8 +507,11 @@ Forget the installation's push token: `204`, or `503` with `Retry-After`.
 When a scan finishes, a separate task posts one message to `https://exp.host/--/api/v2/push/send`, with `Authorization: Bearer <EXPO_ACCESS_TOKEN>` when that is set.
 That task runs from its own `push` queue, which the worker checks before the scans, so a push never waits behind the scans queued before it.
 It is sent only if the scan still exists, has finished and was not deleted, so a scan the app already picked up gets no push.
-The task claims the scan's push before sending it, so a duplicate message sends nothing; a worker that dies while sending loses that push, and the app still picks the result up on launch and foreground.
-A `DeviceNotRegistered` ticket forgets the token; network errors, `429`, `5xx` and `MessageRateExceeded` are retried up to 3 times (after 30, 120 and 300 seconds).
+The task claims the scan's push before sending it, for itself and until a deadline (the hard time limit plus a minute, as for a scan), and records the push once Expo has answered for good.
+A duplicate message therefore sends nothing: it finds the push sent, or held by the first delivery, and then looks again at the deadline.
+A claim that nobody ended (the worker died while sending, or could not reach Redis to learn that it held the push or to give it back) delays the push until that deadline, about six minutes, and does not lose it.
+The push can then arrive twice, when the worker that died had already sent it, which the app handles; the app also picks the result up on launch and foreground.
+A `DeviceNotRegistered` ticket forgets the token; network errors, `429`, `5xx` and `MessageRateExceeded` are retried up to 3 times (after 30, 120 and 300 seconds), and waiting for a held push uses one of those retries.
 
 ```json
 [
@@ -770,7 +773,7 @@ Production runs on Railway, from the one image this repository builds:
 - **Optional:** `EXPO_ACCESS_TOKEN`, when Expo push security is enabled.
 
 The broker's visibility timeout (900 s) sits above the hard time limit (300 s) plus the longest retry countdown, so a message normally comes back that way only when its worker was killed without the time to stop.
-It can still come back while its first delivery waits unacknowledged for a free worker child, for example when many retries fall due at once; the copy then finds the scan held by that delivery and looks again at the claim's deadline, and a push is claimed before it is sent, so neither runs twice.
+It can still come back while its first delivery waits unacknowledged for a free worker child, for example when many retries fall due at once; the copy then finds the scan held by that delivery and looks again at the claim's deadline, and a push is claimed the same way before it is sent, so neither runs twice.
 
 ## Project Structure
 
@@ -834,6 +837,7 @@ settledown/
 - **A receipt image is required for a transaction** (the URL field is optional, but the OCR flow always provides it).
 - **LLM errors raise `ModelRetry`;** a failed translation is logged and the model translates the text itself, so a blocked translator never fails a scan.
 - **A Redis crash loses the scans in flight:** the app uploads them again the next time it opens, with no push for them, and a scan can be pushed twice when Redis comes back from an older snapshot (see [Flow 3](#flow-3---background-receipt-scans)).
+- **A push can be late or arrive twice:** when a worker dies while sending one, or cannot reach Redis around the send, the push goes out when its claim ends, about six minutes later, and a second time if the first had reached Expo (see [The push notification](#the-push-notification)).
 - **Some photos that never became a receipt stay on Cloudinary:** one hosted by an upload that could not store its scan, one whose scan expired unfinished or was lost by Redis, one whose scan was stored before Redis last restarted, and one whose destroy task could not be queued or kept failing (see [Flow 3](#flow-3---background-receipt-scans)).
 - **A background scan upload waits for Cloudinary:** a new scan is answered only once its photo is hosted, a Cloudinary outage makes every new upload a `503`, and a photo over the Cloudinary plan's size limit is a `413`, although it is under `RECEIPT_IMAGE_MAX_BYTES`.
 - **Push receipts are not checked**, since there are no periodic jobs: a push Expo accepted but could not deliver goes unnoticed, and the app still picks the result up on launch and foreground.
