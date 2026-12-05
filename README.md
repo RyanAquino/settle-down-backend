@@ -145,10 +145,11 @@ A graceful restart keeps every scan and push token when Redis can save its snaps
 A crash loses what changed since the last snapshot, and a restart without a volume loses everything:
 
 - A scan in flight is gone, and its status check is a `404`.
-  The app keeps the photo until it has picked up the result, so it uploads the photo again under a new scan ID the next time it opens; the lost scan gets no push.
-- A scan can be read again and pushed twice when Redis comes back from a snapshot taken before it finished, which the app handles.
+  The app keeps the photo until it has picked up the result, so it uploads the photo again under a new scan ID at its next status check, which it makes while it is open; the lost scan gets no push.
+- A scan can be read again and pushed twice when Redis comes back from a snapshot taken before it finished, which the app handles (see [The push notification](#the-push-notification)).
   Its photo is kept whatever the second read finds, since the app may already have filed the receipt with it.
-- A lost push token comes back when the app next launches and registers it again.
+- A lost push token comes back when the app next launches and registers it again; until then its scans finish without a push, and the app picks them up when it is opened.
+  A registration the backend could not take is another matter: the app tries that again by itself (see [`PUT /api/v1/receipts/push-token`](#put-apiv1receiptspush-token)).
 
 ## Tech Stack
 
@@ -210,8 +211,8 @@ All variables are optional and default to an empty value unless noted otherwise.
 | `SETTLE_UP_API_DOMAIN` | No | Host of Settle Up's Firebase Realtime Database (e.g. `settle-up-live.firebaseio.com`) | _(empty)_ |
 | `SETTLE_UP_USER` | No | Username for Settle Up API authentication | _(empty)_ |
 | `SETTLE_UP_PASSWORD` | No | Password for Settle Up API authentication | _(empty)_ |
-| `UPSTREAM_HTTP_TIMEOUT` | No | Seconds any single upstream HTTP call (Firebase, Settle Up, image hosts) may take | `30` |
-| `RECEIPT_IMAGE_MAX_BYTES` | No | Largest receipt photo the scan reads, in bytes; a larger one is refused with `413` | `20971520` (20 MiB) |
+| `UPSTREAM_HTTP_TIMEOUT` | No | Seconds any single upstream HTTP call (Firebase, Settle Up, image hosts) may take; the app's own time limits are sized from the default (see below) | `30` |
+| `RECEIPT_IMAGE_MAX_BYTES` | No | Largest receipt photo the scan reads, in bytes; a larger one is refused with `413`. The Cloudinary plan has a limit of its own (see below) | `20971520` (20 MiB) |
 | `REDIS_URL` | No | Connection string for the Redis cache backend (django_redis), which also holds the background scans | `redis://localhost:6379/1` |
 | `CELERY_BROKER_URL` | No | Broker of the background scan worker; set it when `REDIS_URL` is not a `redis://` or `rediss://` URL | `REDIS_URL` with database `2` |
 | `SCAN_RESULT_TTL` | No | Seconds a finished scan's result, and a deleted scan's tombstone, are kept | `604800` (7 days) |
@@ -219,6 +220,23 @@ All variables are optional and default to an empty value unless noted otherwise.
 | `EXPO_ACCESS_TOKEN` | No | Sent as a bearer token to Expo's push API, when Expo push security is enabled | _(unset)_ |
 | `APP_AUTH` | No | Bearer token clients must send; when unset, every request is rejected | _(empty)_ |
 | `DJANGO_SECRET_KEY` | Yes, in production | Django `SECRET_KEY`; the fallback is an insecure key meant only for local development | _(insecure dev key)_ |
+
+Two of these are tied to values that live elsewhere:
+
+- **`UPSTREAM_HTTP_TIMEOUT` and the app's time limits.**
+  The app (the `settle-down` repository) gives up on a request after a time it sized from the default of 30 seconds, so raise its limits before raising this.
+  `POST /api/v1/settle-up/transactions/` can make four upstream calls before it answers (the sign-in, the group's members, the group and the write), each up to this long, and the app waits 130 seconds for it.
+  Above about 30 seconds the app can give up on a transaction that is still being filed, and reports it as unconfirmed.
+  A new background scan is answered after up to four tries to connect to Cloudinary, 5 seconds each (`CLOUDINARY_CONNECT_TIMEOUT` in `receipts/image_hosting.py`), and one read of up to this long.
+  The app's limit on an upload is the time to send the photo at about 0.5 Mbps, plus 60 seconds for the answer (`uploadAnswerTime` in its `utils/scan-api.ts`): those 50 seconds, 5 for a Redis or broker call that times out, and 5 for the answer to travel.
+  The defaults use all of that minute, so raising this timeout, the connect timeout or the SDK's retries needs the app's value raised first.
+  A phone that gives up sooner never sees the `503` and its `Retry-After`, and sends the whole photo again seconds later.
+  The app gives the list routes (`groups/`, `users/`) 15 seconds a try and then asks again, which finds whatever the earlier try has cached by then.
+- **`RECEIPT_IMAGE_MAX_BYTES` and the Cloudinary plan's image size limit.**
+  The two are independent, and nothing here reads the plan's limit.
+  A background scan's photo under this setting and over the plan's limit is received in full and sent to Cloudinary before it is refused with the same `413`, whose `detail` then says only that the photo host refused it.
+  Setting this to the plan's limit refuses such a photo before it is hosted, with a `detail` that names the limit in bytes.
+  It also applies to `POST /api/v1/receipts/receipt-items/`, which reads a photo of any size up to this setting and hosts one Cloudinary refuses on catbox.moe.
 
 ### Running locally
 
@@ -316,11 +334,16 @@ The review fields describe the receipt as printed and how it was settled:
 | `decimal_places` | `int` | Decimal places of the receipt's currency (0 for yen, 2 for cents) |
 | `currency` | `str \| None` | The ISO 4217 code of the currency the receipt is printed in (`JPY`), or `null` when the scan could not tell or read something that is not an ISO 4217 currency; results stored before it was added read as `null`. Nothing converts it: the app uses it to start in a group with the same currency, and to warn when the chosen group's differs |
 | `adjustments` | `list` | Every printed line that changed the amount to pay, in printed order: `printed_label`, `kind` (`discount`, `points` or `surcharge`), `amount`, `percentage`, `eligible_subtotal`, `item_orders`, `status` and `allocations` |
-| `tax_lines` | `list` | The printed tax lines: `rate`, `taxable_amount`, `tax_amount` |
+| `tax_lines` | `list` | The printed tax lines, one entry per printed line: `rate`, `taxable_amount`, `tax_amount`, each `null` when the line does not print it |
 | `reconciliation` | `object` | `status` (`reconciled`, `needs_review` or `mismatch`) and the unexplained `difference` |
 
 An adjustment's `status` is `verified` when printed numbers (a base amount or a percentage) prove which items it covers, `assumed` when it was taken from the receipt's layout or applied to the whole receipt, and `unresolved` when a person must choose its items.
 `allocations` lists what each item took, and is empty unless the receipt reconciled.
+
+Never add up every `tax_amount` in `tax_lines`.
+A receipt that prints a line for each rate often prints their total as well, on a line with no rate (内消費税等), and that line is one more entry: beside entries with a `rate`, an entry without one is their total, not more tax.
+The allocation reads them that way (`_reading` in `receipts/allocation.py`): whenever a rate is printed it counts only the lines that print one, and it adds every line up only when none does.
+The app relies on that reading for the tax it shows: each rate's own tax when every rate prints it, and otherwise the tax printed without a rate.
 
 **Example:**
 
@@ -403,6 +426,27 @@ Every scan answer is a `ScanOut`:
 `failed` means a temporary problem (model provider, network, the photo host) outlasted the retries, the photo is gone from Cloudinary, or something unexpected went wrong: upload the photo again under a new scan ID.
 A result stored before a deploy that this version cannot read (a backward-incompatible change to the receipt's shape) is also answered as `failed`, so the app uploads the photo again.
 
+#### What the app relies on
+
+The app (the `settle-down` repository) acts on these answers by itself, so a change to any of them needs a change there too:
+
+- **The body of a refusal.**
+  The app takes a `404`, `409` or `410` as this backend's word about a scan only when its body is `{"detail": "<a string>"}`, as every refusal of the scan routes is (`ErrorOut`).
+  A host with no app behind it, an offline tunnel or a backend from before these routes can answer the same URL with those statuses, so one without that body is an error the app tries again: it never gives a photo a new scan ID, and never takes a delete off its list.
+  A `DELETE` counts as done on `204`, or on a `404` or `410` with that body.
+- **What a `Retry-After` holds back.**
+  A `503` or `429` to `PUT /scans/{scan_id}` holds back the app's uploads alone; it goes on checking and deleting the scans the backend already has.
+  One to `GET` or `DELETE /scans/{scan_id}` pauses all of them: uploads, status checks and deletes.
+  So `GET` and `DELETE` answer `503` only when Redis cannot serve the scan store, never for a photo host problem: neither calls Cloudinary, and a destroy that cannot be queued is only logged.
+  While it is open, the app sends a refused upload again as soon as its `Retry-After` is over, the whole photo each time: 30 seconds after each refusal while Cloudinary fails, 5 seconds after each while Redis or the broker does.
+  It keeps a `Retry-After` between 1 second and 10 minutes, and waits 10 seconds when the header is missing.
+- **A `413` is final.**
+  The app keeps the photo as rejected, never sends it again, and asks for another one, from the camera or the photo library.
+  It does so whoever answers `413`, and it reads nothing from the `detail`, so it words a photo that is too large and one the host cannot read as one state.
+- **`captured_at` is the receipt's time, not the upload's.**
+  A retake replaces the photo under a new scan ID and keeps the first photo's `captured_at`, and so does a new scan ID for the same photo (after a `404`, a `409`, a `410`, or a `failed` scan tried again).
+  The push, the app's inbox and the date of a receipt that prints none then all name the same time.
+
 #### `PUT /api/v1/receipts/scans/{scan_id}`
 
 Upload a receipt photo to be scanned in the background (`multipart/form-data`).
@@ -424,6 +468,7 @@ Upload a receipt photo to be scanned in the background (`multipart/form-data`).
 
 A replay, a conflict and a deleted scan are answered from Redis before anything is hosted.
 A new scan waits for its photo's upload to Cloudinary: each try to connect waits up to 5 seconds (four tries, so an unreachable Cloudinary is a `503` in about 20 seconds), and each read up to `UPSTREAM_HTTP_TIMEOUT`.
+The app's limit leaves the answer 60 seconds on top of the time to send the photo, which these values use up (see [Environment variables](#environment-variables)).
 
 ```bash
 curl -X PUT "http://localhost:8000/api/v1/receipts/scans/0f8fad5b-d9cb-469f-a165-70867728950e" \
@@ -494,6 +539,10 @@ The photo of a scan without a receipt (`queued`, `processing`, `unreadable` or `
 Store the installation's Expo push token for 90 days, refreshed on every call: `204`, or `503` with `Retry-After`.
 A token that is not `ExponentPushToken[...]` or `ExpoPushToken[...]` (at most 255 characters) is a `422`.
 
+The app registers its token once per launch while notifications are allowed, and again after they are turned off and on.
+A registration that fails (no answer, a `503`, any other error) is tried again by itself while the app is open, since no scan is pushed while the backend has no token: after 5 seconds, then twice as long each time up to 5 minutes, and at once when the phone is back online or the app comes back to the foreground.
+After a `503` or `429` it sends nothing before the `Retry-After` is over, whatever else is due (between 1 second and 10 minutes, and 10 seconds without the header).
+
 ```json
 { "expo_push_token": "ExponentPushToken[xxxxxxxxxxxxxxxxxxxxxx]" }
 ```
@@ -506,12 +555,22 @@ Forget the installation's push token: `204`, or `503` with `Retry-After`.
 
 When a scan finishes, a separate task posts one message to `https://exp.host/--/api/v2/push/send`, with `Authorization: Bearer <EXPO_ACCESS_TOKEN>` when that is set.
 That task runs from its own `push` queue, which the worker checks before the scans, so a push never waits behind the scans queued before it.
-It is sent only if the scan still exists, has finished and was not deleted, so a scan the app already picked up gets no push.
+It is sent only if the scan still exists, has finished and was not deleted, so a scan the app has picked up and deleted gets no push.
+A push sent before that delete arrived is still delivered, for a result the app has or is about to have.
+With the app open that is common: the push is queued the moment the scan finishes, and the app's next status check, at most 10 seconds later, picks the result up.
 The task claims the scan's push before sending it, for itself and until a deadline (the hard time limit plus a minute, as for a scan), and records the push once Expo has answered for good.
 A duplicate message therefore sends nothing: it finds the push sent, or held by the first delivery, and then looks again at the deadline.
 A claim that nobody ended (a worker child died while sending, or the worker could not reach Redis to learn that it held the push or to give it back) delays the push until that deadline, about six minutes, and does not lose it.
 A whole worker that is killed while sending has its message handed out again only after the broker's visibility timeout, so that push goes out 15 to 17 minutes late (see [Flow 3](#flow-3---background-receipt-scans)).
-Either push can arrive twice, when the worker that died had already sent it, which the app handles; the app also picks the result up on launch and foreground.
+Either push can arrive twice, when the worker that died had already sent it.
+
+What the app does with a push, a late or a second one included:
+
+- Open, it checks its scans at once; it also picks results up on launch and foreground, with or without a push.
+- It hides the push (banner, sound and Notification Center entry) while that receipt is on screen, on its waiting screen or its details, and removes the one the phone showed meanwhile when the app comes back to the foreground with that receipt still on screen.
+- A tap opens the receipt whose draft still waits on that scan, or the details it already saved for it.
+  A scan no draft waits on any more (the receipt was submitted or discarded, or its photo was retaken or scanned again under a new scan ID) opens the inbox with "This receipt has already been submitted or discarded."
+- Opening, submitting or discarding a receipt removes only the pushes of its own scan that the phone has shown by then, so a copy that arrives later still shows.
 A `DeviceNotRegistered` ticket forgets the token; network errors, `429`, `5xx` and `MessageRateExceeded` are retried up to 3 times (after 30, 120 and 300 seconds), and waiting for a held push uses one of those retries.
 
 ```json
@@ -843,13 +902,13 @@ settledown/
 - **Shared items are split evenly** across all active members; there are no per-member overrides.
 - **A receipt image is required for a transaction** (the URL field is optional, but the OCR flow always provides it).
 - **LLM errors raise `ModelRetry`;** a failed translation is logged and the model translates the text itself, so a blocked translator never fails a scan.
-- **A Redis crash loses the scans in flight:** the app uploads them again the next time it opens, with no push for them, and a scan can be pushed twice when Redis comes back from an older snapshot (see [Flow 3](#flow-3---background-receipt-scans)).
+- **A Redis crash loses the scans in flight:** the app uploads them again at its next status check, with no push for them, and a scan can be pushed twice when Redis comes back from an older snapshot (see [Flow 3](#flow-3---background-receipt-scans)).
 - **A Redis that refuses writes stops the worker:** the broker is the same Redis unless `CELERY_BROKER_URL` says otherwise, and Celery's Redis transport ends the worker when its read from the queue is refused (after a snapshot Redis could not save, or on a replica).
   The worker has to be restarted (`restart: always` in `docker-compose.yml` does it), and the messages it held come back once the visibility timeout (15 minutes) has passed, so their scans and pushes are late, not lost.
 - **A push can be late or arrive twice:** when a worker child dies while sending one, or the worker cannot reach Redis around the send, the push goes out when its claim ends, about six minutes later; when the whole worker is killed, it goes out when the broker hands the message out again, 15 to 17 minutes later.
   It arrives a second time if the first had reached Expo (see [The push notification](#the-push-notification)).
 - **Some photos that never became a receipt stay on Cloudinary:** one hosted by an upload that could not store its scan, one whose scan expired unfinished or was lost by Redis, one whose scan was stored before Redis last restarted, and one whose destroy task could not be queued or kept failing (see [Flow 3](#flow-3---background-receipt-scans)).
-- **A background scan upload waits for Cloudinary:** a new scan is answered only once its photo is hosted, a Cloudinary outage makes every new upload a `503`, and a photo over the Cloudinary plan's size limit is a `413`, although it is under `RECEIPT_IMAGE_MAX_BYTES`.
+- **A background scan upload waits for Cloudinary:** a new scan is answered only once its photo is hosted, a Cloudinary outage makes every new upload a `503`, and a photo over the Cloudinary plan's size limit is a `413`, although it is under `RECEIPT_IMAGE_MAX_BYTES`, and only after it was sent to Cloudinary in full (see [Environment variables](#environment-variables)).
 - **Push receipts are not checked**, since there are no periodic jobs: a push Expo accepted but could not deliver goes unnoticed, and the app still picks the result up on launch and foreground.
 
 ---

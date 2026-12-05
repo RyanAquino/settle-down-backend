@@ -15,6 +15,15 @@ message without any periodic job.
 A photo that will never become a receipt is destroyed: one hosted for an
 upload whose ID another request took first, and the photo of a scan deleted
 without a receipt. A receipt's photo is its image, so a delete keeps it.
+
+The app acts on "try again later" by route. One answered to an upload holds
+back its uploads alone, and it sends the whole photo again the moment the wait
+is over, so ``RETRY_AFTER_HOSTING`` and ``RETRY_AFTER_UNAVAILABLE`` are how
+often it tries. One answered to a status check or a delete pauses every scan
+request it makes, uploads included. So ``scan_status`` and ``discard_scan``
+raise ``ScanUnavailableError`` only when Redis cannot serve the scan store,
+never for the photo host: neither calls Cloudinary, and a destroy is only
+queued, by ``destroy_later``, which never fails the request.
 """
 
 import hashlib

@@ -201,8 +201,9 @@ def test_a_photo_cloudinary_refuses_is_hosted_on_catbox_by_a_synchronous_scan():
 )
 def test_an_unreachable_cloudinary_fails_well_within_the_apps_upload_timeout(call):
     """urllib3 tries a connection four times, POST included, and each try waits
-    for the connect timeout alone: about 20 s in all, where the app gives an
-    upload at least 60 s, so the phone gets the 503 and its Retry-After."""
+    for the connect timeout alone: about 20 s in all, inside the 60 s the app
+    leaves an upload's answer once the photo is sent, so the phone gets the 503
+    and its Retry-After."""
     attempts = []
 
     def unreachable(address, timeout, *args, **kwargs):

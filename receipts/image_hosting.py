@@ -25,9 +25,17 @@ CLOUDINARY_CONNECT_TIMEOUT = 5.0
 """Seconds each try to connect to Cloudinary may take.
 
 The SDK leaves urllib3's retries on, which try a connection four times, POST
-included, so an unreachable Cloudinary fails in about 20 s: well within the
-app's upload timeout (at least 60 s), which then gets the 503 and its
-Retry-After. Each read still waits up to ``UPSTREAM_HTTP_TIMEOUT``.
+included, so an unreachable Cloudinary fails in about 20 s. Each read still
+waits up to ``UPSTREAM_HTTP_TIMEOUT``.
+
+The app sizes its limit on an upload from these values: the time to send the
+photo at about 0.5 Mbps, plus 60 s for the answer (``uploadAnswerTime`` in its
+``utils/scan-api.ts``), which is the four tries, one read of
+``UPSTREAM_HTTP_TIMEOUT`` (30 s), 5 s for a Redis or broker call that times out
+and 5 s for the answer to travel. The defaults use all of it, so raising this,
+that timeout or the retries needs the app's value raised first: a phone that
+gives up sooner never gets the 503 and its Retry-After, and sends the whole
+photo again seconds later.
 """
 PASSING_CLIENT_ERRORS = frozenset({408, 429})
 """The 4xx a photo host answers while it still has the photo: a timeout, a rate limit."""

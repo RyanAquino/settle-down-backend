@@ -376,10 +376,11 @@ def _insist[T](call: Callable[[], T], doing: str, scan_id: str) -> T:
 def notify_scan(self: Task[[str, str], None], owner: str, scan_id: str) -> None:
     """Tell the owner's phone that a scan finished, if it still wants to know.
 
-    A scan the phone already picked up was deleted, so it gets no push. A push
-    Expo could not take yet, or a scan store call that failed, is retried. A
-    push another run holds is looked at again when that claim ends, which
-    counts as one of the retries.
+    A scan the phone picked up and deleted gets no push. One it picked up
+    whose delete has not arrived yet still gets one, which the app hides while
+    that receipt is on screen. A push Expo could not take yet, or a scan store
+    call that failed, is retried. A push another run holds is looked at again
+    when that claim ends, which counts as one of the retries.
     """
     try:
         held = _send_scan_push(owner, scan_id)

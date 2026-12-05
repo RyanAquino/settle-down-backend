@@ -90,7 +90,7 @@ Swagger UI is at `/api/docs` (no trailing slash; authorize with the `APP_AUTH` b
 ### Background scans (`receipts/scan_store.py`, `scan_jobs.py`, `tasks.py`)
 
 The phone uploads a photo under a scan ID it generates (`PUT /scans/{scan_id}`), a Celery worker reads it, and the phone picks the result up with `GET` (or a push tells it to), then `DELETE`s it.
-The contract the app is built against is `openapi.json` plus the README's API reference (status codes, `Retry-After`, the push payload and copy).
+The contract the app is built against is `openapi.json` plus the README's API reference (status codes, `Retry-After`, the push payload and copy, and what the app relies on).
 
 - **The Redis state is the source of truth; a Celery message is only a hint.**
   Every state change is one Lua script in `scan_store.py`, with Redis's own `TIME`, on a key that names the owner (`scan:{owner}:{scan_id}`), so another owner's scan is never found.
@@ -100,17 +100,30 @@ The contract the app is built against is `openapi.json` plus the README's API re
   A replay that needs no message is answered with what `recognise` read.
   The reservation is a write on purpose: a Redis that serves reads but refuses writes (a failed snapshot with `stop-writes-on-bgsave-error`, a replica after a failover) fails the upload before its photo is hosted, where a read-only `recognise` let every retry host and leak another photo.
   A Cloudinary failure that may pass is `ScanUnavailableError` with `Retry-After: 30` (every retry sends the whole photo again); Redis or the broker down is one with `Retry-After: 5`; the phone retries with the same bytes, which is a replay (200), never a second scan.
-  A photo Cloudinary refuses (a 400, `cloudinary.exceptions.BadRequest`: over the plan's size limit, or not an image it reads) is `image_hosting.PhotoRefusedError`, which `put_scan` answers with the 413 the app already treats as final (it asks for a retake); a 503 there would have the app resend the same bytes forever, pausing all its requests each time.
+  The app sends the photo again as soon as that `Retry-After` is over, so the two values (`scan_jobs.RETRY_AFTER_HOSTING`, `RETRY_AFTER_UNAVAILABLE`) are how often it tries.
+  A photo Cloudinary refuses (a 400, `cloudinary.exceptions.BadRequest`: over the plan's size limit, or not an image it reads) is `image_hosting.PhotoRefusedError`, which `put_scan` answers with the 413 the app treats as final: it keeps the photo as `rejected`, never sends it again and asks for another one, from the camera or the library.
+  A 503 there would have the app send the same bytes again after every `Retry-After`, for good.
+  `RECEIPT_IMAGE_MAX_BYTES` (20 MiB) is independent of the Cloudinary plan's limit, so a photo between the two is received and sent to Cloudinary in full before that 413 (README, Environment variables).
   **An upload now waits for Cloudinary**, and a Cloudinary outage makes every new upload a 503.
   Each Cloudinary call passes `urllib3.Timeout(connect=CLOUDINARY_CONNECT_TIMEOUT, read=UPSTREAM_HTTP_TIMEOUT)` (`image_hosting._cloudinary_timeout`), which the SDK hands to urllib3 as is.
-  The SDK keeps urllib3's default retries, which try a connection four times even for a POST, so an unreachable Cloudinary fails in about 20 s, within the app's upload timeout (at least 60 s); a plain 30 s timeout held such an upload for 2 minutes, and the phone never saw the 503 or its `Retry-After`.
+  The SDK keeps urllib3's default retries, which try a connection four times even for a POST, so an unreachable Cloudinary fails in about 20 s; a plain 30 s timeout held such an upload for 2 minutes, and the phone never saw the 503 or its `Retry-After`.
+  **The app's upload limit is sized from these values**: the time to send the photo at about 0.5 Mbps, plus 60 s for the answer (`uploadAnswerTime` in the app's `utils/scan-api.ts`).
+  Those 60 s are four connection tries of `CLOUDINARY_CONNECT_TIMEOUT`, one read of `UPSTREAM_HTTP_TIMEOUT`, 5 s for a Redis or broker call that times out and 5 s for the answer to travel, so the defaults use all of them.
+  Raise the app's value before raising either timeout, the SDK's retries or the cache's or the broker's socket timeouts: a phone that gives up first never sees the 503, and sends the whole photo again seconds later.
   The request blocks on the Cloudinary SDK, which is fine: the scan routes are sync views, so Django runs each request in a worker thread of its own, off the event loop.
 - **The worker downloads the photo** (`image_hosting.download_receipt_image`, in the task body, inside the read's `try`) and passes the stored URL on as `receipt_image_url`; nothing is uploaded again.
   A connection error, a timeout, a 408, a 429 (`image_hosting.PASSING_CLIENT_ERRORS`) or a 5xx is an `OSError` (`requests`), so `tasks.classify` makes it temporary; any other 4xx is `PhotoGoneError`, and the scan ends `failed`.
 - **Redis runs with its default configuration**, so a crash loses what changed since its last snapshot (a graceful restart with a volume keeps everything).
-  A lost scan's `GET` is a 404, and the app, which keeps the photo until it has the result, uploads it again under a new scan ID the next time it opens, with no push for the lost one.
+  A lost scan's `GET` is a 404, and the app, which keeps the photo until it has the result, uploads it again under a new scan ID at its next status check, with no push for the lost one.
   A scan can be read again and pushed twice when Redis comes back from a snapshot taken before it finished, which the app handles; a lost push token comes back when the app next launches.
   Such a scan may already be a receipt the app filed with its photo, so a restart must never lead to that photo's destruction: `accept` stores the Redis `run_id` (`redis_run_id`, from `INFO server` inside the script), and `claim` and `delete` return `photo_id` only when it matches the running Redis (`disposable_photo` in `_LUA_HELPERS`), since no restart can have rolled back a scan the running process stored itself.
+  A push token registration the backend could not take (a 503, a timeout) does not wait for the next launch: the app tries it again by itself while it is open, and never before the `Retry-After` of a 503.
+- **The app acts on the scan routes' answers by itself** (README, What the app relies on), so these hold whatever else changes:
+  - A 404, 409 or 410 carries `ErrorOut` (`{"detail": "<a string>"}`).
+    The app takes those statuses as the backend's word only with that body, since a host with no app behind it or an offline tunnel answers 404 too; one without it is retried as an error, and never gives a photo a new scan ID or settles a delete.
+  - `GET` and `DELETE /scans/{scan_id}` answer 503 only when Redis cannot serve the scan store, never for a photo host problem: `scan_jobs.scan_status` and `discard_scan` raise `ScanUnavailableError` for a `redis.RedisError` alone, and neither calls Cloudinary (`destroy_later` only queues, and logs a publish that fails).
+    A 503 or 429 to one of them pauses every scan request of the app, uploads included, where one to `PUT` holds back its uploads alone, so a photo host outage must stay a `PUT` answer.
+  - `captured_at` is the receipt's time, not the upload's: a retake, and a new scan ID for the same photo, carry the time of the receipt's first photo, so the push, the app's inbox and the date of a receipt that prints none agree.
 - **The minimum Redis is 6.0**, set by the client: redis-py 8 speaks RESP3 by default, which needs `HELLO` (6.0); the scripts use nothing newer, and they declare no shebang flags (a 7.0 feature).
   A command or script feature newer than that raises the minimum in the README and here.
 - **Fencing.** `claim` moves `queued` to `processing` with a fresh fence and a deadline (hard limit + 60 s); `commit` and `release` only apply while the fence matches, and `delete` replaces the hash with a tombstone, so a worker still reading a deleted scan loses.
@@ -145,6 +158,8 @@ The contract the app is built against is `openapi.json` plus the README's API re
   A whole worker that is killed while sending puts nothing back (see Celery below), so its notify message comes back only after the visibility timeout, long after the claim ended, and that push is 15 to 17 minutes late.
   Only a message with no retry left that finds the push held gives up, with an error log.
   Such a push can arrive twice (the worker that died had sent it), which the app handles; a missing push is silent, so when in doubt the code sends.
+  A push is also sent for a result the app already picked up, whenever its `DELETE` has not arrived yet, which is common while the app is open and polling.
+  The app hides a scan's push while that receipt is on screen, and a tap on one whose receipt is gone opens the inbox with a notice (README, The push notification).
   A push that was sent but could not be recorded does not fail the run: its retry would send the push again for certain.
   The copy is pure (`notifications.py`), uses the curly apostrophe (allowed in ruff's `allowed-confusables`), and tests pin every string.
   Its time is the `captured_label` the phone uploaded (its own 12- or 24-hour clock), kept in the scan hash beside `captured_at` and returned by `claim_push`; a scan without one falls back to HH:MM of `captured_at`.
@@ -181,6 +196,8 @@ Constructed fresh per request.
 `__init__` signs in through the Firebase Auth REST API (`settle_up/firebase_auth.py`) and caches the credentials in Redis (~3500s, about 58 min).
 `get_groups` / `get_group` / `get_group_members_by_group` hit the Settle Up REST API and cache results for ~24h (`timeout=86500`), **so changes made in Settle Up won't appear until that cache expires.**
 Every upstream HTTP call passes `timeout=settings.UPSTREAM_HTTP_TIMEOUT`; ruff's `S113` fails CI if a new one doesn't.
+The transaction route can make four of them before it answers (the sign-in, the members, the group, the write), and the app waits 130 s for that route and 15 s a try for the lists.
+So a timeout above about 30 s, or a fifth upstream call on that route, outgrows the app's limit: it then reports a transaction that is still being filed as unconfirmed (README, Environment variables).
 A missing group (Firebase answers `null`) raises `SettleUpGroupNotFoundError`.
 
 ### Receipt allocation (`receipts/allocation.py`)
@@ -191,6 +208,8 @@ The normative rules are in its module docstring and pinned by `receipts/tests/fi
 - **Scope** of each adjustment is resolved from printed numbers: a printed base (`対象金額`) must equal what its items cost at that point in the receipt, and a printed percent must fit its items within one unit.
   The items the model names are only a hint, which is what recovers the misreads seen live (a discount attached to the line above it).
   No printed evidence means the named items or the whole receipt, marked `assumed`; evidence that fits nothing or several things is `unresolved`.
+- **Tax lines** are one entry per printed line, and a line without a rate beside lines with one is their total (内消費税等), not more tax.
+  Whenever a rate is printed only the lines that print one are added up, and every line only when none does (`_reading`); the app shows a receipt's tax by the same reading, so change the two together.
 - **Allocation** is in printed order, by largest remainder with exact integer remainders, ties to the lower `item_order`.
   Don't reuse the app's `allocateMoney` logic: it ranks float remainders and breaks exact ties differently.
 - **Reconciliation**: the costs must equal the amount due, or do with one printed tax rate added on top (then `cost` stays pre-tax and `tax_percentage` carries the rate, today's shape), or with the points taken off a total the model read before them; printed per-rate taxable bases must agree.

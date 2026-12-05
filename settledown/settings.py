@@ -33,7 +33,10 @@ Request handling:
   bytes. A scan holds the photo in memory several times over (read, then
   base64 in the model request), so an unbounded upload can exhaust the
   server. 20 MiB is well above a full-quality phone photo and about the most
-  a model takes inline.
+  a model takes inline. The Cloudinary plan has an image size limit of its
+  own, which nothing here reads: a background scan's photo under this setting
+  and over that limit is received and sent to Cloudinary in full before it is
+  refused with the same 413.
 
 Storage:
 
@@ -54,7 +57,14 @@ Upstreams:
   at ``SETTLE_UP_API_DOMAIN``.
 - ``UPSTREAM_HTTP_TIMEOUT``: seconds any single upstream HTTP call (Firebase,
   Settle Up, image hosts) may take. Without a bound, one hung upstream pins
-  an ASGI worker indefinitely.
+  an ASGI worker indefinitely. The app sized its own time limits from the
+  default: 130 s for the transaction route, which can make four such calls
+  before it answers (the sign-in, the members, the group, the write), and
+  60 s for a scan upload's answer on top of the time to send the photo,
+  which one Cloudinary read of this long and four connection tries of
+  ``receipts.image_hosting.CLOUDINARY_CONNECT_TIMEOUT`` nearly fill. A value
+  above 30 outgrows the upload's wait, and one above about 32 the
+  transaction's, so the app's limits are raised first.
 
 Background scans: a Celery worker reads the photos the web service accepted.
 

@@ -18,6 +18,17 @@ photo's time, so the push, its inbox and that date agree.
 ``CapturedLabel`` is the capture time as the phone shows it ("12:13 AM",
 "0:13"), for the push: only the phone knows whether it uses a 12- or 24-hour
 clock. It is one short line of text.
+
+``ErrorOut`` is the body of every 404, 409, 410, 413 and 503 the scan routes
+answer. The app takes a 404, 409 or 410 as this backend's word only with that
+body (a ``detail`` string), since whatever else answers for the URL has none,
+so none of them may go out without it.
+
+``ReceiptTaxLineOut`` is one printed tax line, and a receipt that prints a line
+for each rate often prints their total too, with no rate. Beside lines with a
+rate, a line without one is that total, not more tax: ``receipts.allocation``
+adds up only the rated lines whenever a rate is printed, and the app shows the
+tax by the same reading, so a client must not add every ``tax_amount`` up.
 """
 
 from datetime import datetime, timedelta
