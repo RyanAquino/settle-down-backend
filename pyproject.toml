@@ -63,7 +63,7 @@ testpaths = ["receipts/tests", "settle_up/tests", "settledown/tests"]
 addopts = ["-m", "not live", "--strict-markers", "--strict-config", "-ra"]
 markers = [
     "live: hits real external APIs (network + credits); skipped unless keys/fixtures are present",
-    "redis: needs a real Redis at REDIS_TEST_URL; skipped when none is reachable, unless REQUIRE_REDIS=1",
+    "redis: needs a real Redis server of its own at REDIS_TEST_URL; skipped when none is reachable, unless REQUIRE_REDIS=1",
 ]
 # Every warning is an error, so deprecations surface on the PR that introduces
 # them instead of on the upgrade that removes the API. Ignores must be specific.

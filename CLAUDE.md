@@ -54,7 +54,7 @@ UPDATE_OPENAPI_SNAPSHOT=1 uv run pytest settledown/tests/test_openapi_schema.py 
 `uv run python manage.py migrate` is **optional**: there are no app models or migrations, only Django's built-ins.
 The running app **does** require Redis (`django_redis` cache backend) and the env vars documented in `README.md`; the tests do not, except the ones marked `redis`.
 Background scans also need the worker, Redis 6.0 or later (`docker compose up redis` runs one) and working Cloudinary credentials.
-For the `redis` tests, start a throwaway one: `docker run -d --rm --name settledown-test-redis -p 127.0.0.1:6380:6379 redis:8`.
+For the `redis` tests, start a throwaway one, which must be a server of their own (see Testing): `docker run -d --rm --name settledown-test-redis -p 127.0.0.1:6380:6379 redis:8`.
 
 ## Architecture
 
@@ -276,7 +276,9 @@ The mocked members endpoint returns exactly **Member 1 and Member 2** (`GROUP_ME
   `receipts/tests/test_api.py` backs this with an autouse fixture that fails any test reaching the real catbox upload.
 
 - **Tests marked `redis`** (`test_scan_store.py`, `test_scan_api.py`) use the `redis_db` fixture (`receipts/tests/conftest.py`): a real Redis at `REDIS_TEST_URL` (default `redis://127.0.0.1:6380/15`), flushed before and after each test, also installed as the cache the scan store runs on.
-  They skip with the reason when no Redis answers, and fail instead with `REQUIRE_REDIS=1` (CI); the fixture refuses database 0 and the app's own cache and broker databases, comparing servers by their `run_id` rather than URLs by text, so `127.0.0.1` for `localhost` or a `?db=` option cannot slip past it (`test_redis_guard.py`).
+  **It must be a server of the tests' own, never a spare database on the app's**: a test may change a setting of the whole server (two make it refuse writes for a moment), which every database on it feels, the app's cache and broker included.
+  They skip with the reason when no Redis answers, and fail instead with `REQUIRE_REDIS=1` (CI); the fixture refuses database 0 and every database of a server the app's `REDIS_URL` or broker reaches, comparing servers by their `run_id` rather than URLs by text, so `127.0.0.1` for `localhost` cannot slip past it (`test_redis_guard.py`), and an app server that does not answer (CI) is no match.
+  That is all the guard can see, so the server is shared with nothing else, and with no second test run at the same time.
   Coverage reaches 100% without them: `scan_store.py`'s Python side has mocked tests too.
 - `receipts/tests/conftest.py` also fails any receipts test that would publish a real Celery message (the broker is the developer's own Redis); a test that queues a task patches `receipts.scan_jobs._publish`, `destroy_later` (in `scan_jobs` and in `tasks`, which each hold their own reference) or the task's `delay`.
   It also fails any receipts test that reaches the real Cloudinary API (`cloudinary.uploader._http.request`): the settings read `.env`, so real credentials are loaded in tests.

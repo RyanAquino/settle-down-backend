@@ -2,12 +2,18 @@
 
 They exercise what a mock cannot: the scan store's Lua scripts, replays,
 tombstones and fencing. They use the Redis at ``REDIS_TEST_URL``
-(default ``redis://127.0.0.1:6380/15``, a port the app never uses) and flush
-that one database before and after each test, so point it at a throwaway
-Redis (the fixture refuses database 0 and any database the app's own
-``REDIS_URL`` or broker reaches, however the URL writes it), e.g.::
+(default ``redis://127.0.0.1:6380/15``, a port the app never uses), which must
+be a server of their own. They flush their database before and after each
+test, and a test may change a setting of the whole server for a moment, which
+every client of every database on it feels: on the app's server, its cache
+and its broker. Start a throwaway one::
 
     docker run -d --rm --name settledown-test-redis -p 127.0.0.1:6380:6379 redis:8
+
+The ``redis_db`` fixture refuses database 0 and every database of a server
+the app's own ``REDIS_URL`` or broker reaches, however the URL writes it.
+That is all it can see, so share the server with nothing else, and with no
+second test run at the same time.
 
 When no Redis answers there, the tests skip with the reason; with
 ``REQUIRE_REDIS=1`` (as in CI) they fail instead.
@@ -34,37 +40,41 @@ REQUIRE_REDIS = os.environ.get("REQUIRE_REDIS") == "1"
 
 
 @functools.cache
-def _server_database(url: str) -> tuple[str, int] | None:
-    """The Redis server ``url`` reaches (its run ID) and the database it names.
+def _run_id(url: str) -> str | None:
+    """The identity of the Redis server ``url`` reaches: its run ID.
 
     None when no Redis answers there. Asked once per URL and test session.
     """
     client = redis.Redis.from_url(url, socket_connect_timeout=1, socket_timeout=1)
     try:
-        run_id = client.info("server")["run_id"]
+        run_id: str = client.info("server")["run_id"]
     except redis.RedisError:
         return None
     finally:
         client.close()
-    return run_id, int(parse_url(url).get("db", 0))
+    return run_id
 
 
-def refuse_an_app_database(test_url: str, app_urls: Iterable[str]) -> None:
-    """Fail unless ``test_url`` names a database of its own on a live Redis.
+def refuse_an_app_server(test_url: str, app_urls: Iterable[str]) -> None:
+    """Fail unless ``test_url`` names a live Redis server the app does not use.
 
-    Database 0 is refused, and so is any database an app URL reaches. Servers
-    are compared by identity, not URLs by text, so another way of writing the
-    same database (``127.0.0.1`` for ``localhost``, another host name or a
-    forwarded port, the ``db`` option) is refused too. An app URL no Redis
-    answers at cannot be the test server.
+    Database 0 is refused, and so is every database of a server an app URL
+    reaches: a spare database there is not enough, since a test may change
+    the whole server. Servers are compared by identity, not URLs by text, so
+    another way of writing the same server (``127.0.0.1`` for ``localhost``,
+    another host name or a forwarded port) is refused too. An app URL no
+    Redis answers at cannot be the test server.
     """
-    test = _server_database(test_url)
-    if test is None:
+    server = _run_id(test_url)
+    if server is None:
         pytest.fail(f"No Redis answers at REDIS_TEST_URL {test_url}")
-    if test[1] == 0:
+    if int(parse_url(test_url).get("db", 0)) == 0:
         pytest.fail(f"REDIS_TEST_URL {test_url} must name a database other than 0")
-    if test in {_server_database(url) for url in app_urls}:
-        pytest.fail(f"REDIS_TEST_URL {test_url} is a database the app uses")
+    if server in {_run_id(url) for url in app_urls}:
+        pytest.fail(
+            f"REDIS_TEST_URL {test_url} is on a Redis server the app uses; "
+            "the redis tests need a server of their own"
+        )
 
 
 def _unusable(reason: str) -> None:
@@ -109,7 +119,8 @@ def _no_real_cloudinary() -> Iterator[None]:
 def redis_db(request: pytest.FixtureRequest) -> Iterator[redis.Redis]:
     """An empty test database, also used as the cache the scan store runs on.
 
-    It never flushes a database the app itself uses.
+    Only ever on a server the app does not use, so a test can flush the
+    database, or change the whole server, without the app noticing.
     """
     if request.node.get_closest_marker("redis") is None:
         pytest.fail("A test using a real Redis must be marked redis")
@@ -120,7 +131,7 @@ def redis_db(request: pytest.FixtureRequest) -> Iterator[redis.Redis]:
         client.close()
         _unusable(f"no Redis answers at {REDIS_TEST_URL} ({error})")
     try:
-        refuse_an_app_database(
+        refuse_an_app_server(
             REDIS_TEST_URL, (settings.REDIS_URL, settings.CELERY_BROKER_URL)
         )
     except pytest.fail.Exception:

@@ -1,14 +1,16 @@
-"""The guard that keeps the redis tests from flushing a database the app uses.
+"""The guard that keeps the redis tests off a Redis server the app uses.
 
-It compares servers by identity, not URLs by text, so another way of writing
-the same database (another host name, the ``db`` option) is refused too.
+The tests flush their database, and a test may change the whole server for a
+moment, so a spare database on the app's server is refused too. The guard
+compares servers by identity, not URLs by text, so another way of writing the
+same server (another host name) is refused as well.
 """
 
 from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 
-from receipts.tests.conftest import REDIS_TEST_URL, refuse_an_app_database
+from receipts.tests.conftest import REDIS_TEST_URL, refuse_an_app_server
 
 pytestmark = [pytest.mark.redis, pytest.mark.usefixtures("redis_db")]
 
@@ -22,7 +24,7 @@ def _url(**parts) -> str:
 
 def _refused(app_url: str) -> bool:
     try:
-        refuse_an_app_database(REDIS_TEST_URL, [app_url])
+        refuse_an_app_server(REDIS_TEST_URL, [app_url])
     except pytest.fail.Exception:
         return True
     return False
@@ -32,8 +34,10 @@ def test_the_same_url_is_refused():
     assert _refused(REDIS_TEST_URL)
 
 
-def test_the_database_given_as_an_option_is_refused():
-    assert _refused(_url(path="", query=f"db={TEST_DB}"))
+def test_another_database_on_the_same_server_is_refused():
+    """Before, a spare database beside the app's cache and broker was accepted,
+    and both had their writes refused while a test made the server refuse them."""
+    assert _refused(_url(path=f"/{int(TEST_DB) - 1}"))
 
 
 def test_another_name_for_the_same_server_is_refused():
@@ -46,15 +50,17 @@ def test_another_name_for_the_same_server_is_refused():
     assert _refused(_url(netloc=TEST_URL.netloc.replace(host, other, 1)))
 
 
-def test_another_database_on_the_same_server_is_allowed():
-    assert not _refused(_url(path=f"/{int(TEST_DB) - 1}"))
-
-
 def test_a_server_that_does_not_answer_is_allowed():
-    """It cannot be the test server, which just answered."""
+    """It cannot be the test server, which just answered. In CI nothing
+    answers at the app's default ``REDIS_URL`` and broker."""
     assert not _refused(f"redis://127.0.0.1:1/{TEST_DB}")
 
 
-def test_database_zero_is_refused():
+@pytest.mark.parametrize(
+    "unnamed",
+    [{"path": "/0"}, {"path": "", "query": "db=0"}, {"path": ""}],
+    ids=["in the path", "as an option", "by default"],
+)
+def test_database_zero_is_refused(unnamed):
     with pytest.raises(pytest.fail.Exception, match="other than 0"):
-        refuse_an_app_database(_url(path="/0"), [])
+        refuse_an_app_server(_url(**unnamed), [])
