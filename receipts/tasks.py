@@ -43,16 +43,25 @@ retries. A message whose own earlier delivery holds the scan (a copy the
 broker put back after the visibility timeout, or a redelivery after its worker
 died) waits for that claim's deadline before it looks again.
 
-Celery acknowledges a task that raised, so a scan store call that fails on a
-dropped connection or a timeout (``_REDIS_UNREACHABLE``) must not end the task:
-that would leave the scan stuck until the phone asks about it, with no push.
-The message is retried instead, ``REDIS_RETRY_COUNTDOWN`` seconds later, and
-the next run finds in the scan store what is left to do. A run the soft time
-limit strikes just after the read is retried the same way (``_INTERRUPTED`` is
-what ends a run early outside the read itself). A commit and the calls that
-claim, give back and record a push are first tried again within the run,
-``STORE_RETRY_PAUSES`` seconds apart (``_insist``), so the outcome is not lost
-and the push is not late. A ``ResponseError`` is a bug, and ends the task.
+Celery acknowledges a task that raised, so a scan store call that fails
+because Redis cannot serve it for now (``_STORE_UNAVAILABLE``: a dropped
+connection, a timeout, or a Redis that refuses writes, as after a snapshot it
+could not save or on a replica a failover left at the address) must not end
+the task: that would leave the scan stuck until the phone asks about it, with
+no push. The message is retried instead, ``REDIS_RETRY_COUNTDOWN`` seconds
+later, and the next run finds in the scan store what is left to do. A run the
+soft time limit strikes just after the read is retried the same way
+(``_INTERRUPTED`` is what ends a run early outside the read itself). A commit
+and the calls that claim, give back and record a push are first tried again
+within the run, ``STORE_RETRY_PAUSES`` seconds apart (``_insist``), so the
+outcome is not lost and the push is not late. Any other ``ResponseError`` is a
+bug, and ends the task.
+
+Where the broker is the same Redis server (the default), a Redis that refuses
+writes refuses the broker's too: the retry cannot be published and the message
+cannot be acknowledged, so it stays unacknowledged and comes back after the
+visibility timeout, and the worker itself stops on its refused ``BRPOP``. The
+retry is what keeps the message where the broker still takes writes.
 """
 
 import asyncio
@@ -77,7 +86,12 @@ from receipts.allocation import TranscriptionError
 from receipts.expo_push import PushTemporaryError, send_push
 from receipts.image_hosting import cloudinary_destroy_file, download_receipt_image
 from receipts.notifications import scan_result_message
-from receipts.scan_store import AlreadyFinished, Held, PushHeld
+from receipts.scan_store import (
+    AlreadyFinished,
+    Held,
+    PushHeld,
+    WritesRefusedError,
+)
 from receipts.services import scan_hosted_receipt
 
 logger = logging.getLogger(__name__)
@@ -98,8 +112,8 @@ last ones short.
 """
 REDIS_RETRY_COUNTDOWN = 30
 STORE_RETRY_PAUSES = (0.5, 2.0)
-_REDIS_UNREACHABLE = (redis.ConnectionError, redis.TimeoutError)
-_INTERRUPTED = (*_REDIS_UNREACHABLE, SoftTimeLimitExceeded)
+_STORE_UNAVAILABLE = (redis.ConnectionError, redis.TimeoutError, WritesRefusedError)
+_INTERRUPTED = (*_STORE_UNAVAILABLE, SoftTimeLimitExceeded)
 
 Outcome = Literal["temporary", "unreadable", "failed"]
 
@@ -333,7 +347,7 @@ def _queue_ending(
 
 
 def _insist[T](call: Callable[[], T], doing: str, scan_id: str) -> T:
-    """A scan store call, tried again within the run when Redis cannot be reached.
+    """A scan store call, tried again within the run when Redis cannot serve it.
 
     Only for calls the scan store answers the same when they are repeated: it
     acknowledges the same fence committing or claiming again, so a try whose
@@ -343,7 +357,7 @@ def _insist[T](call: Callable[[], T], doing: str, scan_id: str) -> T:
     for pause in STORE_RETRY_PAUSES:
         try:
             return call()
-        except _REDIS_UNREACHABLE:
+        except _STORE_UNAVAILABLE:
             logger.warning(
                 "Could not %s scan %s; trying again in %.1f s",
                 doing,
@@ -366,7 +380,7 @@ def notify_scan(self: Task[[str, str], None], owner: str, scan_id: str) -> None:
     """
     try:
         held = _send_scan_push(owner, scan_id)
-    except (PushTemporaryError, *_REDIS_UNREACHABLE) as error:
+    except (PushTemporaryError, *_STORE_UNAVAILABLE) as error:
         if self.request.retries < len(PUSH_RETRY_COUNTDOWNS):
             logger.warning(
                 "The push for scan %s could not be sent yet; trying again",
@@ -444,7 +458,7 @@ def _send_scan_push(owner: str, scan_id: str) -> PushHeld | None:
             "record the push of",
             scan_id,
         )
-    except _REDIS_UNREACHABLE:
+    except _STORE_UNAVAILABLE:
         logger.warning(
             "The push for scan %s was sent but could not be recorded; "
             "another message for the scan may send it again",

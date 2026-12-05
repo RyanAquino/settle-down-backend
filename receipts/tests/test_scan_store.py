@@ -25,7 +25,9 @@ from receipts.scan_store import (
     ScanConflictError,
     ScanDeletedError,
     ScanRecord,
+    WritesRefusedError,
 )
+from receipts.tests.conftest import REFUSALS
 
 OWNER = "8d1f2b8e-5f6a-4c47-9a39-0d6a3f0b7c11"
 OTHER_OWNER = "3b4c5d6e-7f80-4912-a3b4-c5d6e7f80912"
@@ -37,7 +39,8 @@ PHOTO_ID = "abc"
 
 
 class ScriptedRedis:
-    """A Redis client whose Lua scripts answer with canned replies."""
+    """A Redis client whose Lua scripts answer with canned replies, or raise
+    the canned error."""
 
     def __init__(self, *replies):
         self.replies = list(replies)
@@ -46,7 +49,10 @@ class ScriptedRedis:
     def register_script(self, source):
         def run(keys, args):
             self.calls.append((source, keys, args))
-            return self.replies.pop(0)
+            reply = self.replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
 
         return run
 
@@ -409,6 +415,110 @@ class TestWorkerReplies:
         assert (keys, args) == ([STATE], ["fence-1"])
 
 
+MISCONF = (
+    "MISCONF Redis is configured to save RDB snapshots, but it's currently "
+    "unable to persist to disk. Commands that may modify the data set are "
+    "disabled, because this instance is configured to report errors during "
+    "writes if RDB snapshotting fails (stop-writes-on-bgsave-error option). "
+    "Please check the Redis logs for details about the RDB error."
+)
+BY_SCRIPT = " script: e4228a82399894809b92e145aa5752a882d80e14, on @user_script:64."
+BY_SCRIPT_ON_REDIS_6 = (
+    "Error running script (call to f_86604c3fefb328f6174c861884a72d242935746f): "
+    "@user_script:1: @user_script: 1: -"
+)
+REFUSED_WRITES = [
+    redis.ResponseError(MISCONF),
+    redis.ResponseError(MISCONF + BY_SCRIPT),
+    redis.ResponseError("NOREPLICAS Not enough good replicas to write."),
+    redis.ResponseError("NOREPLICAS Not enough good replicas to write." + BY_SCRIPT),
+    redis.ReadOnlyError("You can't write against a read only replica."),
+    redis.ReadOnlyError("You can't write against a read only replica." + BY_SCRIPT),
+    redis.ResponseError(
+        BY_SCRIPT_ON_REDIS_6 + "READONLY You can't write against a read only replica."
+    ),
+    redis.ResponseError(
+        BY_SCRIPT_ON_REDIS_6 + "NOREPLICAS Not enough good replicas to write."
+    ),
+    redis.ResponseError(BY_SCRIPT_ON_REDIS_6 + MISCONF),
+]
+"""What redis-py raised for a refused write on a real Redis 6.2, 7.0, 7.2 and
+8, from a plain command and from a script. Redis 7 and later put the script
+after the error; Redis 6 wraps the error in the script's, which costs
+``READONLY`` its exception type."""
+FAULTS = [
+    redis.ResponseError(
+        "WRONGTYPE Operation against a key holding the wrong kind of value"
+    ),
+    redis.ResponseError(
+        "user_script:3: attempt to compare nil with number" + BY_SCRIPT
+    ),
+    redis.ResponseError(
+        "Error running script (call to f_86604c3fefb328f6174c861884a72d242935746f): "
+        "@user_script:3: user_script:3: attempt to compare nil with number"
+    ),
+    redis.ResponseError("unknown command 'MISCONF', with args beginning with: "),
+    redis.ResponseError("value is not an integer or out of range: -READONLY "),
+    redis.OutOfMemoryError("command not allowed when used memory > 'maxmemory'."),
+]
+"""Errors that are the call's own fault, or that no retry of it is known to
+get past, with two that only mention a refusal's code."""
+
+
+class TestRefusedWrites:
+    """A write Redis refuses for now is told apart from a call that is at fault."""
+
+    @pytest.mark.parametrize("error", REFUSED_WRITES)
+    def test_a_refused_write_is_raised_as_such_by_a_script(self, scripted, error):
+        scripted(error)
+
+        with pytest.raises(WritesRefusedError) as raised:
+            scan_store.claim(OWNER, SCAN_ID, task_id="task-1", fence="fence-1")
+
+        assert raised.value.__cause__ is error
+        assert str(raised.value) == str(error)
+
+    @pytest.mark.parametrize("error", REFUSED_WRITES)
+    def test_a_refused_write_is_raised_as_such_by_a_command(self, error):
+        client = MagicMock()
+        client.set.side_effect = error
+        client.delete.side_effect = error
+        with patch("receipts.scan_store.get_redis_connection", return_value=client):
+            with pytest.raises(WritesRefusedError):
+                scan_store.set_push_token(OWNER, "ExponentPushToken[a]")
+            with pytest.raises(WritesRefusedError):
+                scan_store.forget_push_token(OWNER)
+
+    @pytest.mark.parametrize("error", FAULTS)
+    def test_any_other_answer_is_raised_as_it_is(self, scripted, error):
+        scripted(error)
+
+        with pytest.raises(redis.ResponseError) as raised:
+            scan_store.commit(
+                OWNER, SCAN_ID, fence="fence-1", status="ready", receipt_json="{}"
+            )
+
+        assert raised.value is error
+        assert not isinstance(error, WritesRefusedError)
+
+    @pytest.mark.parametrize(
+        "error", [redis.ConnectionError("reset"), redis.TimeoutError("slow")]
+    )
+    def test_a_redis_that_cannot_be_reached_is_raised_as_it_is(self, scripted, error):
+        scripted(error)
+
+        with pytest.raises(type(error)) as raised:
+            scan_store.claim_push(OWNER, SCAN_ID, fence="fence-1")
+
+        assert raised.value is error
+
+    def test_a_refused_write_is_still_a_redis_error(self):
+        """The upload, status and delete routes answer any ``RedisError`` with
+        "try again later"."""
+        assert issubclass(WritesRefusedError, redis.ResponseError)
+        assert issubclass(WritesRefusedError, redis.RedisError)
+
+
 class TestPushTokenCommands:
     def test_set_get_and_forget(self):
         client = MagicMock()
@@ -556,15 +666,14 @@ class TestAcceptOnRedis:
         with pytest.raises(ScanDeletedError):
             _accept_real()
 
-    def test_a_redis_that_refuses_writes_fails_the_recognise(self, redis_db):
+    @pytest.mark.parametrize("code", REFUSALS)
+    def test_a_redis_that_refuses_writes_fails_the_recognise(
+        self, redis_db, refusing_writes, code
+    ):
         """One that failed a snapshot, a replica after a failover, or one with
         too few replicas: it still serves reads."""
-        redis_db.config_set("min-replicas-to-write", 1)
-        try:
-            with pytest.raises(redis.ResponseError, match="NOREPLICAS"):
-                _recognise_real()
-        finally:
-            redis_db.config_set("min-replicas-to-write", 0)
+        with refusing_writes(code), pytest.raises(WritesRefusedError):
+            _recognise_real()
 
         assert redis_db.keys("scan:*") == []
 
@@ -964,6 +1073,71 @@ class TestPushClaimOnRedis:
         scan_store.commit_push(OWNER, SCAN_ID)
 
         assert finished_scan.hgetall(STATE).keys() == {b"status", b"deleted_ms"}
+
+
+@pytest.mark.redis
+@pytest.mark.parametrize("code", REFUSALS)
+class TestRefusedWritesOnRedis:
+    """A real Redis that serves reads and refuses writes, each way a default
+    Redis can be brought to it (see ``conftest.REFUSALS``)."""
+
+    def test_every_write_is_refused_as_such_and_changes_nothing(
+        self, redis_db, refusing_writes, code
+    ):
+        """A script meets the refusal at its first write, after its reads, so
+        it has changed nothing by then. A call with nothing to write is
+        answered as ever."""
+        _accept_real()
+        _claim()
+        scan_store.set_push_token(OWNER, "ExponentPushToken[a]")
+        before = redis_db.hgetall(STATE)
+        other_id = "1f8fad5b-d9cb-469f-a165-70867728950e"
+        writes = [
+            lambda: scan_store.release(OWNER, SCAN_ID, fence="fence-1"),
+            lambda: scan_store.commit(
+                OWNER, SCAN_ID, fence="fence-1", status="ready", receipt_json="{}"
+            ),
+            lambda: scan_store.delete(OWNER, SCAN_ID),
+            lambda: scan_store.recognise(OWNER, other_id, digest="digest-2"),
+            lambda: _accept_real(scan_id=other_id),
+            lambda: scan_store.set_push_token(OWNER, "ExponentPushToken[b]"),
+            lambda: scan_store.forget_push_token(OWNER),
+            lambda: scan_store.forget_push_token(OWNER, "ExponentPushToken[a]"),
+        ]
+
+        with refusing_writes(code):
+            for write in writes:
+                with pytest.raises(WritesRefusedError) as raised:
+                    write()
+                assert isinstance(raised.value.__cause__, redis.ResponseError)
+            assert _lookup_real() == (
+                ScanRecord("processing", CAPTURED_AT, None),
+                False,
+            )
+            assert scan_store.push_token(OWNER) == "ExponentPushToken[a]"
+            assert _claim(task_id="task-2", fence="fence-2") is None
+            assert _claim_push() is None
+
+        assert redis_db.hgetall(STATE) == before
+        assert redis_db.keys("scan:*") == [STATE.encode()]
+        assert scan_store.commit(
+            OWNER, SCAN_ID, fence="fence-1", status="ready", receipt_json="{}"
+        )
+
+    def test_a_push_cannot_be_claimed_or_recorded_meanwhile(
+        self, finished_scan, refusing_writes, code
+    ):
+        before = finished_scan.hgetall(STATE)
+
+        with refusing_writes(code):
+            with pytest.raises(WritesRefusedError):
+                _claim_push()
+            with pytest.raises(WritesRefusedError):
+                scan_store.commit_push(OWNER, SCAN_ID)
+            scan_store.release_push(OWNER, SCAN_ID, fence="push-1")
+
+        assert finished_scan.hgetall(STATE) == before
+        assert _claim_push() == FINISHED
 
 
 @pytest.mark.redis

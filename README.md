@@ -123,7 +123,7 @@ The app's status check does not wait for that: it queues the scan again as soon 
 A worker that is given the time to stop loses nothing, which is why its stop grace period matters (see [Deployment](#deployment)).
 A temporary failure (model provider, network, a photo download that timed out or got a `408`, a `429` or a `5xx`, the soft time limit) is retried twice, 15 and 60 seconds later; a scan gets at most three claims, then ends `failed`.
 A photo download that gets any other `4xx` means the photo is gone from Cloudinary, and the scan ends `failed` at once.
-A worker that cannot reach Redis to claim, release or commit a scan retries the message 30 seconds later instead of dropping it.
+A worker that cannot reach Redis to claim, release or commit a scan retries the message 30 seconds later instead of dropping it, and so does one whose Redis refuses writes for the moment (a snapshot it could not save, or a replica left at the address by a failover).
 A worker that loses its connection to the broker lets the scans it is reading finish; the message the broker then hands out again finds the scan held by the run still reading it, and finished once the claim's deadline has passed.
 A commit is first tried again within the run, and the scan store acknowledges the same fence committing twice, so a commit whose reply was lost still sends the push.
 A run that ends after its commit applied (every reply to it lost, or the soft time limit) leaves the push and the destroy to the retried message, which finds the scan finished and queues them.
@@ -837,6 +837,8 @@ settledown/
 - **A receipt image is required for a transaction** (the URL field is optional, but the OCR flow always provides it).
 - **LLM errors raise `ModelRetry`;** a failed translation is logged and the model translates the text itself, so a blocked translator never fails a scan.
 - **A Redis crash loses the scans in flight:** the app uploads them again the next time it opens, with no push for them, and a scan can be pushed twice when Redis comes back from an older snapshot (see [Flow 3](#flow-3---background-receipt-scans)).
+- **A Redis that refuses writes stops the worker:** the broker is the same Redis unless `CELERY_BROKER_URL` says otherwise, and Celery's Redis transport ends the worker when its read from the queue is refused (after a snapshot Redis could not save, or on a replica).
+  The worker has to be restarted (`restart: always` in `docker-compose.yml` does it), and the messages it held come back once the visibility timeout (15 minutes) has passed, so their scans and pushes are late, not lost.
 - **A push can be late or arrive twice:** when a worker dies while sending one, or cannot reach Redis around the send, the push goes out when its claim ends, about six minutes later, and a second time if the first had reached Expo (see [The push notification](#the-push-notification)).
 - **Some photos that never became a receipt stay on Cloudinary:** one hosted by an upload that could not store its scan, one whose scan expired unfinished or was lost by Redis, one whose scan was stored before Redis last restarted, and one whose destroy task could not be queued or kept failing (see [Flow 3](#flow-3---background-receipt-scans)).
 - **A background scan upload waits for Cloudinary:** a new scan is answered only once its photo is hosted, a Cloudinary outage makes every new upload a `503`, and a photo over the Cloudinary plan's size limit is a `413`, although it is under `RECEIPT_IMAGE_MAX_BYTES`.

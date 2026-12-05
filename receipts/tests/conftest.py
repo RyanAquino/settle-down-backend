@@ -16,7 +16,8 @@ When no Redis answers there, the tests skip with the reason; with
 import asyncio
 import functools
 import os
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from unittest.mock import patch
 
 import pytest
@@ -138,6 +139,43 @@ def redis_db(request: pytest.FixtureRequest) -> Iterator[redis.Redis]:
     finally:
         client.flushdb()
         client.close()
+
+
+REFUSALS = {
+    "NOREPLICAS": (
+        ("CONFIG", "SET", "min-replicas-to-write", "1"),
+        ("CONFIG", "SET", "min-replicas-to-write", "0"),
+    ),
+    "READONLY": (("REPLICAOF", "127.0.0.1", "1"), ("REPLICAOF", "NO", "ONE")),
+}
+"""How to make a Redis serve reads and refuse writes, by the error code it then
+answers a write with, and how to undo it: ask for a replica it does not have,
+or make it the replica of a master that is not there, as the Redis at the
+address can be after a failover. It keeps its data either way. A snapshot that
+cannot be saved (``MISCONF``) needs a Redis started for it, so that one is
+tested with the server's own words."""
+
+
+@pytest.fixture
+def refusing_writes(
+    redis_db: redis.Redis,
+) -> Callable[[str], AbstractContextManager[None]]:
+    """``with refusing_writes(code):`` has the test Redis refuse writes inside it.
+
+    ``code`` is a key of ``REFUSALS``. Writes are taken again on the way out,
+    so the flush after the test still works.
+    """
+
+    @contextmanager
+    def refuse(code: str) -> Iterator[None]:
+        start, stop = REFUSALS[code]
+        redis_db.execute_command(*start)
+        try:
+            yield
+        finally:
+            redis_db.execute_command(*stop)
+
+    return refuse
 
 
 @pytest.fixture

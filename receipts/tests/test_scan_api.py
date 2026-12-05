@@ -14,7 +14,7 @@ mocked at the edge of ``receipts.image_hosting`` and Expo at ``send_push``.
 import hashlib
 import json
 import logging
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -41,6 +41,7 @@ from receipts.image_hosting import (
 from receipts.scan_jobs import ScanUnavailableError, Submitted
 from receipts.scan_store import ScanConflictError, ScanDeletedError, ScanRecord
 from receipts.tasks import notify_scan, process_scan
+from receipts.tests.conftest import REFUSALS
 from receipts.transcription import ReceiptScan
 
 TOKEN = "test-app-token"
@@ -996,17 +997,22 @@ class TestOnRedis:
         published.assert_not_called()
         destroyed.assert_not_called()
 
+    @pytest.mark.parametrize("code", REFUSALS)
     def test_a_redis_that_refuses_writes_hosts_nothing(
-        self, client, redis_db, published, model_and_hosts, destroyed
+        self,
+        client,
+        redis_db,
+        published,
+        model_and_hosts,
+        destroyed,
+        refusing_writes,
+        code,
     ):
         """It still serves reads (a failed snapshot, a replica after a failover),
         so the upload fails before its photo is hosted: no retry leaves another
         photo on Cloudinary that nothing refers to."""
-        redis_db.config_set("min-replicas-to-write", 1)
-        try:
+        with refusing_writes(code):
             responses = [_put(client) for _ in range(3)]
-        finally:
-            redis_db.config_set("min-replicas-to-write", 0)
 
         assert [r.status_code for r in responses] == [503, 503, 503]
         assert [r["Retry-After"] for r in responses] == ["5", "5", "5"]
@@ -1285,3 +1291,95 @@ class TestPushOnRedis:
 
         expo.assert_not_called()
         assert finished_scan.hgetall(STATE).keys() == {b"status", b"deleted_ms"}
+
+
+@pytest.mark.redis
+@pytest.mark.usefixtures("worker_loop")
+@pytest.mark.parametrize("code", REFUSALS)
+class TestRefusedWritesOnRedis:
+    """A Redis that serves reads and refuses writes for a while never costs a
+    scan its message.
+
+    Celery acknowledges a task that raised, so where the broker still takes
+    writes (it is another server) the message would be gone: the scan stuck
+    until the phone asks, and its push never sent.
+    """
+
+    def test_a_scan_that_cannot_be_claimed_is_read_once_redis_takes_writes(
+        self, client, redis_db, published, model_and_hosts, refusing_writes, code
+    ):
+        assert _put(client).status_code == 202
+
+        with (
+            refusing_writes(code),
+            _delivered(process_scan, id="task-1"),
+            patch.object(process_scan, "retry", side_effect=Retry()) as retry,
+            pytest.raises(Retry),
+        ):
+            process_scan.run(OWNER, SCAN_ID)
+
+        assert retry.call_args.kwargs["countdown"] == 30
+        assert isinstance(retry.call_args.kwargs["exc"], scan_store.WritesRefusedError)
+        assert client.get(SCAN_URL, **_headers()).json()["status"] == "queued"
+        model_and_hosts.agent.run.assert_not_awaited()
+
+        notify = _run_worker()
+
+        notify.assert_called_once_with(OWNER, SCAN_ID)
+        assert client.get(SCAN_URL, **_headers()).json()["status"] == "ready"
+
+    def test_an_outcome_that_cannot_be_committed_is_read_again_when_the_claim_ends(
+        self, client, redis_db, published, model_and_hosts, refusing_writes, code
+    ):
+        """Redis stopped taking writes while the photo was read. The run keeps
+        its outcome through its tries, then the message is retried: it finds
+        the scan held by its own earlier run, and reads it again once that
+        claim has ended."""
+        assert _put(client).status_code == 202
+
+        with ExitStack() as refusal:
+
+            async def refused_during_the_read(prompt, deps):
+                refusal.enter_context(refusing_writes(code))
+                return SimpleNamespace(output=RECEIPT)
+
+            model_and_hosts.agent.run.side_effect = refused_during_the_read
+            with (
+                _delivered(process_scan, id="task-1"),
+                patch("receipts.tasks.time.sleep"),
+                patch.object(notify_scan, "delay") as notify,
+                patch.object(process_scan, "retry", side_effect=Retry()) as retry,
+                pytest.raises(Retry),
+            ):
+                process_scan.run(OWNER, SCAN_ID)
+
+        assert retry.call_args.kwargs["countdown"] == 30
+        notify.assert_not_called()
+        assert client.get(SCAN_URL, **_headers()).json()["status"] == "processing"
+
+        model_and_hosts.agent.run.side_effect = None
+        with (
+            _delivered(process_scan, id="task-1", retries=1),
+            patch.object(process_scan, "retry", side_effect=Retry()) as retry,
+            pytest.raises(Retry),
+        ):
+            process_scan.run(OWNER, SCAN_ID)
+        assert 355 <= retry.call_args.kwargs["countdown"] <= 361
+
+        redis_db.hset(STATE, "deadline_ms", 1)
+        notify = _run_worker()
+
+        notify.assert_called_once_with(OWNER, SCAN_ID)
+        assert client.get(SCAN_URL, **_headers()).json()["status"] == "ready"
+        assert model_and_hosts.agent.run.await_count == 2
+
+    def test_a_push_that_cannot_be_claimed_is_sent_once_redis_takes_writes(
+        self, finished_scan, expo, refusing_writes, code
+    ):
+        with refusing_writes(code):
+            assert _deliver_push() == 30
+        expo.assert_not_called()
+
+        assert _deliver_push(retries=1) is None
+
+        expo.assert_called_once()

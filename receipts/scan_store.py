@@ -8,7 +8,9 @@ message is only a hint to look at a scan; what happens to it is decided here.
 
 Every change is one Lua script, so it is atomic, and every timestamp comes
 from Redis's own clock (``TIME``), so the web service and the worker never
-compare clocks.
+compare clocks. A Redis that answers but takes no writes for now raises
+``WritesRefusedError`` from any call with something to write, before the call
+has changed anything.
 
 A scan keeps the run ID of the Redis process that stored it. Redis restarts
 from its last snapshot, which can hold a scan that finished since as still
@@ -60,7 +62,9 @@ and ``delete`` leave ``photo_id`` out for any other.
 """
 
 import math
-from collections.abc import Sequence
+import re
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Literal, cast, get_args
 
@@ -87,6 +91,19 @@ RESERVATION_SECONDS = 60
 """How long ``recognise`` reserves a new ID; a scan accepted after it expired
 is stored all the same, so it only bounds what a failed upload leaves."""
 CLAIM_GRACE_SECONDS = 60
+
+
+class WritesRefusedError(redis.ResponseError):
+    """Redis answered, but it takes no writes for now.
+
+    It could not save a snapshot (``MISCONF``, with Redis's default
+    ``stop-writes-on-bgsave-error``), it is a replica, as the one at the
+    address can be after a failover (``READONLY``), or it has too few replicas
+    (``NOREPLICAS``). That says nothing about the scan or about the call that
+    met it, and it passes when Redis takes writes again, so a caller can treat
+    it as a Redis it cannot reach. Any other ``ResponseError`` is a fault in
+    the call itself.
+    """
 
 
 class ScanDeletedError(Exception):
@@ -427,8 +444,29 @@ return 0
 """
 
 
-def _connection() -> redis.Redis:
-    return cast(redis.Redis, get_redis_connection())
+_REFUSED_WRITE = re.compile(
+    r"(?:Error running script .*: -)?(?:MISCONF|NOREPLICAS|READONLY) "
+)
+"""How Redis words a write it refuses for now, where redis-py has no exception
+for it. ``MISCONF`` and ``NOREPLICAS`` have none, and their code starts the
+message. Redis 6 words what a script met as ``Error running script (...): ...:
+-READONLY ...``, which hides the code redis-py goes by, so there a script on a
+replica raises a plain ``ResponseError`` as well."""
+
+
+@contextmanager
+def _redis() -> Iterator[redis.Redis]:
+    """The Redis connection, for one scan store call.
+
+    A write Redis refuses for now is raised as ``WritesRefusedError``, and
+    every other error as it is.
+    """
+    try:
+        yield cast(redis.Redis, get_redis_connection())
+    except redis.ResponseError as error:
+        if isinstance(error, redis.ReadOnlyError) or _REFUSED_WRITE.match(str(error)):
+            raise WritesRefusedError(str(error)) from error
+        raise
 
 
 def _state_key(owner: str, scan_id: str) -> str:
@@ -440,7 +478,8 @@ def _push_token_key(owner: str) -> str:
 
 
 def _run(script: str, keys: Sequence[str], args: Sequence[str | int]) -> object:
-    return _connection().register_script(script)(keys=list(keys), args=list(args))
+    with _redis() as connection:
+        return connection.register_script(script)(keys=list(keys), args=list(args))
 
 
 def _hold_ms() -> int:
@@ -728,17 +767,20 @@ def release_push(owner: str, scan_id: str, *, fence: str) -> None:
 
 
 def set_push_token(owner: str, token: str) -> None:
-    _connection().set(_push_token_key(owner), token, ex=PUSH_TOKEN_TTL_SECONDS)
+    with _redis() as connection:
+        connection.set(_push_token_key(owner), token, ex=PUSH_TOKEN_TTL_SECONDS)
 
 
 def push_token(owner: str) -> str | None:
-    token = _connection().get(_push_token_key(owner))
+    with _redis() as connection:
+        token = connection.get(_push_token_key(owner))
     return None if token is None else _text(token)
 
 
 def forget_push_token(owner: str, token: str | None = None) -> None:
     """Forget the owner's push token; with ``token``, only while it is that one."""
     if token is None:
-        _connection().delete(_push_token_key(owner))
+        with _redis() as connection:
+            connection.delete(_push_token_key(owner))
     else:
         _run(_DELETE_IF_UNCHANGED, (_push_token_key(owner),), (token,))

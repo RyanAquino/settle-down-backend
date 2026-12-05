@@ -30,7 +30,14 @@ from receipts import tasks
 from receipts.allocation import TranscriptionError
 from receipts.expo_push import PushTemporaryError
 from receipts.image_hosting import PhotoGoneError, download_receipt_image
-from receipts.scan_store import AlreadyFinished, Claim, FinishedScan, Held, PushHeld
+from receipts.scan_store import (
+    AlreadyFinished,
+    Claim,
+    FinishedScan,
+    Held,
+    PushHeld,
+    WritesRefusedError,
+)
 from receipts.schemas import OCRReceiptPostOut
 from receipts.tasks import (
     DESTROY_RETRY_COUNTDOWNS,
@@ -44,6 +51,14 @@ from receipts.tasks import (
 )
 
 pytestmark = pytest.mark.usefixtures("worker_loop")
+
+STORE_UNAVAILABLE = [
+    redis.ConnectionError("reset"),
+    redis.TimeoutError("slow"),
+    WritesRefusedError("MISCONF Redis is configured to save RDB snapshots"),
+]
+"""What a scan store call raises when Redis cannot serve it for now: it cannot
+be reached, it is too slow, or it refuses writes."""
 
 OWNER = "8d1f2b8e-5f6a-4c47-9a39-0d6a3f0b7c11"
 SCAN_ID = "0f8fad5b-d9cb-469f-a165-70867728950e"
@@ -523,15 +538,15 @@ class TestProcessScan:
         notify.assert_not_called()
         destroy.assert_not_called()
 
-    @pytest.mark.parametrize(
-        "error", [redis.ConnectionError("reset"), redis.TimeoutError("slow")]
-    )
+    @pytest.mark.parametrize("error", STORE_UNAVAILABLE)
     @pytest.mark.parametrize("step", ["claim", "release", "commit"])
     def test_a_redis_call_that_fails_retries_the_message_instead_of_ending_it(
         self, store, pipeline, notify, step, error, caplog
     ):
         """Celery acknowledges a task that raised, which would strand the scan.
-        The outcome is kept while the commit is tried again in this run."""
+        The outcome is kept while the commit is tried again in this run. A
+        Redis that refuses writes for now (a snapshot it could not save, a
+        replica after a failover) is as temporary as one that is unreachable."""
         if step == "release":
             pipeline.side_effect = ModelHTTPError(503, "model")
         getattr(store, step).side_effect = error
@@ -556,10 +571,11 @@ class TestProcessScan:
             ]
             pipeline.assert_awaited_once()
 
+    @pytest.mark.parametrize("error", STORE_UNAVAILABLE)
     def test_a_commit_that_fails_once_is_tried_again_with_the_same_fence(
-        self, store, pipeline, notify
+        self, store, pipeline, notify, error
     ):
-        store.commit.side_effect = [redis.TimeoutError("slow"), True]
+        store.commit.side_effect = [error, True]
 
         with patch("receipts.tasks.time.sleep") as sleep:
             _process()
@@ -584,18 +600,24 @@ class TestProcessScan:
         retry.assert_called_once_with(countdown=tasks.REDIS_RETRY_COUNTDOWN, exc=error)
         store.commit.assert_called_once()
 
+    @pytest.mark.parametrize("step", ["claim", "commit"])
     def test_a_redis_error_that_is_not_transient_ends_the_task(
-        self, store, pipeline, notify
+        self, store, pipeline, notify, step
     ):
-        store.claim.side_effect = redis.ResponseError("WRONGTYPE")
+        """Redis answered that the call itself is at fault, which no retry gets
+        past: a script bug must not loop for good."""
+        getattr(store, step).side_effect = redis.ResponseError("WRONGTYPE")
 
         with (
             patch.object(process_scan, "retry") as retry,
+            patch("receipts.tasks.time.sleep") as sleep,
             pytest.raises(redis.ResponseError),
         ):
             _process()
 
         retry.assert_not_called()
+        sleep.assert_not_called()
+        getattr(store, step).assert_called_once()
 
     def test_a_push_that_cannot_be_queued_is_logged(
         self, store, pipeline, notify, caplog
@@ -835,9 +857,7 @@ class TestNotifyScan:
         visibility = settings.CELERY_BROKER_TRANSPORT_OPTIONS["visibility_timeout"]
         assert countdown < visibility
 
-    @pytest.mark.parametrize(
-        "error", [redis.ConnectionError("reset"), redis.TimeoutError("slow")]
-    )
+    @pytest.mark.parametrize("error", STORE_UNAVAILABLE)
     @pytest.mark.parametrize("step", ["push_token", "claim_push"])
     def test_a_redis_call_that_fails_is_retried_like_a_temporary_failure(
         self, notified, push, step, error
@@ -860,6 +880,22 @@ class TestNotifyScan:
             assert [c.args for c in sleep.call_args_list] == [
                 (pause,) for pause in tasks.STORE_RETRY_PAUSES
             ]
+
+    def test_a_redis_error_that_is_not_transient_ends_the_task(self, notified, push):
+        """A fault in the call itself, which a retry would only repeat."""
+        notified.claim_push.side_effect = redis.ResponseError("WRONGTYPE")
+
+        with (
+            patch.object(notify_scan, "retry") as retry,
+            patch("receipts.tasks.time.sleep") as sleep,
+            pytest.raises(redis.ResponseError),
+        ):
+            _notify()
+
+        retry.assert_not_called()
+        sleep.assert_not_called()
+        notified.claim_push.assert_called_once()
+        push.assert_not_called()
 
     def test_a_push_claim_whose_reply_was_lost_is_asked_for_again(
         self, notified, push, caplog
@@ -887,12 +923,14 @@ class TestNotifyScan:
             f"Could not claim the push of scan {SCAN_ID}; trying again in 0.5 s"
         )
 
-    def test_a_push_that_cannot_be_given_back_is_still_retried(self, notified, push):
+    @pytest.mark.parametrize("error", STORE_UNAVAILABLE)
+    def test_a_push_that_cannot_be_given_back_is_still_retried(
+        self, notified, push, error
+    ):
         """Expo could not take the push and Redis cannot be reached to give it
         back, however often the run tries: the message is retried all the
         same, and its retry finds the push held until the claim ends."""
         push.side_effect = PushTemporaryError("503")
-        error = redis.ConnectionError("reset")
         notified.release_push.side_effect = error
 
         with (
@@ -921,15 +959,16 @@ class TestNotifyScan:
         assert first == second
         retry.assert_called_once_with(countdown=30, exc=error)
 
+    @pytest.mark.parametrize("error", STORE_UNAVAILABLE)
     @pytest.mark.parametrize("delivery", ["sent", "device_not_registered"])
     def test_a_push_that_was_sent_but_not_recorded_is_not_sent_again(
-        self, notified, push, delivery, caplog
+        self, notified, push, delivery, error, caplog
     ):
         """Redis cannot be reached to record it: failing the run would have its
         retry send the push a second time for certain, so the run ends, and
         what a ticket still asks for (forgetting a dead token) is done."""
         push.return_value = delivery
-        notified.commit_push.side_effect = redis.ConnectionError("reset")
+        notified.commit_push.side_effect = error
 
         with (
             patch.object(notify_scan, "retry") as retry,
