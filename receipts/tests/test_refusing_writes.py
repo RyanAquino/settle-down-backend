@@ -11,7 +11,7 @@ from contextlib import ExitStack
 import pytest
 import redis
 
-from receipts.tests.conftest import REFUSALS, empty
+from receipts.tests.conftest import REFUSALS, an_empty_database
 
 pytestmark = [pytest.mark.redis, pytest.mark.parametrize("code", REFUSALS)]
 
@@ -78,14 +78,16 @@ def test_blocks_that_overlap_leave_the_server_as_the_first_found_it(
 
 
 def test_a_server_left_refusing_writes_fails_a_test_with_how_to_put_it_back(
-    redis_db, refusing_writes, code
+    refusing_writes, code
 ):
-    """As a run killed inside the block leaves the server. Before, every redis
-    test after that ended in the flush that starts it, on the server's bare
-    error under redis-py's traceback, with no word of the fixture or of the
-    commands that put the server back."""
+    """As a run killed inside the block leaves the server. The next test then
+    asks for its database as every redis test does: ``an_empty_database`` is
+    what ``redis_db`` runs before one. Before, every redis test after that
+    ended in the flush that starts it, on the server's bare error under
+    redis-py's traceback, with no word of the fixture or of the commands that
+    put the server back."""
     with refusing_writes(code), pytest.raises(pytest.fail.Exception) as failed:
-        empty(redis_db)
+        an_empty_database()
 
     assert "CONFIG SET min-replicas-to-write 0" in str(failed.value)
     assert "REPLICAOF NO ONE" in str(failed.value)

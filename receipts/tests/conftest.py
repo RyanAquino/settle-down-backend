@@ -146,16 +146,22 @@ def _no_real_cloudinary() -> Iterator[None]:
         yield
 
 
-@pytest.fixture
-def redis_db(request: pytest.FixtureRequest) -> Iterator[redis.Redis]:
-    """An empty test database, also used as the cache the scan store runs on.
+def an_empty_database() -> redis.Redis:
+    """A client of the test database, emptied: all ``redis_db`` does to the
+    server before a test.
 
-    Only ever on a server the app does not use, so a test can flush the
-    database, or change the whole server, without the app noticing. A server
-    that refuses the flush fails the test with how to put it back (``empty``).
+    A database that cannot be used ends the test instead, with the reason and
+    with the client closed. No Redis answering there is a skip, or a failure
+    with ``REQUIRE_REDIS=1``. A server the app uses is a failure
+    (``refuse_an_app_server``), and so is one that refuses the flush
+    (``empty``).
+
+    It is a function of its own, and not the fixture's first lines, so that a
+    test can call it while the server refuses writes. A fixture has run by
+    the time its test starts, so no test could show ``redis_db`` such a
+    server, and its flush could go back to a bare ``flushdb`` with every test
+    passing.
     """
-    if request.node.get_closest_marker("redis") is None:
-        pytest.fail("A test using a real Redis must be marked redis")
     client = redis.Redis.from_url(REDIS_TEST_URL)
     try:
         client.ping()
@@ -170,6 +176,20 @@ def redis_db(request: pytest.FixtureRequest) -> Iterator[redis.Redis]:
     except pytest.fail.Exception:
         client.close()
         raise
+    return client
+
+
+@pytest.fixture
+def redis_db(request: pytest.FixtureRequest) -> Iterator[redis.Redis]:
+    """An empty test database, also used as the cache the scan store runs on.
+
+    Only ever on a server the app does not use, so a test can flush the
+    database, or change the whole server, without the app noticing. A server
+    that refuses the flush fails the test with how to put it back (``empty``).
+    """
+    if request.node.get_closest_marker("redis") is None:
+        pytest.fail("A test using a real Redis must be marked redis")
+    client = an_empty_database()
     caches = {
         "default": {
             **settings.CACHES["default"],
