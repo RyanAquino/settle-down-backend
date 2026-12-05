@@ -82,7 +82,10 @@ Background scans: a Celery worker reads the photos the web service accepted.
   strategy makes it look at ``push`` first.
 - ``CELERY_TASK_SOFT_TIME_LIMIT`` and ``CELERY_TASK_TIME_LIMIT``: a scan's
   deadline. The soft limit interrupts the scan, which then retries; the hard
-  limit kills the child.
+  limit kills the child. A worker that is stopped waits for the scans it is
+  reading, so whatever stops it must wait longer than the hard limit before
+  it kills: the compose worker's ``stop_grace_period`` (pinned to this limit
+  by ``test_celery.py``) and Railway's draining time (README, Deployment).
 - ``CELERY_BROKER_TRANSPORT_OPTIONS``: an unacknowledged message comes back
   after ``visibility_timeout`` seconds, so it sits above the hard time limit
   plus the longest retry countdown. An ETA retry also waits unacknowledged

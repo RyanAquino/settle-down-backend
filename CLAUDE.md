@@ -115,7 +115,7 @@ The contract the app is built against is `openapi.json` plus the README's API re
   A command or script feature newer than that raises the minimum in the README and here.
 - **Fencing.** `claim` moves `queued` to `processing` with a fresh fence and a deadline (hard limit + 60 s); `commit` and `release` only apply while the fence matches, and `delete` replaces the hash with a tombstone, so a worker still reading a deleted scan loses.
   A claim also takes back a scan past its deadline.
-  A message with the live claim's own task ID (a copy the visibility timeout put back while the first delivery still waited for a worker child, or a redelivery after its worker died) gets `scan_store.Held` and retries at the deadline, so a live claim is never taken.
+  A message with the live claim's own task ID (a copy the visibility timeout put back while the first delivery still waited for a worker child, a redelivery after its child died, or one after its worker lost the broker connection) gets `scan_store.Held` and retries at the deadline, so a live claim is never taken.
 - **A failed scan store call never ends a task.** Celery acknowledges a task that raised, which would leave the scan stuck until the phone asks, with no push.
   `process_scan` retries its message on a dropped connection or a timeout (`redis.ConnectionError`, `redis.TimeoutError`) or the soft limit outside the read (`tasks.REDIS_RETRY_COUNTDOWN`), and `notify_scan` retries them like a temporary push failure; a `ResponseError` is a bug and still ends the task.
   A commit is first tried again within the run (`tasks.COMMIT_RETRY_PAUSES`), and `_COMMIT` stores `committed_fence` and acknowledges the same fence again, so a lost reply still queues the push.
@@ -145,7 +145,14 @@ The contract the app is built against is `openapi.json` plus the README's API re
 - `notify_scan` is routed to its own `push` queue (`CELERY_TASK_ROUTES`), and `CELERY_TASK_QUEUES` declares `push` before `celery` with `queue_order_strategy: priority`, so a worker's BRPOP looks at pushes first and a push never waits behind queued scans.
   A worker started without `-Q` consumes every declared queue; never start one with `-Q celery`, or pushes are never sent.
 - `task_acks_late` + `task_reject_on_worker_lost` + `task_acks_on_timeout = False` redeliver a killed worker's scan.
+  A dead child's message is requeued at once, finds the scan `Held` and claims it when the deadline has passed (361 s after the first claim).
+  A whole worker that is killed puts nothing back: kombu restores its unacknowledged messages (the scans being read, and every ETA retry it held in memory) only once they are older than `visibility_timeout`, on a sweep a running worker makes about every 100 s (`unacked_restore_interval` x `unacked_restore_throttle`), so 900 to 1000 s after their delivery, unless the app's `GET` re-queues the scan at its deadline first.
   Don't set `task_acks_on_failure_or_timeout`: Celery 5.7 deprecates it with a `CPendingDeprecationWarning`, which fails the suite.
+- **A stopped worker needs longer than the hard time limit.**
+  SIGTERM, which `uv run` forwards as the container's PID 1, starts Celery's warm shutdown: it takes no more messages, waits for the scans being read (each ends within `CELERY_TASK_TIME_LIMIT`) and puts the ETA retries it holds back on their queues, which took about 2 s after the last scan when measured.
+  A SIGKILL before that is the killed worker above, on every deploy.
+  So the compose worker has `stop_grace_period: 330s`, which `test_celery.py` pins at the hard limit plus 30 s or more, and the Railway worker needs `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=330` (Railway's default is 0, a SIGKILL right after the SIGTERM; see README, Deployment).
+  Raise both with the hard time limit.
 - **A lost broker connection never kills a running scan.**
   `worker_cancel_long_running_tasks_on_connection_loss` is not set, which leaves it off: the scans being read finish, and the copy the broker redelivers under the same task ID finds the scan `Held`, looks again at the deadline and finds it finished.
   On, every broker reconnect (a Redis restart, a failover, a dropped connection) killed them, and each was read again only at its claim's deadline, six minutes later, on a second claim and a second model call.

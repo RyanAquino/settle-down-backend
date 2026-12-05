@@ -116,7 +116,11 @@ Background scans (Flow 3) run the same read, allocation and response (`receipts.
 ```
 
 The scan state in Redis is the source of truth, and a Celery message is only a hint to look at it.
-A worker that dies leaves its message to be redelivered, and the redelivered message takes the scan back once the claim's deadline (the hard time limit plus a minute) has passed; until then it never touches a claim that may still commit.
+A worker child that dies has its message put back at once; the redelivered message finds the scan held, and takes it back once the claim's deadline (the hard time limit plus a minute) has passed, so it never touches a claim that may still commit.
+A whole worker that is killed puts nothing back: the broker hands its messages out again only once they are older than its visibility timeout (15 minutes), which a running worker checks about every 100 seconds.
+The scan it was reading is then read again 15 to 17 minutes after it was claimed, and the retries it was holding for later wait as long.
+The app's status check does not wait for that: it queues the scan again as soon as the claim's deadline has passed.
+A worker that is given the time to stop loses nothing, which is why its stop grace period matters (see [Deployment](#deployment)).
 A temporary failure (model provider, network, a photo download that timed out or got a `408`, a `429` or a `5xx`, the soft time limit) is retried twice, 15 and 60 seconds later; a scan gets at most three claims, then ends `failed`.
 A photo download that gets any other `4xx` means the photo is gone from Cloudinary, and the scan ends `failed` at once.
 A worker that cannot reach Redis to claim, release or commit a scan retries the message 30 seconds later instead of dropping it.
@@ -243,6 +247,7 @@ docker compose up --build
 ```
 
 The `worker` service runs `celery -A settledown worker --concurrency 2` from the same image, with the same environment as the app.
+Compose gives it 330 seconds to stop (`stop_grace_period`), above a scan's hard time limit, so `docker compose stop`, `restart` and `up --build` let the scans being read finish instead of killing them (see [Deployment](#deployment)).
 
 The image holds no secrets: `.env` is excluded from the build, and Compose passes it to the app at run time when there is one, so `APP_AUTH` and the upstream credentials come from it.
 Compose parses `.env` itself and expands `$` in unquoted and double-quoted values, so single-quote a value that contains `$`; `load_dotenv` reads single quotes the same way.
@@ -258,11 +263,12 @@ docker build -t settledown .
 docker network create settledown
 docker run -d --name redis --network settledown redis:8
 docker run -p 8000:8000 --network settledown --env-file .env -e REDIS_URL=redis://redis:6379/1 settledown
-docker run -d --network settledown --env-file .env -e REDIS_URL=redis://redis:6379/1 settledown \
+docker run -d --network settledown --env-file .env -e REDIS_URL=redis://redis:6379/1 --stop-timeout 330 settledown \
   uv run --no-sync celery -A settledown worker --concurrency 2
 ```
 
 `docker run --env-file` keeps quotes as part of a value, so this recipe needs `.env` values written without quotes.
+`--stop-timeout 330` is the worker's stop grace period, as in `docker-compose.yml`.
 
 ## API Reference
 
@@ -750,6 +756,11 @@ Production runs on Railway, from the one image this repository builds:
 - **Worker service:** the same image, started with `uv run --no-sync celery -A settledown worker --concurrency 2`, with the same variables as the web service.
   Leave out `-Q`: without it the worker consumes both of its queues, `push` and `celery`.
   Each prefork child runs one long-lived event loop for its scans.
+  Set the service variable `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` to `330` on it (the service's draining time, `deploy.drainingSeconds` in config as code).
+  When a new deployment replaces the worker, Railway sends the old one `SIGTERM`, and `SIGKILL` once the draining time is over, which is 0 seconds by default.
+  Celery answers `SIGTERM` with a warm shutdown: it takes no more messages, waits for the scans being read, each of which ends within the hard time limit (300 s), and puts back the retries it holds for later.
+  A worker killed before that leaves those scans `processing` and their messages unacknowledged, so each deploy leaves the scans it interrupts unread for 15 to 17 minutes, unless the app asks first (see [Flow 3](#flow-3---background-receipt-scans)).
+  Docker Compose gives the worker the same time with `stop_grace_period`; raise both with the hard time limit.
 - **Redis:** 6.0 or later, with its default configuration.
   The broker uses database 2 of the same Redis unless `CELERY_BROKER_URL` says otherwise.
   Redis keeps each scan's state and its photo's Cloudinary URL and public ID, never the photo, so its memory stays small.
@@ -758,7 +769,7 @@ Production runs on Railway, from the one image this repository builds:
   Without them every background scan upload is a `503`.
 - **Optional:** `EXPO_ACCESS_TOKEN`, when Expo push security is enabled.
 
-The broker's visibility timeout (900 s) sits above the hard time limit (300 s) plus the longest retry countdown, so a message normally comes back only when its worker is gone.
+The broker's visibility timeout (900 s) sits above the hard time limit (300 s) plus the longest retry countdown, so a message normally comes back that way only when its worker was killed without the time to stop.
 It can still come back while its first delivery waits unacknowledged for a free worker child, for example when many retries fall due at once; the copy then finds the scan held by that delivery and looks again at the claim's deadline, and a push is claimed before it is sent, so neither runs twice.
 
 ## Project Structure

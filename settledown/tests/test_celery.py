@@ -1,6 +1,9 @@
 """The Celery app the background scan worker runs, and where its broker lives."""
 
+import re
+
 import pytest
+import yaml
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from kombu.transport.redis import Transport
@@ -78,6 +81,33 @@ class TestWorkerConfiguration:
         conf = celery_app.conf
 
         assert conf.worker_cancel_long_running_tasks_on_connection_loss is False
+
+    def test_a_stopped_worker_gets_time_to_finish_its_scans(self):
+        """Compose waits out the hard time limit before it kills a stopped worker.
+
+        Celery answers SIGTERM with a warm shutdown: it takes no more
+        messages, waits for the scans being read, each of which ends within
+        the hard time limit, then puts back the retries it holds for later.
+        That took about 2 seconds after the last scan when measured, so the
+        grace period keeps half a minute above the limit.
+
+        Without one, Docker killed the worker seconds into its shutdown, on
+        every restart and redeploy. A killed worker's messages come back only
+        after the visibility timeout, so each scan it was reading, and each
+        retry it held, waited 15 minutes or more.
+
+        The grace period is written in whole seconds (``330s``), the one form
+        read here.
+        """
+        compose = yaml.safe_load(
+            (settings.BASE_DIR / "docker-compose.yml").read_text(encoding="utf-8")
+        )
+        grace = re.fullmatch(
+            r"(\d+)s", compose["services"]["worker"]["stop_grace_period"]
+        )
+
+        assert grace is not None
+        assert int(grace[1]) >= celery_app.conf.task_time_limit + 30
 
     def test_the_visibility_timeout_outlasts_the_hard_limit_and_every_countdown(
         self,
