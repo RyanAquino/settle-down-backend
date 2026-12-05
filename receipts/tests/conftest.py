@@ -14,7 +14,9 @@ throwaway one::
 The ``redis_db`` fixture refuses database 0 and every database of a server
 the app's own ``REDIS_URL`` or broker reaches, however the URL writes it.
 That is all it can see, so share the server with nothing else, and with no
-second test run at the same time.
+second test run at the same time. A run killed while the server refuses
+writes leaves it refusing them, and every redis test then fails with the
+commands that put it back.
 
 When no Redis answers there, the tests skip with the reason; with
 ``REQUIRE_REDIS=1`` (as in CI) they fail instead.
@@ -84,6 +86,34 @@ def _unusable(reason: str) -> None:
     pytest.skip(f"{reason}; set REDIS_TEST_URL, or REQUIRE_REDIS=1 to fail instead")
 
 
+def empty(database: redis.Redis) -> None:
+    """Flush the test database, or fail with how to put its server back.
+
+    A Redis that answers and refuses the flush refuses every write. A test
+    run killed inside ``refusing_writes`` left it so, or a second run on the
+    server is inside such a block right now. The server's own error names
+    neither, and every redis test would end on it under redis-py's traceback.
+    So the failure names both and the commands that put the server back, has
+    no traceback, and is raised outside the handler, where pytest prints it
+    alone instead of after the error it already quotes.
+    """
+    try:
+        database.flushdb()
+    except redis.ResponseError as refusal:
+        refused = str(refusal)
+    else:
+        return
+    pytest.fail(
+        f"The Redis at REDIS_TEST_URL {REDIS_TEST_URL} refuses writes: {refused}\n"
+        "A test run killed inside refusing_writes leaves it so, until CONFIG SET "
+        "min-replicas-to-write 0 (NOREPLICAS) or REPLICAOF NO ONE (a read only "
+        "replica) puts it back, or it restarts.\n"
+        "A second test run on the server has it so for a moment: the redis "
+        "tests need the server to themselves.",
+        pytrace=False,
+    )
+
+
 @pytest.fixture(autouse=True)
 def _no_real_broker() -> Iterator[None]:
     """Fail a test that would publish a real Celery message.
@@ -121,7 +151,8 @@ def redis_db(request: pytest.FixtureRequest) -> Iterator[redis.Redis]:
     """An empty test database, also used as the cache the scan store runs on.
 
     Only ever on a server the app does not use, so a test can flush the
-    database, or change the whole server, without the app noticing.
+    database, or change the whole server, without the app noticing. A server
+    that refuses the flush fails the test with how to put it back (``empty``).
     """
     if request.node.get_closest_marker("redis") is None:
         pytest.fail("A test using a real Redis must be marked redis")
@@ -135,10 +166,10 @@ def redis_db(request: pytest.FixtureRequest) -> Iterator[redis.Redis]:
         refuse_an_app_server(
             REDIS_TEST_URL, (settings.REDIS_URL, settings.CELERY_BROKER_URL)
         )
+        empty(client)
     except pytest.fail.Exception:
         client.close()
         raise
-    client.flushdb()
     caches = {
         "default": {
             **settings.CACHES["default"],
@@ -240,7 +271,7 @@ def refusing_writes(
     this run's refusal early but never leaves the server refusing. Only a run
     killed inside the block does, until the server is put back by hand
     (``CONFIG SET min-replicas-to-write 0``, ``REPLICAOF NO ONE``) or
-    restarts.
+    restarts, and until then every redis test fails saying so (``empty``).
     """
 
     def refuse(code: str) -> AbstractContextManager[None]:

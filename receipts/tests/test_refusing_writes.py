@@ -2,7 +2,8 @@
 
 It must leave the server as it found it, whatever happens in its block, or
 every test after it is refused its writes. That holds for each way it has of
-making the server refuse them (``conftest.REFUSALS``).
+making the server refuse them (``conftest.REFUSALS``). A run killed inside a
+block still leaves the server refusing, and then ``redis_db`` says so.
 """
 
 from contextlib import ExitStack
@@ -10,7 +11,7 @@ from contextlib import ExitStack
 import pytest
 import redis
 
-from receipts.tests.conftest import REFUSALS
+from receipts.tests.conftest import REFUSALS, empty
 
 pytestmark = [pytest.mark.redis, pytest.mark.parametrize("code", REFUSALS)]
 
@@ -74,3 +75,19 @@ def test_blocks_that_overlap_leave_the_server_as_the_first_found_it(
             first_run.close()
 
     redis_db.set("key", "value")
+
+
+def test_a_server_left_refusing_writes_fails_a_test_with_how_to_put_it_back(
+    redis_db, refusing_writes, code
+):
+    """As a run killed inside the block leaves the server. Before, every redis
+    test after that ended in the flush that starts it, on the server's bare
+    error under redis-py's traceback, with no word of the fixture or of the
+    commands that put the server back."""
+    with refusing_writes(code), pytest.raises(pytest.fail.Exception) as failed:
+        empty(redis_db)
+
+    assert "CONFIG SET min-replicas-to-write 0" in str(failed.value)
+    assert "REPLICAOF NO ONE" in str(failed.value)
+    assert not failed.value.pytrace
+    assert failed.value.__context__ is None

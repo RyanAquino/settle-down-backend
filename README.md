@@ -699,6 +699,7 @@ The suite is strict on purpose:
   They flush their database before and after each test, and the `refusing_writes` fixture makes the whole server refuse writes for a moment (with `min-replicas-to-write`, or as the replica of a master that is not there, each put back as it was found), which every client of every database on it feels, so a spare database on the app's Redis is not enough.
   They refuse database 0 and every database of a server the app's `REDIS_URL` or broker reaches, however the URL writes it (the servers are compared by identity, their `run_id`).
   That is all they can see, so share the test server with nothing else, and with no second test run at the same time.
+  A test run killed while the server refuses writes leaves it refusing them: every redis test then fails with the two commands that put it back (`CONFIG SET min-replicas-to-write 0`, `REPLICAOF NO ONE`), until one of them or a restart does.
   Coverage reaches 100% without them, so a run without Redis still passes the gate.
 
 ### API contract snapshot
