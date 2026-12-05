@@ -67,6 +67,15 @@ Background scans: a Celery worker reads the photos the web service accepted.
   hard time limit kills) leaves it to be redelivered.
 - ``CELERY_WORKER_PREFETCH_MULTIPLIER``: one scan at a time per child, since
   a prefetched scan would wait behind a slow one.
+- ``CELERY_WORKER_CANCEL_LONG_RUNNING_TASKS_ON_CONNECTION_LOSS`` is not set,
+  which leaves it off: a worker that loses its broker connection lets its
+  running scans finish. On, every broker reconnect killed them, and each was
+  read again only at its claim's deadline, six minutes later, on a second
+  claim and a second model call. The copy the broker redelivers needs no
+  such kill: it finds the scan held, looks again at the deadline and finds
+  it finished. Celery 6.0 turns the setting on by default, so
+  ``test_celery.py`` pins the value in effect, and that upgrade fails until
+  it is set off here.
 - ``CELERY_TASK_QUEUES``: pushes have their own queue, so one never waits
   behind the scans queued before it. A worker started without ``-Q``
   consumes every queue declared here, and the ``priority`` queue order
@@ -252,7 +261,6 @@ CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
 CELERY_TASK_ACKS_LATE = True
 CELERY_TASK_REJECT_ON_WORKER_LOST = True
 CELERY_TASK_ACKS_ON_TIMEOUT = False
-CELERY_WORKER_CANCEL_LONG_RUNNING_TASKS_ON_CONNECTION_LOSS = True
 CELERY_WORKER_PREFETCH_MULTIPLIER = 1
 CELERY_TASK_QUEUES = (Queue("push"), Queue("celery"))
 CELERY_TASK_ROUTES = {"receipts.notify_scan": {"queue": "push"}}

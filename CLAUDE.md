@@ -146,6 +146,11 @@ The contract the app is built against is `openapi.json` plus the README's API re
   A worker started without `-Q` consumes every declared queue; never start one with `-Q celery`, or pushes are never sent.
 - `task_acks_late` + `task_reject_on_worker_lost` + `task_acks_on_timeout = False` redeliver a killed worker's scan.
   Don't set `task_acks_on_failure_or_timeout`: Celery 5.7 deprecates it with a `CPendingDeprecationWarning`, which fails the suite.
+- **A lost broker connection never kills a running scan.**
+  `worker_cancel_long_running_tasks_on_connection_loss` is not set, which leaves it off: the scans being read finish, and the copy the broker redelivers under the same task ID finds the scan `Held`, looks again at the deadline and finds it finished.
+  On, every broker reconnect (a Redis restart, a failover, a dropped connection) killed them, and each was read again only at its claim's deadline, six minutes later, on a second claim and a second model call.
+  Celery 6.0 turns the setting on by default, so `test_celery.py` pins the value in effect; when that upgrade fails the test, set it off in the settings.
+  While it is off, set or not, the worker logs a `CPendingDeprecationWarning` about that default at every connection loss; don't quiet it by turning the setting on.
 - The broker's `visibility_timeout` (900 s) must stay above the hard time limit (300 s) plus the longest countdown (a held claim looks again up to 361 s later), or every retry comes back twice; `test_celery.py` pins the relation.
   An ETA retry still waits unacknowledged for a free worker child, so under load a copy can come back early anyway: the held claim and the push claim make it harmless, not the timeout.
 - **One event loop per worker process** (`tasks.worker_loop`, keyed by PID), never `asyncio.run` per task: the `lru_cache`d agent keeps an HTTP client bound to the first loop it ran on.

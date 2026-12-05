@@ -60,6 +60,25 @@ class TestWorkerConfiguration:
         assert conf.task_acks_on_timeout is False
         assert conf.worker_prefetch_multiplier == 1
 
+    def test_a_lost_broker_connection_leaves_the_running_scans_alone(self):
+        """A worker that loses its broker connection lets its scans finish.
+
+        With ``worker_cancel_long_running_tasks_on_connection_loss`` on, every
+        broker reconnect killed the scans being read. The message the broker
+        then redelivered found the dead child's claim still live, so the photo
+        was read again only at the claim's deadline, six minutes later, on a
+        second claim and a second model call. Off, the scan finishes on time,
+        and the redelivered copy is harmless: it finds the scan held, looks
+        again at the deadline and finds it finished.
+
+        The settings leave it at Celery's default, off, which Celery 6.0 turns
+        on: this fails on that upgrade, and the setting then has to be set off
+        explicitly.
+        """
+        conf = celery_app.conf
+
+        assert conf.worker_cancel_long_running_tasks_on_connection_loss is False
+
     def test_the_visibility_timeout_outlasts_the_hard_limit_and_every_countdown(
         self,
     ):
