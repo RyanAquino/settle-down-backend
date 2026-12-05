@@ -198,7 +198,7 @@
                     "type": "string"
                   },
                   "captured_at": {
-                    "description": "When the photo was taken: ISO 8601 with the phone's UTC offset, e.g. 2026-11-28T12:34:56.789+09:00",
+                    "description": "When the receipt's first photo was taken or chosen, which a retake keeps: ISO 8601 with the phone's UTC offset, e.g. 2026-11-28T12:34:56.789+09:00",
                     "maxLength": 64,
                     "title": "Captured At",
                     "type": "string"
@@ -690,7 +690,7 @@
             "type": "number"
           },
           "receipt_date": {
-            "description": "The date printed on the receipt; without one, when the photo was taken (a background scan's captured_at, or the time of this request)",
+            "description": "The date printed on the receipt; without one, a background scan's captured_at (when the receipt's first photo was taken or chosen), or the time of this request",
             "format": "date-time",
             "title": "Receipt Date",
             "type": "string"

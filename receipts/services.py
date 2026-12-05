@@ -74,7 +74,8 @@ async def scan_hosted_receipt(
 
     The background worker's scan: the upload hosted the photo, and nothing is
     uploaded again. A receipt with no printed date is dated ``captured_at``,
-    when its photo was taken, which can be long before the worker reads it.
+    when its first photo was taken or chosen, which can be long before the
+    worker reads it, and before this photo was taken when it is a retake.
 
     Raises what ``read_receipt`` raises when no read was usable.
     """

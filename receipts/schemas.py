@@ -10,8 +10,11 @@ own objects can be posted back as they are.
 
 Background scans: the phone uploads a photo under an ID it generates, then
 picks the result up from GET, or a push tells it the scan finished.
-``CapturedAt`` is when the photo was taken, kept exactly as the phone sent it;
-it is parsed to word the push, and to date a receipt that has no printed date.
+``CapturedAt`` is when the receipt's first photo was taken or chosen, kept
+exactly as the phone sent it; it is parsed to word the push, and to date a
+receipt that has no printed date. It is the receipt's time, not the upload's:
+the app sends a retake, and a new scan ID for the same photo, with the first
+photo's time, so the push, its inbox and that date agree.
 ``CapturedLabel`` is the capture time as the phone shows it ("12:13 AM",
 "0:13"), for the push: only the phone knows whether it uses a 12- or 24-hour
 clock. It is one short line of text.
@@ -122,8 +125,9 @@ class OCRReceiptPostOut(Schema):
     )
     receipt_date: datetime = Field(
         description=(
-            "The date printed on the receipt; without one, when the photo was "
-            "taken (a background scan's captured_at, or the time of this request)"
+            "The date printed on the receipt; without one, a background scan's "
+            "captured_at (when the receipt's first photo was taken or chosen), "
+            "or the time of this request"
         )
     )
     receipt_image_url: str = Field(description="The url of the uploaded receipt image")

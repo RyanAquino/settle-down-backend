@@ -144,7 +144,8 @@ def put_scan(
         CapturedAt,
         P(
             description=(
-                "When the photo was taken: ISO 8601 with the phone's UTC offset, "
+                "When the receipt's first photo was taken or chosen, which a "
+                "retake keeps: ISO 8601 with the phone's UTC offset, "
                 "e.g. 2026-11-28T12:34:56.789+09:00"
             )
         ),
