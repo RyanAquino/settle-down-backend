@@ -695,7 +695,7 @@ The suite is strict on purpose:
 - **HTTP tests go through the real stack**: each app's `tests/test_api.py` (and `settledown/tests/test_auth.py`) uses Django's test `Client`, so requests traverse the URL conf, middleware and bearer auth.
 - **Live tests are opt-in.** Tests marked `live` call paid APIs and are deselected by default; run them with `uv run pytest -m live` (see `test_ocr_agent_live.py` for the keys and receipt image they need).
 - **Redis tests use a Redis server of their own.** Tests marked `redis` use `REDIS_TEST_URL` (default `redis://127.0.0.1:6380/15`, a port the app never uses).
-  They flush their database before and after each test, and a test may change a setting of the whole server for a moment (two make it refuse writes), which every client of every database on it feels, so a spare database on the app's Redis is not enough.
+  They flush their database before and after each test, and the `refusing_writes` fixture makes the whole server refuse writes for a moment (with `min-replicas-to-write`, or as the replica of a master that is not there, each put back as it was found), which every client of every database on it feels, so a spare database on the app's Redis is not enough.
   They refuse database 0 and every database of a server the app's `REDIS_URL` or broker reaches, however the URL writes it (the servers are compared by identity, their `run_id`).
   That is all they can see, so share the test server with nothing else, and with no second test run at the same time.
   Coverage reaches 100% without them, so a run without Redis still passes the gate.
@@ -752,7 +752,7 @@ Every job gets read-only repository access unless it needs more.
 
 Make **CI passed** the required status check for `main` in the branch protection settings: it is green only when every CI job passed.
 
-Both jobs run the `redis` tests on a `redis:8` service container with its default configuration.
+Both jobs run the `redis` tests on a `redis:8` service container with its default configuration, which nothing else uses, as those tests require.
 The service is published on port 6380, never the app's default 6379, so the default `REDIS_URL` and broker stay unreachable in CI and a test that forgets to mock the cache or the broker fails there.
 
 ## Deployment

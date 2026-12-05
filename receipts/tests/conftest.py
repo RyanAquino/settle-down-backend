@@ -4,9 +4,10 @@ They exercise what a mock cannot: the scan store's Lua scripts, replays,
 tombstones and fencing. They use the Redis at ``REDIS_TEST_URL``
 (default ``redis://127.0.0.1:6380/15``, a port the app never uses), which must
 be a server of their own. They flush their database before and after each
-test, and a test may change a setting of the whole server for a moment, which
-every client of every database on it feels: on the app's server, its cache
-and its broker. Start a throwaway one::
+test, and ``refusing_writes`` changes the whole server for a moment (a
+setting of it, or what it is a replica of), which every client of every
+database on it feels: on the app's server, its cache and its broker. Start a
+throwaway one::
 
     docker run -d --rm --name settledown-test-redis -p 127.0.0.1:6380:6379 redis:8
 
@@ -152,19 +153,46 @@ def redis_db(request: pytest.FixtureRequest) -> Iterator[redis.Redis]:
         client.close()
 
 
-REFUSALS = {
-    "NOREPLICAS": (
-        ("CONFIG", "SET", "min-replicas-to-write", "1"),
-        ("CONFIG", "SET", "min-replicas-to-write", "0"),
-    ),
-    "READONLY": (("REPLICAOF", "127.0.0.1", "1"), ("REPLICAOF", "NO", "ONE")),
+@contextmanager
+def _too_few_replicas(server: redis.Redis) -> Iterator[None]:
+    """Ask for a replica the server does not have, for the length of the block."""
+    setting = "min-replicas-to-write"
+    found = server.config_get(setting)[setting]
+    assert found is not None
+    server.config_set(setting, 1)
+    try:
+        yield
+    finally:
+        server.config_set(setting, found)
+
+
+@contextmanager
+def _a_replica(server: redis.Redis) -> Iterator[None]:
+    """Make the server the replica of a master that is not there, for the
+    length of the block, as the Redis at the address can be after a failover."""
+    found = server.info("replication")
+    server.replicaof("127.0.0.1", 1)
+    try:
+        yield
+    finally:
+        if found["role"] == "master":
+            server.replicaof("NO", "ONE")
+        else:
+            server.replicaof(found["master_host"], found["master_port"])
+
+
+REFUSALS: dict[str, Callable[[redis.Redis], AbstractContextManager[None]]] = {
+    "NOREPLICAS": _too_few_replicas,
+    "READONLY": _a_replica,
 }
 """How to make a Redis serve reads and refuse writes, by the error code it then
-answers a write with, and how to undo it: ask for a replica it does not have,
-or make it the replica of a master that is not there, as the Redis at the
-address can be after a failover. It keeps its data either way. A snapshot that
-cannot be saved (``MISCONF``) needs a Redis started for it, so that one is
-tested with the server's own words."""
+answers a write with: ask for a replica it does not have, or make it the
+replica of a master that is not there. It keeps its data either way, and each
+reads what it is about to change first and puts that back as it found it,
+however its block ends: never a fixed value, which would leave a server that
+asked for replicas asking for none, and end a block this one is inside of. A
+snapshot that cannot be saved (``MISCONF``) needs a Redis started for it, so
+that one is tested with the server's own words."""
 
 
 @pytest.fixture
@@ -173,18 +201,18 @@ def refusing_writes(
 ) -> Callable[[str], AbstractContextManager[None]]:
     """``with refusing_writes(code):`` has the test Redis refuse writes inside it.
 
-    ``code`` is a key of ``REFUSALS``. Writes are taken again on the way out,
-    so the flush after the test still works.
+    ``code`` is a key of ``REFUSALS``. The server still serves reads, like a
+    Redis that failed a snapshot or a replica after a failover. Both ways
+    change the whole server, not the test database, which is why they are only
+    reached through ``redis_db``, on a server of the tests' own. The server is
+    put back as it was found when the block ends, however it ends, so the
+    flush after the test still works. A run killed inside the block leaves the
+    test server refusing writes, until it is put back by hand (``CONFIG SET
+    min-replicas-to-write 0``, ``REPLICAOF NO ONE``) or the server restarts.
     """
 
-    @contextmanager
-    def refuse(code: str) -> Iterator[None]:
-        start, stop = REFUSALS[code]
-        redis_db.execute_command(*start)
-        try:
-            yield
-        finally:
-            redis_db.execute_command(*stop)
+    def refuse(code: str) -> AbstractContextManager[None]:
+        return REFUSALS[code](redis_db)
 
     return refuse
 

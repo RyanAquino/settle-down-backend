@@ -276,7 +276,8 @@ The mocked members endpoint returns exactly **Member 1 and Member 2** (`GROUP_ME
   `receipts/tests/test_api.py` backs this with an autouse fixture that fails any test reaching the real catbox upload.
 
 - **Tests marked `redis`** (`test_scan_store.py`, `test_scan_api.py`) use the `redis_db` fixture (`receipts/tests/conftest.py`): a real Redis at `REDIS_TEST_URL` (default `redis://127.0.0.1:6380/15`), flushed before and after each test, also installed as the cache the scan store runs on.
-  **It must be a server of the tests' own, never a spare database on the app's**: a test may change a setting of the whole server (two make it refuse writes for a moment), which every database on it feels, the app's cache and broker included.
+  **It must be a server of the tests' own, never a spare database on the app's**: the `refusing_writes` fixture makes the whole server refuse writes for a moment (`min-replicas-to-write`, or `REPLICAOF` a master that is not there), which every database on it feels, the app's cache and broker included.
+  A test never calls `config_set` or `REPLICAOF` itself: anything server-wide goes through a fixture like that one, which depends on `redis_db` (so the guard ran) and puts the server back as it found it, never at a fixed value, however its block ends (`test_refusing_writes.py`).
   They skip with the reason when no Redis answers, and fail instead with `REQUIRE_REDIS=1` (CI); the fixture refuses database 0 and every database of a server the app's `REDIS_URL` or broker reaches, comparing servers by their `run_id` rather than URLs by text, so `127.0.0.1` for `localhost` cannot slip past it (`test_redis_guard.py`), and an app server that does not answer (CI) is no match.
   That is all the guard can see, so the server is shared with nothing else, and with no second test run at the same time.
   Coverage reaches 100% without them: `scan_store.py`'s Python side has mocked tests too.
