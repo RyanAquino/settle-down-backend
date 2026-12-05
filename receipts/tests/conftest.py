@@ -154,31 +154,60 @@ def redis_db(request: pytest.FixtureRequest) -> Iterator[redis.Redis]:
 
 
 @contextmanager
+def _for_the_block[State](
+    found: State, refusing: State, put: Callable[[State], object]
+) -> Iterator[None]:
+    """Have the server in its ``refusing`` state for the length of the block.
+
+    Afterwards it is put back as it was ``found``, however the block ends:
+    never at a fixed state, which would leave a server that asked for replicas
+    asking for none.
+
+    A server found refusing already is left alone, on the way in and on the
+    way out. Another block made it so, one this block is inside of or one of
+    a second test run on the server, and that block puts it back. This one
+    putting the refusal back after that one ended would leave the server
+    refusing writes for good, after both runs. So no block ever puts the
+    refusing state back, and the server ends as the first block found it,
+    whatever order the blocks end in.
+    """
+    if found == refusing:
+        yield
+        return
+    put(refusing)
+    try:
+        yield
+    finally:
+        put(found)
+
+
+@contextmanager
 def _too_few_replicas(server: redis.Redis) -> Iterator[None]:
     """Ask for a replica the server does not have, for the length of the block."""
     setting = "min-replicas-to-write"
     found = server.config_get(setting)[setting]
     assert found is not None
-    server.config_set(setting, 1)
-    try:
+    with _for_the_block(found, "1", functools.partial(server.config_set, setting)):
         yield
-    finally:
-        server.config_set(setting, found)
 
 
 @contextmanager
 def _a_replica(server: redis.Redis) -> Iterator[None]:
     """Make the server the replica of a master that is not there, for the
-    length of the block, as the Redis at the address can be after a failover."""
-    found = server.info("replication")
-    server.replicaof("127.0.0.1", 1)
-    try:
+    length of the block, as the Redis at the address can be after a failover.
+
+    Its state is the arguments of the ``REPLICAOF`` that makes it so.
+    """
+    replication = server.info("replication")
+    found: tuple[str, str | int] = (
+        ("NO", "ONE")
+        if replication["role"] == "master"
+        else (replication["master_host"], replication["master_port"])
+    )
+    with _for_the_block(
+        found, ("127.0.0.1", 1), lambda master: server.replicaof(*master)
+    ):
         yield
-    finally:
-        if found["role"] == "master":
-            server.replicaof("NO", "ONE")
-        else:
-            server.replicaof(found["master_host"], found["master_port"])
 
 
 REFUSALS: dict[str, Callable[[redis.Redis], AbstractContextManager[None]]] = {
@@ -189,10 +218,10 @@ REFUSALS: dict[str, Callable[[redis.Redis], AbstractContextManager[None]]] = {
 answers a write with: ask for a replica it does not have, or make it the
 replica of a master that is not there. It keeps its data either way, and each
 reads what it is about to change first and puts that back as it found it,
-however its block ends: never a fixed value, which would leave a server that
-asked for replicas asking for none, and end a block this one is inside of. A
-snapshot that cannot be saved (``MISCONF``) needs a Redis started for it, so
-that one is tested with the server's own words."""
+however its block ends, unless it found the server refusing in that way
+already (``_for_the_block``). A snapshot that cannot be saved (``MISCONF``)
+needs a Redis started for it, so that one is tested with the server's own
+words."""
 
 
 @pytest.fixture
@@ -206,9 +235,12 @@ def refusing_writes(
     change the whole server, not the test database, which is why they are only
     reached through ``redis_db``, on a server of the tests' own. The server is
     put back as it was found when the block ends, however it ends, so the
-    flush after the test still works. A run killed inside the block leaves the
-    test server refusing writes, until it is put back by hand (``CONFIG SET
-    min-replicas-to-write 0``, ``REPLICAOF NO ONE``) or the server restarts.
+    flush after the test still works. Blocks may end in any order: one inside
+    another, or the blocks of a second test run on the server, which can end
+    this run's refusal early but never leaves the server refusing. Only a run
+    killed inside the block does, until the server is put back by hand
+    (``CONFIG SET min-replicas-to-write 0``, ``REPLICAOF NO ONE``) or
+    restarts.
     """
 
     def refuse(code: str) -> AbstractContextManager[None]:

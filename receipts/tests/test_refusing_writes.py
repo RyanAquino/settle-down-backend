@@ -5,6 +5,8 @@ every test after it is refused its writes. That holds for each way it has of
 making the server refuse them (``conftest.REFUSALS``).
 """
 
+from contextlib import ExitStack
+
 import pytest
 import redis
 
@@ -56,4 +58,19 @@ def test_the_server_is_put_back_as_it_was_found(redis_db, refusing_writes, code)
             redis_db.set("key", "value")
 
     assert _code(refused.value) == code
+    redis_db.set("key", "value")
+
+
+def test_blocks_that_overlap_leave_the_server_as_the_first_found_it(
+    redis_db, refusing_writes, code
+):
+    """Two test runs on one server: the first to enter its block is the first
+    to leave it. Before, the second had read the first's refusal as the state
+    it found, and put it back after the first had ended it: the server refused
+    writes for good, after both runs."""
+    with ExitStack() as first_run:
+        first_run.enter_context(refusing_writes(code))
+        with refusing_writes(code):
+            first_run.close()
+
     redis_db.set("key", "value")
