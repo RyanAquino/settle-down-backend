@@ -340,18 +340,31 @@ class TestUploadCalls:
             ("EXEC",),
         ]
 
-    def test_an_id_taken_meanwhile_is_a_replay(self, transacted):
+    @override_settings(SCAN_REQUEUE_AFTER=600)
+    @pytest.mark.parametrize(
+        ("enqueued_ms", "needs_message"),
+        [(1_779_999_400_123, True), (1_779_999_400_124, False)],
+    )
+    def test_an_id_taken_meanwhile_is_a_replay(
+        self, transacted, enqueued_ms, needs_message
+    ):
         """Another upload of the photo stored the scan between this one's read
         and its write, so Redis applied nothing, and the second read finds
-        that scan: nothing is written, and the caller destroys its photo."""
+        that scan: nothing is written, and the caller destroys its photo. It
+        asks for a message as ``recognise`` does, once none was recorded for
+        600 s: 600 000 ms before ``NOW_MS``, and not 599 999."""
         transaction = transacted(
-            RESERVED_HASH, QUEUED_HASH, faults={"EXEC": [_changed()]}
+            RESERVED_HASH,
+            {**QUEUED_HASH, **_hash(enqueued_ms=enqueued_ms)},
+            faults={"EXEC": [_changed()]},
         )
 
         replay = _accept()
 
         assert replay == Accepted(
-            ScanRecord("queued", CAPTURED_AT, None), created=False, needs_message=True
+            ScanRecord("queued", CAPTURED_AT, None),
+            created=False,
+            needs_message=needs_message,
         )
         assert transaction.sent[9:] == [*READ_SCAN, ("INFO", "server"), ("UNWATCH",)]
 
