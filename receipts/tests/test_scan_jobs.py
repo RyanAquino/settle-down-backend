@@ -1,8 +1,8 @@
 """The web side of background scans, with the store, the host and the broker mocked.
 
-What the scripts do is tested in ``test_scan_store.py``; these tests pin the
-order of the steps an upload takes, how every failure becomes "try again", and
-which photos are destroyed.
+What the store does is tested in ``test_scan_store.py`` and
+``test_scan_decisions.py``; these tests pin the order of the steps an upload
+takes, how every failure becomes "try again", and which photos are destroyed.
 
 ``PHOTO_SHA256`` is the sha256 of ``b"jpeg-bytes"``: a replay is recognised by
 the photo's digest.
@@ -32,6 +32,7 @@ from receipts.scan_jobs import (
 )
 from receipts.scan_store import (
     Accepted,
+    ContendedError,
     Discarded,
     ScanConflictError,
     ScanDeletedError,
@@ -167,6 +168,28 @@ class TestSubmitScan:
         steps.destroy.assert_called_once_with("r")
         steps.publish.assert_not_called()
 
+    def test_an_id_others_kept_changing_destroys_the_photo_and_asks_to_try_again(
+        self, steps, caplog
+    ):
+        """Other requests changed the scan between the accept's read and its
+        write on every try, so the accept wrote nothing and no scan refers to
+        the photo just hosted. The phone sends the same photo again."""
+        error = ContendedError("Another client changed the key")
+        steps.accept.side_effect = error
+
+        with (
+            caplog.at_level(logging.ERROR, logger="receipts.scan_jobs"),
+            pytest.raises(ScanUnavailableError) as raised,
+        ):
+            _submit()
+
+        assert raised.value.retry_after == RETRY_AFTER_UNAVAILABLE == 5
+        assert raised.value.__cause__ is error
+        (record,) = caplog.records
+        assert record.exc_info[1] is error
+        steps.destroy.assert_called_once_with("r")
+        steps.publish.assert_not_called()
+
     def test_a_new_scan_keeps_its_photo(self, steps):
         steps.accept.return_value = NEW
         steps.confirm.return_value = QUEUED
@@ -242,6 +265,7 @@ class TestSubmitScan:
             ("accept", redis.ResponseError("OOM command not allowed")),
             ("publish", OperationalError("broker down")),
             ("confirm", redis.TimeoutError("slow")),
+            ("confirm", ContendedError("Another client changed the key")),
             ("confirm", KeyError(SCAN_ID)),
         ],
     )

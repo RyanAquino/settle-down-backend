@@ -33,6 +33,7 @@ from receipts.image_hosting import PhotoGoneError, download_receipt_image
 from receipts.scan_store import (
     AlreadyFinished,
     Claim,
+    ContendedError,
     FinishedScan,
     Held,
     PushHeld,
@@ -56,9 +57,11 @@ STORE_UNAVAILABLE = [
     redis.ConnectionError("reset"),
     redis.TimeoutError("slow"),
     WritesRefusedError("MISCONF Redis is configured to save RDB snapshots"),
+    ContendedError("Another client changed the key on each of 5 tries"),
 ]
 """What a scan store call raises when Redis cannot serve it for now: it cannot
-be reached, it is too slow, or it refuses writes."""
+be reached, it is too slow, it refuses writes, or other clients kept changing
+the key between the call's read and its write."""
 
 OWNER = "8d1f2b8e-5f6a-4c47-9a39-0d6a3f0b7c11"
 SCAN_ID = "0f8fad5b-d9cb-469f-a165-70867728950e"
@@ -605,7 +608,7 @@ class TestProcessScan:
         self, store, pipeline, notify, step
     ):
         """Redis answered that the call itself is at fault, which no retry gets
-        past: a script bug must not loop for good."""
+        past: a scan store bug must not loop for good."""
         getattr(store, step).side_effect = redis.ResponseError("WRONGTYPE")
 
         with (

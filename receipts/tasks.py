@@ -48,8 +48,9 @@ the visibility timeout, by when every claim it held has ended.
 
 Celery acknowledges a task that raised, so a scan store call that fails
 because Redis cannot serve it for now (``_STORE_UNAVAILABLE``: a dropped
-connection, a timeout, or a Redis that refuses writes, as after a snapshot it
-could not save or on a replica a failover left at the address) must not end
+connection, a timeout, a Redis that refuses writes, as after a snapshot it
+could not save or on a replica a failover left at the address, or a key other
+clients kept changing between the call's read and its write) must not end
 the task: that would leave the scan stuck until the phone asks about it, with
 no push. The message is retried instead, ``REDIS_RETRY_COUNTDOWN`` seconds
 later, and the next run finds in the scan store what is left to do. A run the
@@ -91,6 +92,7 @@ from receipts.image_hosting import cloudinary_destroy_file, download_receipt_ima
 from receipts.notifications import scan_result_message
 from receipts.scan_store import (
     AlreadyFinished,
+    ContendedError,
     Held,
     PushHeld,
     WritesRefusedError,
@@ -115,7 +117,12 @@ last ones short.
 """
 REDIS_RETRY_COUNTDOWN = 30
 STORE_RETRY_PAUSES = (0.5, 2.0)
-_STORE_UNAVAILABLE = (redis.ConnectionError, redis.TimeoutError, WritesRefusedError)
+_STORE_UNAVAILABLE = (
+    redis.ConnectionError,
+    redis.TimeoutError,
+    WritesRefusedError,
+    ContendedError,
+)
 _INTERRUPTED = (*_STORE_UNAVAILABLE, SoftTimeLimitExceeded)
 
 Outcome = Literal["temporary", "unreadable", "failed"]

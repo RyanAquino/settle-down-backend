@@ -91,7 +91,7 @@ Background scans (Flow 3) run the same read, allocation and response (`receipts.
 1. The app generates a scan ID (a UUID) and uploads the photo with `PUT /api/v1/receipts/scans/{scan_id}`, naming its installation in `X-Installation-Id`.
 2. The web service first looks the scan ID up in Redis: a known ID is answered from there (a replay, a conflict or a deleted scan), and nothing is hosted.
    A new ID is reserved for a minute, so a Redis that cannot take writes fails the upload before its photo is hosted.
-   A new scan's photo is hosted on Cloudinary, and one Lua script stores a `queued` scan with the photo's URL and public ID; Redis never holds the photo itself.
+   A new scan's photo is hosted on Cloudinary, and one Redis transaction stores a `queued` scan with the photo's URL and public ID; Redis never holds the photo itself.
    The web service then publishes a Celery message, stamps the scan with the time it was queued, and answers `202`.
    Anything short of that is a `503` with `Retry-After`, and the app uploads the same photo again, which is a replay rather than a second scan.
    A photo Cloudinary refuses (over the plan's size limit, or not an image it can read) is a `413` instead, since no upload of it can succeed, and the app asks for another photo.
@@ -160,7 +160,7 @@ A crash loses what changed since the last snapshot, and a restart without a volu
 | Pydantic | Data validation and serialization for OCR output and API schemas |
 | Pydantic AI (`pydantic-ai-slim`) | Agent framework wrapping OpenAI-compatible providers (OpenRouter, OpenAI/LLM7) for structured LLM output |
 | django-redis | Redis cache backend for tokens and metadata |
-| redis-py | The background scan store: Lua scripts on the cache's Redis |
+| redis-py | The background scan store: optimistic transactions (`WATCH`, then `MULTI`/`EXEC`) on the cache's Redis |
 | Celery | The background scan worker and its Redis broker |
 | requests | HTTP client for Firebase Auth, the Settle Up REST API and image uploads |
 | cloudinary | Cloudinary Python SDK for image uploads and deletions |
@@ -170,7 +170,7 @@ A crash loses what changed since the last snapshot, and a restart without a volu
 
 - **Python 3.14**, pinned in `.python-version`; `uv sync` downloads it if it is missing
 - **[uv](https://docs.astral.sh/uv/)** package manager
-- **Redis** (the cache backend is required for token and metadata caching); background scans need Redis 6.0 or later, with its default configuration
+- **Redis** (the cache backend is required for token and metadata caching); background scans need Redis 6.2.5 or later (6.0.15 or later on the 6.0 line), with its default configuration (see [Deployment](#deployment))
 - Credentials for the external services used by the app: an LLM API key, Cloudinary credentials, and Settle Up / Firebase credentials (see [Environment variables](#environment-variables))
 
 ## Getting Started
@@ -213,7 +213,7 @@ All variables are optional and default to an empty value unless noted otherwise.
 | `SETTLE_UP_PASSWORD` | No | Password for Settle Up API authentication | _(empty)_ |
 | `UPSTREAM_HTTP_TIMEOUT` | No | Seconds any single upstream HTTP call (Firebase, Settle Up, image hosts) may take; the app's own time limits are sized from the default (see below) | `30` |
 | `RECEIPT_IMAGE_MAX_BYTES` | No | Largest receipt photo the scan reads, in bytes; a larger one is refused with `413`. The Cloudinary plan has a limit of its own (see below) | `20971520` (20 MiB) |
-| `REDIS_URL` | No | Connection string for the Redis cache backend (django_redis), which also holds the background scans | `redis://localhost:6379/1` |
+| `REDIS_URL` | No | Connection string for the Redis cache backend (django_redis), which also holds the background scans. Its query must not turn on both a health check and retries (`health_check_interval` with `retry_on_timeout`): redis-py then replaces a connection in the middle of a transaction, so the scan store refuses it | `redis://localhost:6379/1` |
 | `CELERY_BROKER_URL` | No | Broker of the background scan worker; set it when `REDIS_URL` is not a `redis://` or `rediss://` URL | `REDIS_URL` with database `2` |
 | `SCAN_RESULT_TTL` | No | Seconds a finished scan's result, and a deleted scan's tombstone, are kept | `604800` (7 days) |
 | `SCAN_REQUEUE_AFTER` | No | Seconds after which a status check or upload replay queues a `queued` scan again | `600` |
@@ -463,7 +463,7 @@ Upload a receipt photo to be scanned in the background (`multipart/form-data`).
 - `410`: the scan was deleted.
 - `413`: the photo is larger than `RECEIPT_IMAGE_MAX_BYTES`, and refused before it is hosted or stored, or Cloudinary refused it (a `400`: over the plan's size limit, or not an image it can read), and nothing was stored.
   No upload of this photo can succeed: take another one.
-- `503`: try again after `Retry-After`: Cloudinary did not take the photo for a reason that may pass (it could not be reached, a `5xx`, a rate limit, or the credentials; `Retry-After: 30`, since every retry sends the whole photo again), or Redis or the broker cannot be reached (`Retry-After: 5`).
+- `503`: try again after `Retry-After`: Cloudinary did not take the photo for a reason that may pass (it could not be reached, a `5xx`, a rate limit, or the credentials; `Retry-After: 30`, since every retry sends the whole photo again), or Redis or the broker cannot be reached, or other requests kept changing the scan meanwhile (`Retry-After: 5`).
   Retry with the same photo and scan ID.
 
 A replay, a conflict and a deleted scan are answered from Redis before anything is hosted.
@@ -490,7 +490,7 @@ curl -X PUT "http://localhost:8000/api/v1/receipts/scans/0f8fad5b-d9cb-469f-a165
 
 #### `GET /api/v1/receipts/scans/{scan_id}`
 
-The scan's state: `200` with `ScanOut`, `404` when it is unknown, expired or lost in a Redis crash (upload the photo again under a new scan ID), `410` when it was deleted, and `503` with `Retry-After` when Redis cannot be reached.
+The scan's state: `200` with `ScanOut`, `404` when it is unknown, expired or lost in a Redis crash (upload the photo again under a new scan ID), `410` when it was deleted, and `503` with `Retry-After` when Redis cannot be reached or other requests kept changing the scan meanwhile.
 A scan that is stuck (`queued` for `SCAN_REQUEUE_AFTER`, or `processing` past its deadline) is queued again first, so it may come back `queued`.
 
 ```json
@@ -729,7 +729,7 @@ curl -X POST "http://localhost:8000/api/v1/settle-up/transactions/" \
 ## Testing
 
 Tests mock every external boundary (Firebase Auth, the Settle Up REST API via `requests`, the cache, the OCR agent, the image hosts, Expo's push API and the Celery broker), so **no live Redis or network access is required**.
-The tests marked `redis` are the exception: they run the scan store's Lua scripts, replays, tombstones and fencing against a real Redis, and skip with the reason when none answers.
+The tests marked `redis` are the exception: they run the scan store's transactions against a real Redis (replays, tombstones, fencing, and what another call, an expiry, a lost reply or a stall does to them), and skip with the reason when none answers.
 The shared test fixture group has exactly two members: **Member 1** and **Member 2**.
 
 ```bash
@@ -830,7 +830,9 @@ Production runs on Railway, from the one image this repository builds:
   Celery answers `SIGTERM` with a warm shutdown: it takes no more messages, waits for the scans being read, each of which ends within the hard time limit (300 s), and puts back the retries it holds for later.
   A worker killed before that leaves those scans `processing` and their messages unacknowledged, so each deploy leaves the scans it interrupts unread for 15 to 17 minutes, unless the app asks first (see [Flow 3](#flow-3---background-receipt-scans)).
   Docker Compose gives the worker the same time with `stop_grace_period`; raise both with the hard time limit.
-- **Redis:** 6.0 or later, with its default configuration.
+- **Redis:** 6.2.5 or later (6.0.15 or later on the 6.0 line), with its default configuration.
+  The scan store writes a scan only if it did not change or expire since it was read, and older releases apply a write to a scan that expired in between, which leaves a scan that never expires.
+  Each change to a scan takes four or five round trips to Redis (a status check that changes nothing takes one), so Redis belongs close to both services.
   The broker uses database 2 of the same Redis unless `CELERY_BROKER_URL` says otherwise.
   Redis keeps each scan's state and its photo's Cloudinary URL and public ID, never the photo, so its memory stays small.
   A volume is recommended, so a restart keeps the scans in flight and the push tokens; nothing breaks without one, and a lost scan is uploaded again by the app (see [Flow 3](#flow-3---background-receipt-scans)).
@@ -866,7 +868,8 @@ settledown/
 │   ├── scan_jobs.py            # Background scans from the web side: upload, status, discard
 │   ├── tasks.py                # Celery tasks: process_scan, notify_scan, destroy_photo
 │   ├── services.py             # scan_receipt and scan_hosted_receipt (one read, allocation and response), recalculate_receipt
-│   ├── scan_store.py           # Background scans and push tokens in Redis (Lua scripts, fencing)
+│   ├── scan_store.py           # Background scans and push tokens in Redis (transactions, fencing)
+│   ├── scan_decisions.py       # Pure: what each scan store call answers and writes
 │   ├── expo_push.py            # Sending a push through Expo's push API
 │   ├── notifications.py        # Pure push copy for a finished scan
 │   ├── ocr.py                  # Pydantic AI receipt agents (OpenRouter, OpenAI/LLM7), read_receipt
