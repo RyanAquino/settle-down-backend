@@ -84,6 +84,7 @@ and ``delete`` leave ``photo_id`` out for any other.
 """
 
 import re
+import sys
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import cast
@@ -312,7 +313,11 @@ def _transact[Read, Answer](
     would destroy the photo of the scan it had just stored. So that failure
     is raised as it is, an outcome as unknown as any lost reply's, and never
     decided again. ``redis.Redis.transaction`` retries every
-    ``WatchError``, and without end, which is why it is not used.
+    ``WatchError``, and without end, which is why it is not used. redis-py
+    raises the ``WatchError`` of a changed key outside any handler of its
+    own, so Python gives it as context the exception the caller is handling,
+    if any, which can be a Redis error of the caller's: only a context other
+    than that exception is a failure of this call.
 
     A Redis that stops answering fails the call in one socket timeout, as a
     single command does, because ``_Transaction`` never connects again only
@@ -321,6 +326,7 @@ def _transact[Read, Answer](
     while it watches is refused before anything is read
     (``_refuse_replaceable``).
     """
+    handled = sys.exception()
     with _redis() as client, _Transaction(client) as transaction:
         for _ in range(TRANSACTION_TRIES):
             try:
@@ -335,7 +341,9 @@ def _transact[Read, Answer](
                     transaction.execute()
             except redis.WatchError as lost:
                 failure = lost.__context__
-                if isinstance(failure, redis.ConnectionError | redis.TimeoutError):
+                if failure is not handled and isinstance(
+                    failure, redis.ConnectionError | redis.TimeoutError
+                ):
                     raise failure from None
             else:
                 return decided.answer

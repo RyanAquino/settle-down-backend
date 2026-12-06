@@ -57,10 +57,27 @@ TOKEN = f"push-token:{OWNER}"
 
 
 class Dropped:
-    """A connection that fails with ``error`` while it watches the key."""
+    """A connection that fails with ``error`` while it watches the key.
+
+    redis-py raises a ``WatchError`` from the callback its retry calls while
+    it handles the failure, so Python gives the ``WatchError`` the failure as
+    its context, whatever the caller is handling. ``lose_the_watch`` raises it
+    the same way.
+    """
 
     def __init__(self, error):
         self.error = error
+
+    def lose_the_watch(self):
+        try:
+            raise self.error
+        except type(self.error):
+            self._watch_error()
+
+    def _watch_error(self):
+        raise redis.WatchError(
+            f"A {type(self.error).__name__} occurred while watching one or more keys"
+        )
 
 
 class ScriptedTransaction:
@@ -71,7 +88,9 @@ class ScriptedTransaction:
     ``INFO`` a server whose run ID is ``run_id``. ``faults`` maps a command to
     what it meets on each of its turns: an error to raise, None to go
     through, or ``Dropped(error)``, which is raised as redis-py raises it, a
-    ``WatchError`` with the failure as its context. ``sent`` lists every
+    ``WatchError`` with the failure as its context. An error raised as it is
+    gets the exception the caller is handling, if any, as its context, as
+    redis-py's ``WatchError`` for a changed key does. ``sent`` lists every
     command, with its arguments, in the order the scan store gave them; the
     ones between ``MULTI`` and ``EXEC`` are queued, and redis-py sends them
     with the ``EXEC``.
@@ -96,12 +115,7 @@ class ScriptedTransaction:
         turns = self.faults.get(command[0])
         fault = turns.pop(0) if turns else None
         if isinstance(fault, Dropped):
-            lost = redis.WatchError(
-                f"A {type(fault.error).__name__} occurred while watching one or "
-                "more keys"
-            )
-            lost.__context__ = fault.error
-            raise lost
+            fault.lose_the_watch()
         if fault is not None:
             raise fault
 
@@ -1174,12 +1188,23 @@ class TestTransactions:
         assert raised.value is error
         assert transaction.sent == [("WATCH", TOKEN)]
 
+    @pytest.mark.parametrize(
+        "handled",
+        [
+            RuntimeError("Expo could not take the push yet"),
+            redis.ConnectionError("An earlier connection the caller lost"),
+            redis.TimeoutError("An earlier timeout the caller handles"),
+        ],
+    )
     def test_a_changed_key_is_decided_again_while_the_caller_handles_an_error(
-        self, transacted
+        self, transacted, handled
     ):
-        """``tasks._send_scan_push`` gives a push back while it handles Expo's
-        ``PushTemporaryError``, which a lost watch then carries as its
-        context: only a connection error there means the connection failed."""
+        """A changed key's ``WatchError`` carries the exception the caller is
+        handling as its context, as Python gives it to any exception raised
+        then: ``tasks._send_scan_push`` gives a push back while it handles
+        Expo's ``PushTemporaryError``, and a caller may handle a Redis error
+        of its own. Neither is a connection that failed while the call
+        watched."""
         transaction = transacted(
             b"ExponentPushToken[a]",
             b"ExponentPushToken[b]",
@@ -1187,11 +1212,30 @@ class TestTransactions:
         )
 
         try:
-            raise RuntimeError("Expo could not take the push yet")
-        except RuntimeError:
+            raise handled
+        except type(handled):
             scan_store.forget_push_token(OWNER, "ExponentPushToken[a]")
 
         assert _reads(transaction) == 2
+
+    def test_a_connection_that_fails_while_the_caller_handles_another_is_raised(
+        self, transacted
+    ):
+        """The failure the call met is raised, not the one the caller
+        handles, and the call is not decided again."""
+        error = redis.ConnectionError("Connection closed by server.")
+        transaction = transacted(
+            b"ExponentPushToken[a]", faults={"EXEC": [Dropped(error)]}
+        )
+
+        try:
+            raise redis.TimeoutError("An earlier timeout the caller handles")
+        except redis.TimeoutError:
+            with pytest.raises(redis.ConnectionError) as raised:
+                scan_store.forget_push_token(OWNER, "ExponentPushToken[a]")
+
+        assert raised.value is error
+        assert _reads(transaction) == 1
 
     @pytest.mark.parametrize(
         "connection",
@@ -2031,6 +2075,27 @@ class TestTransactionsOnRedis:
 
         with _on_read(after=register_once) as tokens:
             scan_store.forget_push_token(OWNER, "ExponentPushToken[old]")
+
+        assert tokens == ["ExponentPushToken[old]", "ExponentPushToken[new]"]
+        assert scan_store.push_token(OWNER) == "ExponentPushToken[new]"
+
+    def test_a_token_registered_while_the_caller_handles_a_timeout_is_kept(
+        self, redis_db
+    ):
+        """redis-py raises the changed key's ``WatchError`` outside any
+        handler of its own, so its context is the timeout the caller handles,
+        which is no failure of this call's connection: the call reads the new
+        token and keeps it, as it does when the caller handles nothing."""
+        scan_store.set_push_token(OWNER, "ExponentPushToken[old]")
+
+        def register(_transaction):
+            scan_store.set_push_token(OWNER, "ExponentPushToken[new]")
+
+        try:
+            raise redis.TimeoutError("An earlier timeout the caller handles")
+        except redis.TimeoutError:
+            with _on_read(after=_once(register)) as tokens:
+                scan_store.forget_push_token(OWNER, "ExponentPushToken[old]")
 
         assert tokens == ["ExponentPushToken[old]", "ExponentPushToken[new]"]
         assert scan_store.push_token(OWNER) == "ExponentPushToken[new]"
