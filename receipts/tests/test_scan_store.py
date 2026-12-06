@@ -22,6 +22,7 @@ from django.core.exceptions import ImproperlyConfigured
 from django.test import override_settings
 from django_redis import get_redis_connection
 from redis.backoff import NoBackoff
+from redis.commands.core import BasicKeyCommands, HashCommands, ManagementCommands
 from redis.connection import Connection
 from redis.exceptions import ExecAbortError
 from redis.retry import Retry
@@ -80,8 +81,15 @@ class Dropped:
         )
 
 
-class ScriptedTransaction:
+class ScriptedTransaction(HashCommands, BasicKeyCommands, ManagementCommands):
     """The scan store's transaction on a scripted Redis, which records it.
+
+    Its data commands are redis-py's own, which build each command and hand
+    it to ``execute_command``, so a call redis-py would read otherwise than
+    the scan store means is recorded as redis-py would send it, or fails as
+    redis-py would. ``HSET``'s fields and values are recorded as one mapping.
+    The protocol those commands share declares an event dispatcher, which
+    none of them uses, so mypy takes the fake for abstract where it is made.
 
     ``GET`` and ``HGETALL`` answer ``values`` in turn, one per read, and the
     last one again for every later read. ``TIME`` answers ``clock``, and
@@ -119,45 +127,36 @@ class ScriptedTransaction:
         if fault is not None:
             raise fault
 
-    def watch(self, key):
-        self._send("WATCH", key)
-
     def _read(self):
         return self.values.pop(0) if len(self.values) > 1 else self.values[0]
 
-    def get(self, key):
-        self._send("GET", key)
-        return self._read()
+    def execute_command(self, *command, **options):
+        """Record a data command as redis-py built it, and answer it."""
+        name = command[0]
+        if name == "HSET":
+            pairs = command[2:]
+            command = (
+                name,
+                command[1],
+                dict(zip(pairs[::2], pairs[1::2], strict=True)),
+            )
+        self._send(*command)
+        if name in {"GET", "HGETALL"}:
+            return self._read()
+        if name == "TIME":
+            return self.clock
+        if name == "INFO":
+            return {"run_id": self.run_id, "redis_version": "8.10.3"}
+        return None
 
-    def hgetall(self, key):
-        self._send("HGETALL", key)
-        return self._read()
-
-    def time(self):
-        self._send("TIME")
-        return self.clock
-
-    def info(self, section):
-        self._send("INFO", section)
-        return {"run_id": self.run_id, "redis_version": "8.10.3"}
+    def watch(self, *names):
+        self._send("WATCH", *names)
 
     def unwatch(self):
         self._send("UNWATCH")
 
     def multi(self):
         self._send("MULTI")
-
-    def delete(self, key):
-        self._send("DEL", key)
-
-    def hset(self, key, mapping):
-        self._send("HSET", key, mapping)
-
-    def hdel(self, key, *fields):
-        self._send("HDEL", key, *fields)
-
-    def pexpire(self, key, ms):
-        self._send("PEXPIRE", key, ms)
 
     def execute(self):
         self._send("EXEC")
@@ -190,7 +189,7 @@ def transacted():
     ):
 
         def script(*values, faults=None, connection=None):
-            transaction = ScriptedTransaction(
+            transaction = ScriptedTransaction(  # type: ignore[abstract]
                 values, faults or {}, connection or Connection(), CLOCK, RUN_ID
             )
             opened.return_value = transaction
