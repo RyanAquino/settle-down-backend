@@ -23,9 +23,12 @@ A transaction costs a round trip for each command it sends before it decides
 (``WATCH``, then each read), and one more for its writes, which go out with
 ``MULTI`` and ``EXEC`` together, or for the ``UNWATCH`` of a call with nothing
 to write: four for a scan call, five for one that also reads the Redis run ID
-(``accept``, ``claim``, ``delete``), and three for the push token. A Redis
-that stops answering still fails the call in one socket timeout (see
-``_transact``).
+(``accept``, ``claim``, ``delete``), and three for the push token. A call
+whose decision raises (``ScanDeletedError``, ``ScanConflictError``, an unknown
+status) sends neither, and redis-py still counts one whose write Redis
+refused as watching: either way its connection is closed (``_Transaction``),
+and the next call connects again first. A Redis that stops answering still
+fails the call in one socket timeout (see ``_transact``).
 
 A key that expires between a transaction's read and its write must make Redis
 refuse the write, or the write would make the key again, with no expiry.
