@@ -184,7 +184,9 @@ def scan_status(owner: str, scan_id: str) -> ScanRecord:
     A stuck scan whose message cannot be published is answered as it is: the
     next status check tries again. Raises ``KeyError`` for an unknown or
     expired scan, ``ScanDeletedError`` for a deleted one, and
-    ``ScanUnavailableError`` when Redis cannot be reached.
+    ``ScanUnavailableError`` when Redis cannot be reached, or other requests
+    kept changing the scan while its message was recorded
+    (``ContendedError``).
     """
     try:
         record, stuck = scan_store.lookup(owner, scan_id)
@@ -207,6 +209,9 @@ def scan_status(owner: str, scan_id: str) -> ScanRecord:
 
 def discard_scan(owner: str, scan_id: str) -> None:
     """Delete a scan, or tombstone an unknown one; raises ``ScanUnavailableError``.
+
+    That error is a Redis that cannot be reached, or other requests that kept
+    changing the scan while it was deleted (``ContendedError``).
 
     A scan without a receipt has its photo destroyed: one that had not
     finished, and one that ended ``unreadable`` or ``failed``, whose photo the
