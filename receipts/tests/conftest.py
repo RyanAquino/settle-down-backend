@@ -308,8 +308,10 @@ def pause_redis(redis_db: redis.Redis) -> Iterator[Callable[[float], None]]:
     database on the server waits meanwhile, which is why it is only reached
     through ``redis_db``, on a server of the tests' own. A pause ends by
     itself, so even a run killed during one leaves the server as it found it.
-    The test ends only once the server answers again: its ``CLIENT UNPAUSE``
-    waits like any other command until the pause is over.
+    The test ends only once the server answers again: its ``PING`` waits like
+    any other command until the pause is over. ``CLIENT UNPAUSE`` would end
+    it no sooner, since it waits too (measured on 6.2.4 and 8), and Redis 6.0
+    does not have it, where the store supports 6.0.15 and later.
     """
     paused = False
 
@@ -320,7 +322,7 @@ def pause_redis(redis_db: redis.Redis) -> Iterator[Callable[[float], None]]:
 
     yield pause
     if paused:
-        redis_db.client_unpause()
+        redis_db.ping()
 
 
 @pytest.fixture
