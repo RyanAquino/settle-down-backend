@@ -10,8 +10,11 @@ import pytest
 
 @pytest.mark.parametrize("path", ["/admin/", "/admin/login/"])
 def test_there_is_no_admin_site(client, path):
-    # With the admin mounted, a made-up session cookie made it read a session
-    # table that does not exist: a 500 anyone could cause, without the token.
+    """No admin answers, even to a made-up session cookie.
+
+    With the admin mounted, such a cookie made it read a session table that
+    does not exist: a 500 anyone could cause, without the token.
+    """
     client.cookies["sessionid"] = "x" * 32
 
     response = client.get(path)

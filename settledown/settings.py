@@ -8,6 +8,112 @@ https://docs.djangoproject.com/en/5.2/topics/settings/
 
 For the full list of settings and their values, see
 https://docs.djangoproject.com/en/5.2/ref/settings/
+
+Security:
+
+- ``SECRET_KEY``: production must set ``DJANGO_SECRET_KEY`` and keep it
+  secret; the fallback is only for local development.
+- ``DEBUG``: don't run with it on in production.
+
+Request handling:
+
+- ``settledown.middleware.put_form_bodies``: Django parses multipart bodies
+  only on POST; this lets the scan upload
+  (``PUT /api/v1/receipts/scans/{scan_id}``) take a file too, parsed when the
+  route reads it, after the bearer check.
+- ``corsheaders.middleware.CorsMiddleware`` must sit above any middleware
+  that can return a response (CommonMiddleware's ``APPEND_SLASH``
+  redirects), or those responses go out without CORS headers.
+- ``NINJA_FIX_REQUEST_FILES_METHODS``: ninja's own fix for multipart on PUT
+  (``fix_request_files_middleware``) parses every non-JSON PUT, PATCH and
+  DELETE body before routing and auth, which breaks JSON routes;
+  ``put_form_bodies`` replaces it, and an empty set stops ninja from
+  requiring it for a route that takes a file on PUT.
+- ``RECEIPT_IMAGE_MAX_BYTES``: the largest receipt photo the scan reads, in
+  bytes. A scan holds the photo in memory several times over (read, then
+  base64 in the model request), so an unbounded upload can exhaust the
+  server. 20 MiB is well above a full-quality phone photo and about the most
+  a model takes inline. The Cloudinary plan has an image size limit of its
+  own, which nothing here reads: a background scan's photo under this setting
+  and over that limit is received and sent to Cloudinary in full before it is
+  refused with the same 413.
+
+Storage:
+
+- ``DATABASES``: the app owns no models; SQLite only backs Django's built-in
+  apps. To move to Postgres, switch ``ENGINE`` to
+  ``"django.db.backends.postgresql"`` and supply ``NAME``, ``USER``,
+  ``PASSWORD``, ``HOST`` and ``PORT`` (psycopg2-binary is already a
+  dependency).
+- ``CACHES``: the cache's Redis also holds the background scans (``scan:``
+  keys). Bounded socket timeouts (seconds) make a Redis that is down or hung
+  answer a scan request with a 503 instead of holding it (the broker has its
+  own).
+
+Upstreams:
+
+- ``SETTLE_UP_*``: Settle Up runs on Firebase: the web API key signs the
+  service account in (Firebase Auth REST), and the Realtime Database lives
+  at ``SETTLE_UP_API_DOMAIN``.
+- ``UPSTREAM_HTTP_TIMEOUT``: seconds any single upstream HTTP call (Firebase,
+  Settle Up, image hosts) may take. Without a bound, one hung upstream pins
+  an ASGI worker indefinitely. The app sized its own time limits from the
+  default: 130 s for the transaction route, which can make four such calls
+  before it answers (the sign-in, the members, the group, the write), and
+  60 s for a scan upload's answer on top of the time to send the photo,
+  which one Cloudinary read of this long and four connection tries of
+  ``receipts.image_hosting.CLOUDINARY_CONNECT_TIMEOUT`` nearly fill. A value
+  above 30 outgrows the upload's wait, and one above about 32 the
+  transaction's, so the app's limits are raised first.
+
+Background scans: a Celery worker reads the photos the web service accepted.
+
+- ``CELERY_BROKER_URL``: by default the same Redis on its own database, so
+  it never shares keys with the cache and scan state on ``REDIS_URL``.
+- ``CELERY_TASK_ACKS_LATE``, ``CELERY_TASK_REJECT_ON_WORKER_LOST`` and
+  ``CELERY_TASK_ACKS_ON_TIMEOUT``: the scan state in Redis is the source of
+  truth and a message only a hint to look at it, so a message is
+  acknowledged after its task ran, and a worker that dies (or a child the
+  hard time limit kills) leaves it to be redelivered.
+- ``CELERY_WORKER_PREFETCH_MULTIPLIER``: one scan at a time per child, since
+  a prefetched scan would wait behind a slow one.
+- ``CELERY_WORKER_CANCEL_LONG_RUNNING_TASKS_ON_CONNECTION_LOSS`` is not set,
+  which leaves it off: a worker that loses its broker connection lets its
+  running scans finish. On, every broker reconnect killed them, and each was
+  read again only at its claim's deadline, six minutes later, on a second
+  claim and a second model call. The copy the broker redelivers needs no
+  such kill: it finds the scan held, looks again at the deadline and finds
+  it finished. Celery 6.0 turns the setting on by default, so
+  ``test_celery.py`` pins the value in effect, and that upgrade fails until
+  it is set off here.
+- ``CELERY_TASK_QUEUES``: pushes have their own queue, so one never waits
+  behind the scans queued before it. A worker started without ``-Q``
+  consumes every queue declared here, and the ``priority`` queue order
+  strategy makes it look at ``push`` first.
+- ``CELERY_TASK_SOFT_TIME_LIMIT`` and ``CELERY_TASK_TIME_LIMIT``: a scan's
+  deadline. The soft limit interrupts the scan, which then retries; the hard
+  limit kills the child. A worker that is stopped waits for the scans it is
+  reading, so whatever stops it must wait longer than the hard limit before
+  it kills: the compose worker's ``stop_grace_period`` (pinned to this limit
+  by ``test_celery.py``) and Railway's draining time (README, Deployment).
+- ``CELERY_BROKER_TRANSPORT_OPTIONS``: an unacknowledged message comes back
+  after ``visibility_timeout`` seconds, so it sits above the hard time limit
+  plus the longest retry countdown. An ETA retry also waits unacknowledged
+  for a free worker child, so under load a copy can still come back while
+  its first delivery waits or runs; the scan store makes that harmless (a
+  held claim, a claimed push), not this timeout. The socket timeouts are
+  bounded (seconds), as for the cache: without them a publish to a broker
+  that drops packets or stops answering (a restart, a failover, a stale
+  pooled connection) holds the upload request, or a worker's retry, for
+  minutes or for good, instead of failing into a 503 or a retry. The read
+  timeout stays above kombu's 1 s BRPOP timeout, so an idle consumer is
+  fine.
+- ``SCAN_RESULT_TTL``: seconds a finished scan's result, and a deleted
+  scan's tombstone, are kept.
+- ``SCAN_REQUEUE_AFTER``: seconds after which a status check or upload
+  replay queues a queued scan again.
+- ``EXPO_ACCESS_TOKEN``: optional, sent as a bearer token when Expo push
+  security is enabled.
 """
 
 import os
@@ -32,14 +138,11 @@ CLOUDINARY_CLOUD_NAME = os.getenv("CLOUDINARY_CLOUD_NAME", "dpbqobzo9")
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 
-# SECURITY WARNING: keep the secret key used in production secret!
-# Production must set DJANGO_SECRET_KEY; the fallback is only for local development.
 SECRET_KEY = os.getenv(
     "DJANGO_SECRET_KEY",
     "django-insecure-4-_z3b2#vf*rb6ipo%v-f+@59gfw53nnltzj=7_t0-nwa+xh76",
 )
 
-# SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
 
 ALLOWED_HOSTS = ["*"]
@@ -58,14 +161,8 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
-    # Django parses multipart bodies only on POST; this lets the scan upload
-    # (PUT /api/v1/receipts/scans/{scan_id}) take a file too, parsed when the
-    # route reads it, after the bearer check.
     "settledown.middleware.put_form_bodies",
     "django.contrib.sessions.middleware.SessionMiddleware",
-    # django-cors-headers must sit above any middleware that can return a
-    # response (CommonMiddleware's APPEND_SLASH redirects), or those responses
-    # go out without CORS headers.
     "corsheaders.middleware.CorsMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -74,10 +171,6 @@ MIDDLEWARE = [
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]
 
-# ninja's own fix for multipart on PUT (fix_request_files_middleware) parses
-# every non-JSON PUT, PATCH and DELETE body before routing and auth, which
-# breaks JSON routes; put_form_bodies above replaces it, and an empty set
-# stops ninja from requiring it for a route that takes a file on PUT.
 NINJA_FIX_REQUEST_FILES_METHODS: set[str] = set()
 
 ROOT_URLCONF = "settledown.urls"
@@ -85,7 +178,6 @@ ROOT_URLCONF = "settledown.urls"
 TEMPLATES = [
     {
         "BACKEND": "django.template.backends.django.DjangoTemplates",
-        "DIRS": [],
         "APP_DIRS": True,
         "OPTIONS": {
             "context_processors": [
@@ -100,9 +192,6 @@ TEMPLATES = [
 WSGI_APPLICATION = "settledown.wsgi.application"
 
 
-# The app owns no models; SQLite only backs Django's built-in apps. To move to
-# Postgres, switch ENGINE to "django.db.backends.postgresql" and supply NAME,
-# USER, PASSWORD, HOST and PORT (psycopg2-binary is already a dependency).
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.sqlite3",
@@ -127,13 +216,7 @@ AUTH_PASSWORD_VALIDATORS = [
 ]
 
 
-LANGUAGE_CODE = "en-us"
-
 TIME_ZONE = "UTC"
-
-USE_I18N = True
-
-USE_TZ = True
 
 
 STATIC_URL = "static/"
@@ -146,37 +229,23 @@ MEDIA_ROOT = BASE_DIR / "media"
 MEDIA_URL = "/media/"
 
 
-# Settle Up runs on Firebase: the web API key signs the service account in
-# (Firebase Auth REST), and the Realtime Database lives at SETTLE_UP_API_DOMAIN.
 SETTLE_UP_API_KEY = os.getenv("SETTLE_UP_API_KEY", "")
 SETTLE_UP_USER = os.getenv("SETTLE_UP_USER", "")
 SETTLE_UP_PASSWORD = os.getenv("SETTLE_UP_PASSWORD", "")
 SETTLE_UP_BASE_URL = f"https://{os.getenv('SETTLE_UP_API_DOMAIN')}"
 
-# Seconds any single upstream HTTP call (Firebase, Settle Up, image hosts) may
-# take. Without a bound, one hung upstream pins an ASGI worker indefinitely.
 UPSTREAM_HTTP_TIMEOUT = float(os.getenv("UPSTREAM_HTTP_TIMEOUT", "30"))
 
-# Largest receipt photo the scan reads, in bytes. A scan holds the photo in
-# memory several times over (read, then base64 in the model request), so an
-# unbounded upload can exhaust the server. 20 MiB is well above a full-quality
-# phone photo and about the most a model takes inline.
 RECEIPT_IMAGE_MAX_BYTES = int(os.getenv("RECEIPT_IMAGE_MAX_BYTES", str(20 * 2**20)))
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/1")
 APP_AUTH = os.getenv("APP_AUTH")
 
-# The cache's Redis also holds the background scans (``scan:`` keys). Bounded
-# socket timeouts (seconds) make a Redis that is down or hung answer a scan
-# request with a 503 instead of holding it (the broker below has its own); the
-# read timeout stays above SCAN_WAITAOF_TIMEOUT_MS, which Redis spends waiting
-# before it replies.
 CACHES: dict[str, dict[str, Any]] = {
     "default": {
         "BACKEND": "django_redis.cache.RedisCache",
         "LOCATION": REDIS_URL,
         "OPTIONS": {
-            "CLIENT_CLASS": "django_redis.client.DefaultClient",
             "SOCKET_CONNECT_TIMEOUT": 5,
             "SOCKET_TIMEOUT": 5,
         },
@@ -200,44 +269,17 @@ def redis_url_with_db(url: str, db: int) -> str:
     return urlunsplit(parts._replace(path=f"/{db}", query=urlencode(query)))
 
 
-# Background scans: a Celery worker reads the photos the web service accepted.
-# The broker is the same Redis on its own database, so it never shares keys
-# with the cache and scan state on REDIS_URL.
 CELERY_BROKER_URL = os.getenv("CELERY_BROKER_URL") or redis_url_with_db(REDIS_URL, 2)
 CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
-# The scan state in Redis is the source of truth and a message only a hint to
-# look at it, so a message is acknowledged after its task ran, and a worker
-# that dies (or a child the hard time limit kills) leaves it to be redelivered.
 CELERY_TASK_ACKS_LATE = True
 CELERY_TASK_REJECT_ON_WORKER_LOST = True
 CELERY_TASK_ACKS_ON_TIMEOUT = False
-CELERY_WORKER_CANCEL_LONG_RUNNING_TASKS_ON_CONNECTION_LOSS = True
-# One scan at a time per child: a prefetched scan would wait behind a slow one.
 CELERY_WORKER_PREFETCH_MULTIPLIER = 1
-# Pushes have their own queue, so one never waits behind the scans queued
-# before it. A worker started without -Q consumes every queue declared here,
-# and the priority strategy below makes it look at "push" first.
 CELERY_TASK_QUEUES = (Queue("push"), Queue("celery"))
 CELERY_TASK_ROUTES = {"receipts.notify_scan": {"queue": "push"}}
-CELERY_TASK_SERIALIZER = "json"
-CELERY_RESULT_SERIALIZER = "json"
-CELERY_ACCEPT_CONTENT = ["json"]
 CELERY_TASK_IGNORE_RESULT = True
-# A scan's deadline. The soft limit interrupts the scan, which then retries;
-# the hard limit kills the child.
 CELERY_TASK_SOFT_TIME_LIMIT = 240
 CELERY_TASK_TIME_LIMIT = 300
-# An unacknowledged message comes back after this many seconds, so it sits
-# above the hard time limit plus the longest retry countdown. An ETA retry
-# also waits unacknowledged for a free worker child, so under load a copy can
-# still come back while its first delivery waits or runs; the scan store makes
-# that harmless (a held claim, a claimed push), not this timeout.
-#
-# Bounded socket timeouts (seconds), as for the cache: without them a publish
-# to a broker that drops packets or stops answering (a restart, a failover, a
-# stale pooled connection) holds the upload request, or a worker's retry, for
-# minutes or for good, instead of failing into a 503 or a retry. The read
-# timeout stays above kombu's 1 s BRPOP timeout, so an idle consumer is fine.
 CELERY_BROKER_TRANSPORT_OPTIONS: dict[str, Any] = {
     "visibility_timeout": 900,
     "queue_order_strategy": "priority",
@@ -245,14 +287,6 @@ CELERY_BROKER_TRANSPORT_OPTIONS: dict[str, Any] = {
     "socket_timeout": 5,
 }
 
-# Photos accepted but not yet read are kept in Redis; past this many bytes in
-# total, an upload is refused with 503 and Retry-After.
-SCAN_PENDING_BYTES_MAX = int(os.getenv("SCAN_PENDING_BYTES_MAX", str(200 * 2**20)))
-# Seconds a finished scan's result, and a deleted scan's tombstone, are kept.
 SCAN_RESULT_TTL = int(os.getenv("SCAN_RESULT_TTL", str(7 * 24 * 60 * 60)))
-# Seconds after which a status check or upload replay queues a queued scan again.
 SCAN_REQUEUE_AFTER = int(os.getenv("SCAN_REQUEUE_AFTER", "600"))
-# Milliseconds an upload waits for Redis to confirm its writes are on disk.
-SCAN_WAITAOF_TIMEOUT_MS = int(os.getenv("SCAN_WAITAOF_TIMEOUT_MS", "2000"))
-# Optional: sent as a bearer token when Expo push security is enabled.
 EXPO_ACCESS_TOKEN = os.getenv("EXPO_ACCESS_TOKEN") or None

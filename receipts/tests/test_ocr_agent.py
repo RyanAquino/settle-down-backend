@@ -5,6 +5,12 @@ the shared ``_build_agent`` helper. These tests exercise the assembly only: no
 network is hit, since constructing the OpenAI/OpenRouter clients with a dummy
 key does not make a request. Dummy keys are required because the factories
 construct the client eagerly (a missing key would raise).
+
+``DEFAULT_OPENROUTER_MODEL`` is the id ``settledown/settings.py`` falls back to
+when OPENROUTER_MODEL is unset. It is overridden onto the settings rather than
+read from them: ``load_dotenv()`` means a developer .env pointing at another
+model would otherwise fail these tests locally while CI (which has no .env)
+passes.
 """
 
 import asyncio
@@ -33,10 +39,6 @@ from receipts.ocr import (
 from receipts.tests import scans
 from receipts.transcription import ReceiptScan
 
-# The id ``settledown/settings.py`` falls back to when OPENROUTER_MODEL is unset.
-# Overridden onto the settings below rather than read from them: ``load_dotenv()``
-# means a developer .env pointing at another model would otherwise fail this test
-# locally while CI (which has no .env) passes.
 DEFAULT_OPENROUTER_MODEL = "google/gemini-3-flash-preview"
 
 
@@ -64,10 +66,13 @@ def test_default_factory_uses_llm7_model():
     OPENROUTER_API_KEY="test-key", OPENROUTER_MODEL=DEFAULT_OPENROUTER_MODEL
 )
 def test_openrouter_factory_uses_clean_openai_model():
+    """The OpenRouter agent runs a clean OpenAIChatModel, NOT the LLM7 patch.
+
+    OpenRouter returns OpenAI-compliant responses. The default model id is
+    Gemini routed via OpenRouter.
+    """
     agent = get_openrouter_receipt_agent()
     assert isinstance(agent, Agent)
-    # OpenRouter returns OpenAI-compliant responses: a clean OpenAIChatModel,
-    # NOT the LLM7 patch. The default model id is Gemini routed via OpenRouter.
     assert isinstance(agent.model, OpenAIChatModel)
     assert not isinstance(agent.model, LLM7ChatModel)
     assert agent.model.model_name == DEFAULT_OPENROUTER_MODEL
@@ -114,7 +119,7 @@ def test_translate_tool_returns_the_english_text():
         result = asyncio.run(_translate_tool()("おにぎり"))
 
     assert result == "rice ball"
-    translator.translate.assert_awaited_once_with("おにぎり", dest="en")
+    translator.translate.assert_awaited_once_with("おにぎり")
     translator.__aexit__.assert_awaited_once()
 
 
@@ -221,8 +226,13 @@ class TestWireSchema:
     """What each provider path actually sends the model, captured offline."""
 
     def test_every_transcribed_field_is_required(self, build):
-        # On the Gemini path a field with a default is optional on the wire,
-        # so the model could leave out an amount without being asked again.
+        """No transcribed field has a default on the wire.
+
+        On the Gemini path a field with a default is optional on the wire, so
+        the model could leave out an amount without being asked again. The
+        schema has four objects: the receipt, an item, an adjustment and a tax
+        line.
+        """
         sugi = scans.scan_payload(scans.vector("sugi"))
         endpoint = _ChatCompletions(sugi)
 
@@ -240,7 +250,7 @@ class TestWireSchema:
         ]
         parameters = tool["function"]["parameters"]
         objects = list(_objects(parameters))
-        assert len(objects) == 4  # receipt, item, adjustment, tax line
+        assert len(objects) == 4
         for node in objects:
             assert set(node["required"]) == set(node["properties"])
         assert list(_defaults(parameters)) == []

@@ -16,7 +16,14 @@ underlying model/provider.
 The model only transcribes what is printed (``ReceiptScan``). It never nets a
 discount into a price or computes a total: ``receipts.allocation``
 does all of the money math, and the output validator uses it to decide whether
-a transcription is worth reading again.
+a transcription is worth reading again. Attempts rank best first
+(``_STATUS_RANK``): a scan that reconciles, then one that only needs a person
+to confirm which items an adjustment covers, then one that does not add up.
+``TRANSLATION_UNAVAILABLE`` is what the translate tool answers when the
+translation fails.
+
+``_HEIC_BRANDS`` are the brands a phone writes in a HEIC photo's "ftyp" box
+(bytes 8-12).
 """
 
 import logging
@@ -58,13 +65,10 @@ You receive a receipt as an image. Transcribe it into the output schema. Copy wh
 - Date: report `receipt_date` in Japan Standard Time. If the receipt shows no date, use null.
 """
 
-# What the translate tool answers when the translation fails.
 TRANSLATION_UNAVAILABLE = (
     "Translation is unavailable. Translate this text into English yourself."
 )
 
-# Best first: a scan that reconciles, then one that only needs a person to
-# confirm which items an adjustment covers, then one that does not add up.
 _STATUS_RANK = {"reconciled": 0, "needs_review": 1, "mismatch": 2}
 
 
@@ -140,6 +144,14 @@ def _build_agent(model: Model) -> Agent[ScanAttempts, ReceiptScan]:
 
     Everything except the underlying model/provider is shared: the output
     schema, instructions, retry budget, output validator, and translate tool.
+
+    The translate tool's docstring is its description for the model, so its
+    reasoning is here. The googletrans ``Translator`` owns an HTTP client;
+    leaving its ``async with`` block closes it, or every call would leave its
+    connection open. googletrans scrapes an unofficial endpoint and fails in
+    many ways. The model reads Japanese itself, so on a failure the tool has
+    it translate on its own instead: retrying the tool would spend the run's
+    retry budget and end the whole scan in an error.
     """
     agent = Agent(
         model=model,
@@ -155,15 +167,9 @@ def _build_agent(model: Model) -> Agent[ScanAttempts, ReceiptScan]:
         """Translate Japanese text to English text."""
 
         try:
-            # The Translator owns an HTTP client; leaving the block closes it,
-            # or every call would leave its connection open.
             async with Translator() as translator:
-                text_result = await translator.translate(text, dest="en")
+                text_result = await translator.translate(text)
         except Exception:
-            # googletrans scrapes an unofficial endpoint and fails in many
-            # ways. The model reads Japanese itself, so it translates on its
-            # own instead: retrying the tool would spend the run's retry
-            # budget and end the whole scan in an error.
             logger.warning(
                 "Translation failed; the model translates itself", exc_info=True
             )
@@ -201,7 +207,6 @@ def get_openrouter_receipt_agent() -> Agent[ScanAttempts, ReceiptScan]:
     return _build_agent(model)
 
 
-# Brands a phone writes in a HEIC photo's "ftyp" box (bytes 8-12).
 _HEIC_BRANDS = {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"mif1", b"msf1"}
 
 

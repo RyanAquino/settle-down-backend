@@ -1,3 +1,36 @@
+"""The request and response schemas of the receipts routes.
+
+The scan response is the public contract the mobile app is built against. It
+is deliberately separate from the DTO the OCR model fills in, so rewording a
+prompt-facing field description never changes the API contract.
+
+A correction sends back what the scan returned, with the items each adjustment
+applies to as a person chose them; unknown fields are ignored, so the scan's
+own objects can be posted back as they are.
+
+Background scans: the phone uploads a photo under an ID it generates, then
+picks the result up from GET, or a push tells it the scan finished.
+``CapturedAt`` is when the receipt's first photo was taken or chosen, kept
+exactly as the phone sent it; it is parsed to word the push, and to date a
+receipt that has no printed date. It is the receipt's time, not the upload's:
+the app sends a retake, and a new scan ID for the same photo, with the first
+photo's time, so the push, its inbox and that date agree.
+``CapturedLabel`` is the capture time as the phone shows it ("12:13 AM",
+"0:13"), for the push: only the phone knows whether it uses a 12- or 24-hour
+clock. It is one short line of text.
+
+``ErrorOut`` is the body of every 404, 409, 410, 413 and 503 the scan routes
+answer. The app takes a 404, 409 or 410 as this backend's word only with that
+body (a ``detail`` string), since whatever else answers for the URL has none,
+so none of them may go out without it.
+
+``ReceiptTaxLineOut`` is one printed tax line, and a receipt that prints a line
+for each rate often prints their total too, with no rate. Beside lines with a
+rate, a line without one is that total, not more tax: ``receipts.allocation``
+adds up only the rated lines whenever a rate is printed, and the app shows the
+tax by the same reading, so a client must not add every ``tax_amount`` up.
+"""
+
 from datetime import datetime, timedelta
 from typing import Annotated, Literal
 from uuid import UUID
@@ -6,11 +39,6 @@ from ninja import Schema
 from pydantic import AfterValidator, Field, FiniteFloat
 
 AdjustmentKind = Literal["discount", "points", "surcharge"]
-
-
-# The scan response is the public contract the mobile app is built against. It
-# is deliberately separate from the DTO the OCR model fills in, so rewording a
-# prompt-facing field description never changes the API contract.
 
 
 class OCRReceiptItemOut(Schema):
@@ -108,8 +136,9 @@ class OCRReceiptPostOut(Schema):
     )
     receipt_date: datetime = Field(
         description=(
-            "The date printed on the receipt; without one, when the photo was "
-            "taken (a background scan's captured_at, or the time of this request)"
+            "The date printed on the receipt; without one, a background scan's "
+            "captured_at (when the receipt's first photo was taken or chosen), "
+            "or the time of this request"
         )
     )
     receipt_image_url: str = Field(description="The url of the uploaded receipt image")
@@ -131,11 +160,6 @@ class OCRReceiptPostOut(Schema):
     )
     tax_lines: list[ReceiptTaxLineOut] = Field(description="The printed tax lines")
     reconciliation: ReconciliationOut
-
-
-# A correction sends back what the scan returned, with the items each
-# adjustment applies to as a person chose them; unknown fields are ignored, so
-# the scan's own objects can be posted back as they are.
 
 
 class ReceiptCorrectionItemIn(Schema):
@@ -185,9 +209,6 @@ class ReceiptAllocationOut(Schema):
     total_amount: float
 
 
-# Background scans: the phone uploads a photo under an ID it generates, then
-# picks the result up from GET, or a push tells it the scan finished.
-
 ScanStatus = Literal[
     "queued", "processing", "ready", "needs_review", "unreadable", "failed"
 ]
@@ -213,12 +234,8 @@ def _require_utc_offset(value: str) -> str:
     return value
 
 
-# When the photo was taken. Kept exactly as the phone sent it; parsed to word
-# the push, and to date a receipt that has no printed date.
 CapturedAt = Annotated[str, Field(max_length=64), AfterValidator(_require_utc_offset)]
 
-# The capture time as the phone shows it ("12:13 AM", "0:13"), for the push: only
-# the phone knows whether it uses a 12- or 24-hour clock. One short line of text.
 CapturedLabel = Annotated[str, Field(max_length=32, pattern=r"^[^\x00-\x1f\x7f]*$")]
 
 

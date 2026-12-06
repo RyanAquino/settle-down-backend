@@ -1,8 +1,8 @@
 """The Celery app the background scan worker runs, configured from Django settings.
 
-Start a worker with ``celery -A settledown worker --pool prefork``. Settings
-named ``CELERY_*`` configure it, and the tasks live in each app's ``tasks``
-module, found by ``autodiscover_tasks``.
+Start a worker with ``celery -A settledown worker``. Settings named
+``CELERY_*`` configure it, and the tasks live in each app's ``tasks`` module,
+found by ``autodiscover_tasks``.
 """
 
 import os

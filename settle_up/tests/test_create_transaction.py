@@ -20,7 +20,6 @@ class TestCreateTransactionPayload:
                 UserTransactionSchema(member_id="Member 1", cost=100),
                 UserTransactionSchema(member_id="Member 2", cost=100),
             ],
-            split_receipt_items=[],
             group_id="Group A",
         )
 

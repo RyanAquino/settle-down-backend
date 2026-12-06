@@ -19,7 +19,7 @@ jobs:
     name: Canary on the newest allowed dependencies
     runs-on: ubuntu-latest
     # The same Redis as ci.yml's test job, so the tests marked redis (Lua
-    # scripts, fencing, WAITAOF) run on the newest redis-py, kombu and Celery
+    # scripts, fencing) run on the newest redis-py, kombu and Celery
     # instead of skipping; the mocked tests replace the Redis client.
     services:
       redis:
@@ -38,10 +38,6 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - name: Turn on AOF in the Redis service
-        env:
-          REDIS_CONTAINER: ${{ job.services.redis.id }}
-        run: scripts/turn-on-redis-aof.sh "$REDIS_CONTAINER"
       - uses: astral-sh/setup-uv@v10.3.3
       # Test the newest versions pyproject.toml allows to catch upstream breakage.
       - name: Upgrade the lockfile (not committed)

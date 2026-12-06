@@ -60,6 +60,10 @@ class TestGoldenVectors:
             ] == expected["allocations"]
 
     def test_reconciled_receipts_add_up_and_balance_every_adjustment(self, vector):
+        """Beyond the adjustments, a cost only ever carries a share of printed tax.
+
+        Only tax that the client could not add on top itself is spread that way.
+        """
         receipt, result = allocate_scan(scans.scan(vector))
         if result.status != "reconciled":
             return
@@ -71,8 +75,6 @@ class TestGoldenVectors:
             for order, share in entry.allocations.items():
                 moved[order] += sign * share
         prices = {item.item_order: item.price for item in receipt.items}
-        # Beyond the adjustments, a cost only ever carries a share of printed
-        # tax that the client could not add on top itself.
         spread_tax = {
             order: result.costs[order] - prices[order] - moved[order]
             for order in prices
@@ -92,6 +94,11 @@ class TestGoldenVectors:
             assert sum(result.costs.values()) == result.total
 
     def test_the_installed_app_accepts_exactly_the_reconciled_receipts(self, vector):
+        """The app accepts every reconciled receipt, and fails closed on the rest.
+
+        A receipt with adjustments the server could not reconcile must not look
+        reconciled to an app that cannot show why.
+        """
         receipt, result = allocate_scan(scans.scan(vector))
         places = receipt.decimal_places
         accepted = client_gate.accepts(
@@ -103,8 +110,6 @@ class TestGoldenVectors:
         if result.status == "reconciled":
             assert accepted
         elif receipt.adjustments:
-            # Fail closed: a receipt the server could not reconcile must not
-            # look reconciled to an app that cannot show why.
             assert not accepted
 
 
@@ -117,7 +122,7 @@ class TestSplitProportionally:
         }
 
     def test_the_largest_remainders_take_the_leftover_units(self):
-        # Floors 121, 108, 263 leave 2 units; remainders 3514, 1434, 2408 of 3678.
+        """Floors 121, 108, 263 leave 2 units; remainders 3514, 1434, 2408 of 3678."""
         assert split_proportionally(494, {1: 908, 2: 807, 3: 1963}) == {
             1: 122,
             2: 108,
@@ -129,8 +134,10 @@ class TestSplitProportionally:
         assert split_proportionally(1, {2: 10, 1: 10, 3: 10}) == {2: 0, 1: 1, 3: 0}
 
     def test_remainders_are_compared_exactly(self):
-        # Float remainders rank 2 over [1, 3, 10] as [0, 0, 2]; exactly,
-        # items 2 and 3 tie at 6/14 and the lower item wins the second unit.
+        """Float remainders rank 2 over [1, 3, 10] as [0, 0, 2].
+
+        Exactly, items 2 and 3 tie at 6/14 and the lower item wins the second unit.
+        """
         assert split_proportionally(2, {1: 1, 2: 3, 3: 10}) == {1: 0, 2: 1, 3: 1}
 
     def test_zero_weights_take_nothing(self):
@@ -145,7 +152,7 @@ class TestMinorUnits:
         assert from_minor_units(5809, 0) == 5809.0
 
     def test_an_amount_beyond_any_receipt_is_rejected(self):
-        # Keeps every sum a finite float in the response.
+        """The cap keeps every sum a finite float in the response."""
         with pytest.raises(TranscriptionError, match="larger than any receipt"):
             to_minor_units(1e13, 0)
 
@@ -165,8 +172,8 @@ class TestMinorUnits:
     def test_impossible_decimal_places_are_a_transcription_error(
         self, declared, amounts
     ):
+        """A negative count is repaired by the amounts when they are whole."""
         if declared == -1:
-            # A negative count is repaired by the amounts when they are whole.
             assert decimal_places_for(declared, amounts) == 0
             return
         with pytest.raises(TranscriptionError, match="decimal_places"):
@@ -264,7 +271,7 @@ class TestScopeEdges:
         ]
 
     def test_a_unique_base_is_found_among_many_items(self):
-        # Powers of two reach each sum one way only.
+        """Powers of two reach each sum one way only."""
         prices = [2**bit for bit in range(16)]
         discount = Adjustment(
             label="対象商品割引", kind="discount", amount=1, eligible_subtotal=40_000
@@ -279,7 +286,7 @@ class TestScopeEdges:
         }
 
     def test_the_subset_search_gives_up_once_its_work_runs_out(self):
-        # Every sum up to 40,000 is reachable many ways: about 16 million steps.
+        """Every sum up to 40,000 is reachable many ways: about 16 million steps."""
         prices = list(range(1, 401))
         discount = Adjustment(
             label="対象商品割引", kind="discount", amount=1, eligible_subtotal=40_000
@@ -315,6 +322,7 @@ class TestPerRateBases:
     """When prices include tax, some items must make up each printed rate's base."""
 
     def test_one_search_covers_every_rate(self):
+        """Two smaller bases to check, one pass over the items."""
         lines = [
             TaxLine(rate=Fraction(5), taxable_amount=1050, tax_amount=50),
             TaxLine(rate=Fraction(8), taxable_amount=1080, tax_amount=80),
@@ -327,10 +335,10 @@ class TestPerRateBases:
             result = allocate(_receipt([1050, 1080, 2200], [], 4330, lines))
 
         assert result.status == "reconciled"
-        # Two smaller bases to check, one pass over the items.
         assert search.call_count == 1
 
     def test_an_item_far_above_every_base_costs_no_memory(self):
+        """Shifting the search by such an item would build a number of over 100 MB."""
         big = 1_100_000_000
         lines = [
             TaxLine(rate=Fraction(8), taxable_amount=1080, tax_amount=80),
@@ -347,7 +355,6 @@ class TestPerRateBases:
             tracemalloc.stop()
 
         assert result.status == "reconciled"
-        # Shifting the search by that item would build a number of over 100 MB.
         assert peak < 8 * 1024 * 1024
 
 

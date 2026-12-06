@@ -1,6 +1,9 @@
 """
 URL configuration for settledown project.
 
+It mounts the API and no Django admin: the admin has no models to manage and
+no tables to run on, and it answered anyone, without the API's bearer token.
+
 The `urlpatterns` list routes URLs to views. For more information please see:
     https://docs.djangoproject.com/en/5.2/topics/http/urls/
 Examples:
@@ -21,8 +24,6 @@ from django.urls import URLPattern, URLResolver, path
 
 from settledown.api import api
 
-# No Django admin: it has no models to manage and no tables to run on, and it
-# answered anyone, without the API's bearer token.
 urlpatterns: list[URLPattern | URLResolver] = [
     path("api/", api.urls),
 ]

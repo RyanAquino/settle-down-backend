@@ -62,7 +62,7 @@ class TestTransaction:
             ],
             tax_percentage=10,
             total_amount=200,
-            split_receipt_items=[100],  # 50 per member + 5(10% tax) = 55
+            split_receipt_items=[100],
             group_id="Group A",
         )
         assert result == {"Member 1": 150.0, "Member 2": 50.0}
@@ -228,12 +228,13 @@ class TestTransaction:
             Member 1 - paid an item for 100
             Two items, 100 and 200, which are shared among 2 members
             total of 440 = 100 + 10 tax + 100 + 10 tax + 200 + 20 tax
+            each member's share of the two items is 150 + 15 tax = 165
         """
         result = settle_up_client._compute_transaction(
             receipt_items=[UserTransactionSchema(member_id="Member 1", cost=100)],
             tax_percentage=10,
             total_amount=440,
-            split_receipt_items=[100, 200],  # 150 per member + 15 tax = 165
+            split_receipt_items=[100, 200],
             group_id="Group A",
         )
         assert result == {"Member 1": 275.0, "Member 2": 165.0}

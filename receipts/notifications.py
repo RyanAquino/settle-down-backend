@@ -1,12 +1,14 @@
 """What the push notification for a finished background scan says.
 
 It names the merchant when the scan read one (the English shop name, then the
-printed one), and the time the photo was taken otherwise. ``unreadable`` and
-``failed`` scans have no shop name, so they always use the time. The time is
-the capture time as the phone shows it, which it sends with the photo, because
-only the phone knows whether it uses a 12- or 24-hour clock; for a phone that
-sent none it is HH:MM in the phone's own UTC offset. The body never repeats the
-title: it says which receipt, and what to do.
+printed one), and the time the receipt was first photographed otherwise.
+``unreadable`` and ``failed`` scans have no shop name, so they always use the
+time. The time is the capture time as the phone shows it, which it sends with
+the photo, because only the phone knows whether it uses a 12- or 24-hour clock;
+for a phone that sent none it is HH:MM in the phone's own UTC offset. A retake
+is sent with the first photo's time, which is the time the app's inbox lists
+the receipt under, so the push points at an entry there. The body never repeats
+the title: it says which receipt, and what to do.
 
 Pure: no Django, HTTP or SDK imports (enforced by import-linter).
 """
@@ -27,9 +29,13 @@ _TITLES: dict[FinishedStatus, str] = {
 
 @dataclass(frozen=True)
 class PushMessage:
+    """A push's title, body and data.
+
+    ``data`` holds scalar strings only, so every platform delivers it unchanged.
+    """
+
     title: str
     body: str
-    # Scalar strings only, so every platform delivers it unchanged.
     data: dict[str, str]
 
 

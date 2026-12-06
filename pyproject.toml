@@ -28,9 +28,9 @@ dependencies = [
     # pulls every provider SDK (bedrock, cohere, mcp, ...) into production.
     "pydantic-ai-slim[openai,openrouter]>=1.107.10,<2",
     "python-dotenv>=1.2.2",
-    # The scan store talks to Redis directly: Lua scripts and WAITAOF.
     "redis>=8.1.0",
     "requests>=2.33.0",
+    "urllib3>=2.8.0",
 ]
 
 [dependency-groups]
@@ -47,7 +47,10 @@ dev = [
     "pytest>=9.0.3",
     "pytest-cov>=7.1.0",
     "pytest-django>=4.12.0",
+    # Reads docker-compose.yml in the test that pins the worker's stop grace period.
+    "pyyaml>=6.0.3",
     "ruff>=0.17.4",
+    "types-pyyaml>=6.0.12.20261103",
     "types-requests>=2.33.0.20261030",
 ]
 
@@ -60,7 +63,7 @@ testpaths = ["receipts/tests", "settle_up/tests", "settledown/tests"]
 addopts = ["-m", "not live", "--strict-markers", "--strict-config", "-ra"]
 markers = [
     "live: hits real external APIs (network + credits); skipped unless keys/fixtures are present",
-    "redis: needs a real Redis at REDIS_TEST_URL; skipped when none is reachable, unless REQUIRE_REDIS=1",
+    "redis: needs a real Redis server of its own at REDIS_TEST_URL; skipped when none is reachable, unless REQUIRE_REDIS=1",
 ]
 # Every warning is an error, so deprecations surface on the PR that introduces
 # them instead of on the upgrade that removes the API. Ignores must be specific.
