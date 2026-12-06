@@ -1,13 +1,13 @@
 """A real Redis for the tests marked ``redis``.
 
-They exercise what a mock cannot: the scan store's Lua scripts and
-transactions, replays, tombstones and fencing. They use the Redis at
-``REDIS_TEST_URL`` (default ``redis://127.0.0.1:6380/15``, a port the app never
-uses), which must be a server of their own. They flush their database before
-and after each test, and ``refusing_writes`` and ``pause_redis`` change the
-whole server for a moment (a setting of it, what it is a replica of, or
-whether it answers at all), which every client of every database on it feels:
-on the app's server, its cache and its broker. Start a throwaway one::
+They exercise what a mock cannot: the scan store's transactions, replays,
+tombstones and fencing. They use the Redis at ``REDIS_TEST_URL`` (default
+``redis://127.0.0.1:6380/15``, a port the app never uses), which must be a
+server of their own. They flush their database before and after each test,
+and ``refusing_writes`` and ``pause_redis`` change the whole server for a
+moment (a setting of it, what it is a replica of, or whether it answers at
+all), which every client of every database on it feels: on the app's server,
+its cache and its broker. Start a throwaway one::
 
     docker run -d --rm --name settledown-test-redis -p 127.0.0.1:6380:6379 redis:8
 

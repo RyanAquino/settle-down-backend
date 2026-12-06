@@ -18,9 +18,10 @@ jobs:
   latest-dependencies:
     name: Canary on the newest allowed dependencies
     runs-on: ubuntu-latest
-    # The same Redis as ci.yml's test job, so the tests marked redis (Lua
-    # scripts, fencing) run on the newest redis-py, kombu and Celery
-    # instead of skipping; the mocked tests replace the Redis client.
+    # The same Redis as ci.yml's test job, so the tests marked redis
+    # (transactions, a lost EXEC reply, fencing) run on the newest redis-py,
+    # kombu and Celery instead of skipping; the mocked tests replace the
+    # Redis client.
     services:
       redis:
         image: redis:8@sha256:56a1737794e36c3ebe8a4544a8ab421af3ab1a6488fb2238aec228c404933fed

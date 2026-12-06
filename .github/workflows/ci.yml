@@ -53,7 +53,7 @@ jobs:
   test:
     name: Test (100% coverage)
     runs-on: ubuntu-latest
-    # The tests marked redis run the scan store's Lua scripts and fencing
+    # The tests marked redis run the scan store's transactions and fencing
     # against this Redis; REQUIRE_REDIS turns their skip into a failure.
     # It is published on 6380, never the app's default 6379, so REDIS_URL and
     # the broker stay unreachable here and a test that forgets to mock the

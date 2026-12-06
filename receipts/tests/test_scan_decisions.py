@@ -485,7 +485,7 @@ class TestClaimPush:
     )
     def test_no_push_to_send_is_claimed(self, fields):
         """Unknown, a reservation, deleted, still going, or pushed already: a
-        ``pushed_ms`` counts even when empty, as it did in Lua."""
+        ``pushed_ms`` counts even when empty."""
         assert claim_push(_scan(**fields), fence="push-1", hold_ms=HOLD) == Decided(
             None
         )

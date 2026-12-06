@@ -91,7 +91,7 @@ Background scans (Flow 3) run the same read, allocation and response (`receipts.
 1. The app generates a scan ID (a UUID) and uploads the photo with `PUT /api/v1/receipts/scans/{scan_id}`, naming its installation in `X-Installation-Id`.
 2. The web service first looks the scan ID up in Redis: a known ID is answered from there (a replay, a conflict or a deleted scan), and nothing is hosted.
    A new ID is reserved for a minute, so a Redis that cannot take writes fails the upload before its photo is hosted.
-   A new scan's photo is hosted on Cloudinary, and one Lua script stores a `queued` scan with the photo's URL and public ID; Redis never holds the photo itself.
+   A new scan's photo is hosted on Cloudinary, and one Redis transaction stores a `queued` scan with the photo's URL and public ID; Redis never holds the photo itself.
    The web service then publishes a Celery message, stamps the scan with the time it was queued, and answers `202`.
    Anything short of that is a `503` with `Retry-After`, and the app uploads the same photo again, which is a replay rather than a second scan.
    A photo Cloudinary refuses (over the plan's size limit, or not an image it can read) is a `413` instead, since no upload of it can succeed, and the app asks for another photo.
@@ -160,7 +160,7 @@ A crash loses what changed since the last snapshot, and a restart without a volu
 | Pydantic | Data validation and serialization for OCR output and API schemas |
 | Pydantic AI (`pydantic-ai-slim`) | Agent framework wrapping OpenAI-compatible providers (OpenRouter, OpenAI/LLM7) for structured LLM output |
 | django-redis | Redis cache backend for tokens and metadata |
-| redis-py | The background scan store: Lua scripts on the cache's Redis |
+| redis-py | The background scan store: optimistic transactions (`WATCH`, then `MULTI`/`EXEC`) on the cache's Redis |
 | Celery | The background scan worker and its Redis broker |
 | requests | HTTP client for Firebase Auth, the Settle Up REST API and image uploads |
 | cloudinary | Cloudinary Python SDK for image uploads and deletions |
@@ -729,7 +729,7 @@ curl -X POST "http://localhost:8000/api/v1/settle-up/transactions/" \
 ## Testing
 
 Tests mock every external boundary (Firebase Auth, the Settle Up REST API via `requests`, the cache, the OCR agent, the image hosts, Expo's push API and the Celery broker), so **no live Redis or network access is required**.
-The tests marked `redis` are the exception: they run the scan store's Lua scripts, replays, tombstones and fencing against a real Redis, and skip with the reason when none answers.
+The tests marked `redis` are the exception: they run the scan store's transactions against a real Redis (replays, tombstones, fencing, and what another call, an expiry, a lost reply or a stall does to them), and skip with the reason when none answers.
 The shared test fixture group has exactly two members: **Member 1** and **Member 2**.
 
 ```bash
@@ -832,6 +832,7 @@ Production runs on Railway, from the one image this repository builds:
   Docker Compose gives the worker the same time with `stop_grace_period`; raise both with the hard time limit.
 - **Redis:** 6.2.5 or later (6.0.15 or later on the 6.0 line), with its default configuration.
   The scan store writes a scan only if it did not change or expire since it was read, and older releases apply a write to a scan that expired in between, which leaves a scan that never expires.
+  Each change to a scan takes four or five round trips to Redis (a status check that changes nothing takes one), so Redis belongs close to both services.
   The broker uses database 2 of the same Redis unless `CELERY_BROKER_URL` says otherwise.
   Redis keeps each scan's state and its photo's Cloudinary URL and public ID, never the photo, so its memory stays small.
   A volume is recommended, so a restart keeps the scans in flight and the push tokens; nothing breaks without one, and a lost scan is uploaded again by the app (see [Flow 3](#flow-3---background-receipt-scans)).
@@ -867,7 +868,8 @@ settledown/
 │   ├── scan_jobs.py            # Background scans from the web side: upload, status, discard
 │   ├── tasks.py                # Celery tasks: process_scan, notify_scan, destroy_photo
 │   ├── services.py             # scan_receipt and scan_hosted_receipt (one read, allocation and response), recalculate_receipt
-│   ├── scan_store.py           # Background scans and push tokens in Redis (Lua scripts, fencing)
+│   ├── scan_store.py           # Background scans and push tokens in Redis (transactions, fencing)
+│   ├── scan_decisions.py       # Pure: what each scan store call answers and writes
 │   ├── expo_push.py            # Sending a push through Expo's push API
 │   ├── notifications.py        # Pure push copy for a finished scan
 │   ├── ocr.py                  # Pydantic AI receipt agents (OpenRouter, OpenAI/LLM7), read_receipt

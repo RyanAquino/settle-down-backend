@@ -1,8 +1,8 @@
 """The web side of background scans, with the store, the host and the broker mocked.
 
-What the scripts do is tested in ``test_scan_store.py``; these tests pin the
-order of the steps an upload takes, how every failure becomes "try again", and
-which photos are destroyed.
+What the store does is tested in ``test_scan_store.py`` and
+``test_scan_decisions.py``; these tests pin the order of the steps an upload
+takes, how every failure becomes "try again", and which photos are destroyed.
 
 ``PHOTO_SHA256`` is the sha256 of ``b"jpeg-bytes"``: a replay is recognised by
 the photo's digest.

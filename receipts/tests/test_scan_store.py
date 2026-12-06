@@ -2100,7 +2100,7 @@ class TestTransactionsOnRedis:
     def test_a_redis_that_stalls_fails_the_call_in_one_socket_timeout(
         self, redis_db, pause_redis, stalls, stored, reads
     ):
-        """As a script call does, and as the app's upload time limit counts.
+        """As a single command does, and as the app's upload time limit counts.
         redis-py's own pipeline waited three timeouts here, connecting again
         after the first only to unwatch a connection that had failed. The
         pause lasts three timeouts, so a second wait would show."""
