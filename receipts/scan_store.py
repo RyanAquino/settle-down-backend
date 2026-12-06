@@ -166,10 +166,11 @@ is stored all the same, so it only bounds what a failed upload leaves."""
 CLAIM_GRACE_SECONDS = 60
 TRANSACTION_TRIES = 5
 """How many times a transaction reads, decides and writes before it gives up on
-a key that keeps changing under it (``ContendedError``). More than the clients
-that ever write one scan at once: its upload, a status check, a delete, the
-worker reading it and the one sending its push. On Redis 6 a key that expired
-just before the read costs one try."""
+a key that keeps changing under it (``ContendedError``). Five clients ever
+write one scan at once: its upload, a status check, a delete, the worker
+reading it and the one sending its push. The call is one of them, so it
+outlasts each of the other four changing the scan once. On Redis 6 a key
+that expired just before the read costs one try."""
 
 
 class WritesRefusedError(redis.ResponseError):
