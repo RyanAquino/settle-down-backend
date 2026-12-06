@@ -8,15 +8,16 @@ message is only a hint to look at a scan; what happens to it is decided here.
 The types the calls answer with live in ``receipts.scan_decisions``, which
 talks to nothing, and are re-exported here.
 
-Every change is atomic. Claiming, recording and giving back a scan's push,
-and forgetting a push token only while it is unchanged, are each one
-transaction (``_transact``): the key is watched and read, the call is decided
-in ``receipts.scan_decisions``, and its writes are applied only if the key did
-not change, or expire, since the read. Every other change to a scan is one Lua
-script. Every timestamp comes from Redis's own clock (``TIME``), so the web
-service and the worker never compare clocks. A Redis that answers but takes
-no writes for now raises ``WritesRefusedError`` from any call with something
-to write, before the call has changed anything.
+Every change is atomic. What the worker does to a scan (``claim``,
+``release``, ``commit``) and to its push (``claim_push``, ``commit_push``,
+``release_push``), and forgetting a push token only while it is unchanged,
+are each one transaction (``_transact``): the key is watched and read, the
+call is decided in ``receipts.scan_decisions``, and its writes are applied
+only if the key did not change, or expire, since the read. Every other change
+to a scan is one Lua script. Every timestamp comes from Redis's own clock
+(``TIME``), so the web service and the worker never compare clocks. A Redis
+that answers but takes no writes for now raises ``WritesRefusedError`` from
+any call with something to write, before the call has changed anything.
 
 A key that expires between a transaction's read and its write must make Redis
 refuse the write, or the write would make the key again, with no expiry.
@@ -34,7 +35,7 @@ and ``delete`` leave ``photo_id`` out for any other.
 - ``recognise`` answers an upload under a known ID, before its photo is
   hosted: a replay when the photo digest matches, a conflict when it does not,
   and a deleted ID stays deleted. A new ID gets a brief reservation, a hash
-  with no status that every script reads as unknown: a write, so a Redis that
+  with no status that every call reads as unknown: a write, so a Redis that
   refuses writes (a failed snapshot, a replica after a failover) fails the
   upload before its photo is hosted, not after.
 - ``accept`` stores a ``queued`` scan with its hosted photo's reference in
@@ -74,7 +75,6 @@ and ``delete`` leave ``photo_id`` out for any other.
   records a new enqueue after its message was published.
 """
 
-import math
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -106,6 +106,7 @@ from receipts.scan_decisions import (
     ScanDeletedError,
     ScanRecord,
     ScanStatus,
+    ServedScan,
     Writes,
 )
 
@@ -301,67 +302,6 @@ if status == 'queued' then
 end
 return record(KEYS[1])
 """
-
-_CLAIM = _LUA_HELPERS + """
-local key = KEYS[1]
-local task_id, fence, hold_ms = ARGV[1], ARGV[2], tonumber(ARGV[3])
-local f = redis.call('HMGET', key, 'status', 'deadline_ms', 'task_id')
-local at = now()
-if f[1] == 'processing' and f[2] and at < tonumber(f[2]) then
-  if f[3] == task_id then
-    return {0, 'held', tonumber(f[2]) - at}
-  end
-  return {0, f[1], false}
-end
-if f[1] == 'unreadable' or f[1] == 'failed' then
-  return {0, f[1], disposable_photo(key)}
-end
-if f[1] ~= 'queued' and f[1] ~= 'processing' then
-  return {0, f[1], false}
-end
-local attempts = redis.call('HINCRBY', key, 'attempts', 1)
-redis.call('HSET', key, 'status', 'processing', 'fence', fence,
-  'task_id', task_id, 'deadline_ms', at + hold_ms, 'started_ms', at)
-local meta = redis.call('HMGET', key, 'photo_url', 'captured_at')
-return {1, attempts, meta[1], disposable_photo(key), meta[2]}
-"""
-"""Returns ``{1, attempts, photo_url, photo_id, captured_at}`` for a claim,
-with no ``photo_id`` for a scan an earlier Redis process stored,
-``{0, 'held', ms_left}`` while this task holds the scan, and ``{0, status,
-photo_id}`` when the scan is not waiting to be read, with a ``photo_id`` only
-for an ``unreadable`` or ``failed`` scan the running Redis stored."""
-
-_RELEASE = _LUA_HELPERS + """
-local f = redis.call('HMGET', KEYS[1], 'status', 'fence')
-if f[1] ~= 'processing' or f[2] ~= ARGV[1] then
-  return 0
-end
-redis.call('HSET', KEYS[1], 'status', 'queued', 'enqueued_ms', now())
-redis.call('HDEL', KEYS[1], 'fence', 'deadline_ms', 'task_id')
-return 1
-"""
-
-_COMMIT = _LUA_HELPERS + """
-local key = KEYS[1]
-local fence, status, result, ttl_ms = ARGV[1], ARGV[2], ARGV[3], ARGV[4]
-local f = redis.call('HMGET', key, 'status', 'fence', 'committed_fence')
-if f[3] == fence then
-  return 1
-end
-if f[1] ~= 'processing' or f[2] ~= fence then
-  return 0
-end
-redis.call('HSET', key, 'status', status, 'finished_ms', now(),
-  'committed_fence', fence)
-if result ~= '' then
-  redis.call('HSET', key, 'result', result)
-end
-redis.call('HDEL', key, 'fence', 'deadline_ms', 'task_id')
-redis.call('PEXPIRE', key, ttl_ms)
-return 1
-"""
-"""Returns 1 when the outcome was recorded, now or by an earlier call with the
-same fence (a commit tried again after its reply was lost)."""
 
 _DELETE = _LUA_HELPERS + """
 local key = KEYS[1]
@@ -709,32 +649,23 @@ def claim(
     ``AlreadyFinished`` for a scan an earlier run finished, and None when the
     scan is unknown, deleted, or held by another message.
     """
-    reply = _reply(
-        _run(_CLAIM, (_state_key(owner, scan_id),), (task_id, fence, _hold_ms()))
-    )
-    if reply[0] != 1:
-        status = None if reply[1] is None else _text(reply[1])
-        if status == "held":
-            return Held(seconds_left=math.ceil(cast(int, reply[2]) / 1000))
-        if status in FINISHED_STATUSES:
-            return AlreadyFinished(
-                status=status,
-                photo_id=None if reply[2] is None else _text(reply[2]),
-            )
-        return None
-    _, attempts, photo_url, photo_id, captured_at = reply
-    return Claim(
-        fence=fence,
-        attempts=cast(int, attempts),
-        photo_url=_text(photo_url),
-        photo_id=None if photo_id is None else _text(photo_id),
-        captured_at=_text(captured_at),
+    hold_ms = _hold_ms()
+    return _transact(
+        _state_key(owner, scan_id),
+        _served_scan,
+        lambda scan: scan_decisions.claim(
+            scan, task_id=task_id, fence=fence, hold_ms=hold_ms
+        ),
     )
 
 
 def release(owner: str, scan_id: str, *, fence: str) -> bool:
     """Put a claimed scan back in the queue; False when the claim was lost."""
-    return _run(_RELEASE, (_state_key(owner, scan_id),), (fence,)) == 1
+    return _transact(
+        _state_key(owner, scan_id),
+        _scan,
+        lambda scan: scan_decisions.release(scan, fence=fence),
+    )
 
 
 def commit(
@@ -750,13 +681,17 @@ def commit(
     True again for the same fence once it committed, so a caller that lost the
     reply can try again and still learn the outcome was recorded.
     """
-    return (
-        _run(
-            _COMMIT,
-            (_state_key(owner, scan_id),),
-            (fence, status, receipt_json or "", settings.SCAN_RESULT_TTL * 1000),
-        )
-        == 1
+    ttl_ms = settings.SCAN_RESULT_TTL * 1000
+    return _transact(
+        _state_key(owner, scan_id),
+        _scan,
+        lambda scan: scan_decisions.commit(
+            scan,
+            fence=fence,
+            status=status,
+            receipt_json=receipt_json,
+            ttl_ms=ttl_ms,
+        ),
     )
 
 
@@ -822,6 +757,25 @@ def _scan(client: redis.Redis, key: str) -> Scan:
     return Scan(
         fields={_text(name): _text(value) for name, value in fields.items()},
         now_ms=seconds * 1000 + microseconds // 1000,
+    )
+
+
+def _served_scan(client: redis.Redis, key: str) -> ServedScan:
+    """The scan at ``key`` as ``_scan`` reads it, and the ID of the Redis
+    process that serves it.
+
+    ``INFO`` is read on the watching connection, so the ID is the one of the
+    process that would apply the write: a restart or a failover in between
+    closes the connection, and the call fails. redis-py reads an ID made of
+    decimal digits alone as an int, which ``str`` gives back without its
+    leading zeros; a scan a Lua script stored under such an ID then names no
+    photo, which keeps the photo.
+    """
+    scan = _scan(client, key)
+    return ServedScan(
+        fields=scan.fields,
+        now_ms=scan.now_ms,
+        run_id=str(client.info("server")["run_id"]),
     )
 
 

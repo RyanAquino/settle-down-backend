@@ -608,7 +608,7 @@ class TestProcessScan:
         self, store, pipeline, notify, step
     ):
         """Redis answered that the call itself is at fault, which no retry gets
-        past: a script bug must not loop for good."""
+        past: a scan store bug must not loop for good."""
         getattr(store, step).side_effect = redis.ResponseError("WRONGTYPE")
 
         with (

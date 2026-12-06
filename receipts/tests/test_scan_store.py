@@ -387,114 +387,7 @@ class TestLookupAndConfirmReplies:
             scan_store.confirm(OWNER, SCAN_ID)
 
 
-class TestWorkerReplies:
-    @override_settings(CELERY_TASK_TIME_LIMIT=300)
-    def test_a_claim(self, scripted):
-        """The scan is held for the hard time limit plus a minute."""
-        client = scripted(
-            [1, 2, PHOTO_URL.encode(), PHOTO_ID.encode(), CAPTURED_AT.encode()]
-        )
-
-        claim = scan_store.claim(OWNER, SCAN_ID, task_id="task-1", fence="fence-1")
-
-        assert claim == Claim(
-            fence="fence-1",
-            attempts=2,
-            photo_url=PHOTO_URL,
-            photo_id=PHOTO_ID,
-            captured_at=CAPTURED_AT,
-        )
-        ((source, keys, args),) = client.calls
-        assert source is scan_store._CLAIM
-        assert keys == [STATE]
-        assert args == ["task-1", "fence-1", 360_000]
-
-    def test_a_claim_of_a_scan_stored_before_redis_last_started(self, scripted):
-        """Its photo may be a filed receipt's image, so the claim gives no
-        public ID to destroy."""
-        scripted([1, 1, PHOTO_URL.encode(), None, CAPTURED_AT.encode()])
-
-        claim = scan_store.claim(OWNER, SCAN_ID, task_id="task-1", fence="fence-1")
-
-        assert claim == Claim(
-            fence="fence-1",
-            attempts=1,
-            photo_url=PHOTO_URL,
-            photo_id=None,
-            captured_at=CAPTURED_AT,
-        )
-
-    @pytest.mark.parametrize(
-        "reply", [[0, b"processing", None], [0, b"deleted", None], [0, None, None]]
-    )
-    def test_a_scan_that_is_not_waiting(self, scripted, reply):
-        scripted(reply)
-
-        assert scan_store.claim(OWNER, SCAN_ID, task_id="t", fence="f") is None
-
-    @pytest.mark.parametrize(
-        ("reply", "finished"),
-        [
-            (
-                [0, b"unreadable", PHOTO_ID.encode()],
-                AlreadyFinished("unreadable", PHOTO_ID),
-            ),
-            ([0, b"failed", PHOTO_ID.encode()], AlreadyFinished("failed", PHOTO_ID)),
-            ([0, b"failed", None], AlreadyFinished("failed", None)),
-            ([0, b"ready", None], AlreadyFinished("ready", None)),
-            ([0, b"needs_review", None], AlreadyFinished("needs_review", None)),
-        ],
-    )
-    def test_a_scan_an_earlier_run_finished(self, scripted, reply, finished):
-        """That run may have ended between its commit and what it queues next."""
-        scripted(reply)
-
-        claim = scan_store.claim(OWNER, SCAN_ID, task_id="t", fence="f")
-
-        assert claim == finished
-
-    @pytest.mark.parametrize(
-        ("ms_left", "seconds_left"), [(359_001, 360), (360_000, 360), (1, 1)]
-    )
-    def test_a_scan_this_task_already_holds(self, scripted, ms_left, seconds_left):
-        scripted([0, b"held", ms_left])
-
-        claim = scan_store.claim(OWNER, SCAN_ID, task_id="t", fence="f")
-
-        assert claim == Held(seconds_left=seconds_left)
-
-    @pytest.mark.parametrize(("reply", "released"), [(1, True), (0, False)])
-    def test_release(self, scripted, reply, released):
-        client = scripted(reply)
-
-        assert scan_store.release(OWNER, SCAN_ID, fence="fence-1") is released
-        ((source, keys, args),) = client.calls
-        assert source is scan_store._RELEASE
-        assert (keys, args) == ([STATE], ["fence-1"])
-
-    @override_settings(SCAN_RESULT_TTL=60)
-    @pytest.mark.parametrize(
-        ("receipt_json", "sent"), [('{"a": 1}', '{"a": 1}'), (None, "")]
-    )
-    @pytest.mark.parametrize(("reply", "committed"), [(1, True), (0, False)])
-    def test_commit(self, scripted, receipt_json, sent, reply, committed):
-        client = scripted(reply)
-
-        assert (
-            scan_store.commit(
-                OWNER,
-                SCAN_ID,
-                fence="fence-1",
-                status="ready",
-                receipt_json=receipt_json,
-            )
-            is committed
-        )
-        ((source, keys, args),) = client.calls
-        assert source is scan_store._COMMIT
-        assert keys == [STATE]
-        assert args == ["fence-1", "ready", sent, 60_000]
-
+class TestDeleteReplies:
     @override_settings(SCAN_RESULT_TTL=60)
     @pytest.mark.parametrize(
         ("reply", "discarded"),
@@ -529,6 +422,211 @@ FINISHED_HASH = _hash(
 """A scan that ended ``ready``, whose push nobody has claimed."""
 READ_SCAN = [("WATCH", STATE), ("HGETALL", STATE), ("TIME",)]
 """What a transaction on a scan sends before it decides."""
+
+
+QUEUED_HASH = _hash(
+    status="queued",
+    digest="digest-1",
+    photo_url=PHOTO_URL,
+    photo_id=PHOTO_ID,
+    captured_at=CAPTURED_AT,
+    attempts=1,
+    redis_run_id=RUN_ID,
+)
+"""A scan waiting to be read, claimed once before, which the Redis process
+serving it stored."""
+CLAIMED_HASH = {
+    **QUEUED_HASH,
+    **_hash(
+        status="processing",
+        fence="fence-1",
+        task_id="task-1",
+        deadline_ms=1_780_000_359_124,
+    ),
+}
+"""``QUEUED_HASH`` claimed by ``task-1`` under ``fence-1``, with 359 001 ms of
+its claim left."""
+
+
+class TestWorkerCalls:
+    """Claiming, giving back and committing a scan, as transactions on a
+    scripted Redis: what each reads, writes and answers. What each decides,
+    state by state, is in ``test_scan_decisions.py``."""
+
+    @override_settings(CELERY_TASK_TIME_LIMIT=300)
+    def test_a_claim_holds_the_scan_for_the_hard_time_limit_plus_a_minute(
+        self, transacted
+    ):
+        """It reads which Redis process serves it, which stored this scan,
+        so the claim names its photo."""
+        transaction = transacted(QUEUED_HASH)
+
+        claim = scan_store.claim(OWNER, SCAN_ID, task_id="task-1", fence="fence-1")
+
+        assert claim == Claim(
+            fence="fence-1",
+            attempts=2,
+            photo_url=PHOTO_URL,
+            photo_id=PHOTO_ID,
+            captured_at=CAPTURED_AT,
+        )
+        assert transaction.sent == [
+            *READ_SCAN,
+            ("INFO", "server"),
+            ("MULTI",),
+            (
+                "HSET",
+                STATE,
+                {
+                    "attempts": 2,
+                    "status": "processing",
+                    "fence": "fence-1",
+                    "task_id": "task-1",
+                    "deadline_ms": 1_780_000_360_123,
+                    "started_ms": NOW_MS,
+                },
+            ),
+            ("EXEC",),
+        ]
+
+    def test_a_claim_of_a_scan_stored_before_redis_last_started(self, transacted):
+        """Its photo may be a filed receipt's image, so the claim gives no
+        public ID to destroy."""
+        transacted({**QUEUED_HASH, **_hash(redis_run_id="0" * 40)})
+
+        claim = scan_store.claim(OWNER, SCAN_ID, task_id="task-1", fence="fence-1")
+
+        assert isinstance(claim, Claim)
+        assert (claim.photo_url, claim.photo_id) == (PHOTO_URL, None)
+
+    @pytest.mark.parametrize(
+        ("task_id", "claimed"),
+        [("task-1", Held(seconds_left=360)), ("task-2", None)],
+    )
+    def test_a_live_claim_is_left_alone(self, transacted, task_id, claimed):
+        """Held for its own task, and None for any other."""
+        transaction = transacted(CLAIMED_HASH)
+
+        assert scan_store.claim(OWNER, SCAN_ID, task_id=task_id, fence="f") == claimed
+        assert transaction.sent == [*READ_SCAN, ("INFO", "server"), ("UNWATCH",)]
+
+    def test_a_finished_scan_is_left_alone_and_names_its_photo(self, transacted):
+        transaction = transacted(
+            {**QUEUED_HASH, **_hash(status="failed", committed_fence="fence-1")}
+        )
+
+        finished = scan_store.claim(OWNER, SCAN_ID, task_id="task-2", fence="f")
+
+        assert finished == AlreadyFinished("failed", PHOTO_ID)
+        assert transaction.sent == [*READ_SCAN, ("INFO", "server"), ("UNWATCH",)]
+
+    @override_settings(CELERY_TASK_TIME_LIMIT=300)
+    def test_a_scan_claimed_meanwhile_is_decided_again(self, transacted):
+        """Another message claimed it between the read and the write, so
+        Redis applied nothing, and the second read finds that live claim."""
+        transaction = transacted(
+            QUEUED_HASH, CLAIMED_HASH, faults={"EXEC": [_changed()]}
+        )
+
+        claim = scan_store.claim(OWNER, SCAN_ID, task_id="task-2", fence="fence-2")
+
+        assert claim is None
+        assert transaction.sent[7:] == [
+            *READ_SCAN,
+            ("INFO", "server"),
+            ("UNWATCH",),
+        ]
+
+    @pytest.mark.parametrize(
+        ("fence", "released", "written"),
+        [
+            (
+                "fence-1",
+                True,
+                [
+                    ("MULTI",),
+                    ("HSET", STATE, {"status": "queued", "enqueued_ms": NOW_MS}),
+                    ("HDEL", STATE, "fence", "deadline_ms", "task_id"),
+                    ("EXEC",),
+                ],
+            ),
+            ("fence-2", False, [("UNWATCH",)]),
+        ],
+    )
+    def test_only_the_fence_that_holds_a_scan_releases_it(
+        self, transacted, fence, released, written
+    ):
+        transaction = transacted(CLAIMED_HASH)
+
+        assert scan_store.release(OWNER, SCAN_ID, fence=fence) is released
+        assert transaction.sent == [*READ_SCAN, *written]
+
+    def test_a_release_whose_reply_was_lost_is_not_decided_again(self, transacted):
+        """Redis may have applied it, and a second decision would read the
+        scan queued and answer False: the task would then drop its retry."""
+        error = redis.TimeoutError("Timeout reading from socket")
+        transaction = transacted(CLAIMED_HASH, faults={"EXEC": [Dropped(error)]})
+
+        with pytest.raises(redis.TimeoutError) as raised:
+            scan_store.release(OWNER, SCAN_ID, fence="fence-1")
+
+        assert raised.value is error
+        assert _reads(transaction) == 1
+
+    @override_settings(SCAN_RESULT_TTL=60)
+    @pytest.mark.parametrize(
+        ("receipt_json", "stored"),
+        [('{"a": 1}', {"result": '{"a": 1}'}), (None, {})],
+    )
+    def test_a_commit_keeps_the_outcome_for_the_result_ttl(
+        self, transacted, receipt_json, stored
+    ):
+        transaction = transacted(CLAIMED_HASH)
+
+        assert scan_store.commit(
+            OWNER,
+            SCAN_ID,
+            fence="fence-1",
+            status="ready",
+            receipt_json=receipt_json,
+        )
+        assert transaction.sent == [
+            *READ_SCAN,
+            ("MULTI",),
+            (
+                "HSET",
+                STATE,
+                {
+                    "status": "ready",
+                    "finished_ms": NOW_MS,
+                    "committed_fence": "fence-1",
+                    **stored,
+                },
+            ),
+            ("HDEL", STATE, "fence", "deadline_ms", "task_id"),
+            ("PEXPIRE", STATE, 60_000),
+            ("EXEC",),
+        ]
+
+    @pytest.mark.parametrize(
+        ("fence", "committed"),
+        [("fence-1", True), ("fence-2", False)],
+    )
+    def test_a_finished_scan_acknowledges_only_its_own_commit_again(
+        self, transacted, fence, committed
+    ):
+        """And writes nothing either way."""
+        transaction = transacted(
+            {**QUEUED_HASH, **_hash(status="ready", committed_fence="fence-1")}
+        )
+
+        assert (
+            scan_store.commit(
+                OWNER, SCAN_ID, fence=fence, status="ready", receipt_json="{}"
+            )
+            is committed
+        )
+        assert transaction.sent == [*READ_SCAN, ("UNWATCH",)]
 
 
 class TestPushCalls:
@@ -742,7 +840,7 @@ class TestRefusedWrites:
         scripted(error)
 
         with pytest.raises(WritesRefusedError) as raised:
-            scan_store.claim(OWNER, SCAN_ID, task_id="task-1", fence="fence-1")
+            scan_store.delete(OWNER, SCAN_ID)
 
         assert raised.value.__cause__ is error
         assert str(raised.value) == str(error)
@@ -763,9 +861,7 @@ class TestRefusedWrites:
         scripted(error)
 
         with pytest.raises(redis.ResponseError) as raised:
-            scan_store.commit(
-                OWNER, SCAN_ID, fence="fence-1", status="ready", receipt_json="{}"
-            )
+            scan_store.delete(OWNER, SCAN_ID)
 
         assert raised.value is error
         assert not isinstance(error, WritesRefusedError)
@@ -1959,6 +2055,69 @@ class TestTransactionsOnRedis:
 class TestScanTransactionsOnRedis:
     """What comes between a scan call's read and its write on the real Redis:
     another call on the same scan, or the scan's expiry."""
+
+    def test_a_scan_claimed_between_the_read_and_the_write_stays_claimed(
+        self, redis_db
+    ):
+        """Another message's claim changes the scan, so Redis applies none of
+        this one's, which reads the scan again and finds it taken: the claim
+        is counted once, and only the other message reads the scan."""
+        _accept_real()
+        meanwhile = []
+
+        def another_message_claims(_transaction):
+            meanwhile.append(_claim(task_id="task-2", fence="fence-2"))
+
+        with _on_read(
+            after=_once(another_message_claims), read="_served_scan"
+        ) as scans:
+            lost = _claim()
+
+        assert meanwhile == [
+            Claim(
+                fence="fence-2",
+                attempts=1,
+                photo_url=PHOTO_URL,
+                photo_id=PHOTO_ID,
+                captured_at=CAPTURED_AT,
+            )
+        ]
+        assert lost is None
+        assert [scan.fields["status"] for scan in scans] == [
+            "queued",
+            "queued",
+            "processing",
+        ]
+        state = redis_db.hgetall(STATE)
+        assert (state[b"fence"], state[b"task_id"], state[b"attempts"]) == (
+            b"fence-2",
+            b"task-2",
+            b"1",
+        )
+
+    def test_a_scan_deleted_between_the_read_and_the_write_stays_deleted(
+        self, redis_db
+    ):
+        """The delete is still a Lua script, and a script's write changes the
+        watched key as any client's does: the commit applies nothing, reads
+        the tombstone, and loses."""
+        _accept_real()
+        _claim()
+        meanwhile = []
+
+        def the_phone_deletes(_transaction):
+            meanwhile.append(scan_store.delete(OWNER, SCAN_ID))
+
+        with _on_read(after=_once(the_phone_deletes), read="_scan") as scans:
+            committed = scan_store.commit(
+                OWNER, SCAN_ID, fence="fence-1", status="ready", receipt_json="{}"
+            )
+
+        assert meanwhile == [Discarded("processing", PHOTO_ID)]
+        assert committed is False
+        assert [scan.fields["status"] for scan in scans] == ["processing", "deleted"]
+        assert redis_db.hgetall(STATE).keys() == {b"status", b"deleted_ms"}
+        assert redis_db.pttl(STATE) > 0
 
     def test_a_push_claimed_between_the_read_and_the_write_stays_claimed(
         self, finished_scan

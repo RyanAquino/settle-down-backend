@@ -216,7 +216,7 @@ def _finished(status: str | None) -> TypeIs[FinishedStatus]:
 def _required(fields: Mapping[str, str], name: str) -> str:
     """A field every accepted scan has.
 
-    A hash without it was written by nothing in this module, so it is a
+    No writer stores a scan without it, so a hash without it is a
     ``ValueError``: never a ``KeyError``, which the scan store's callers read
     as an unknown scan.
     """
@@ -228,6 +228,130 @@ def _required(fields: Mapping[str, str], name: str) -> str:
 def _seconds_until(deadline_ms: int, now_ms: int) -> int:
     """The whole seconds from ``now_ms`` until ``deadline_ms``, rounded up."""
     return math.ceil((deadline_ms - now_ms) / 1000)
+
+
+def _disposable_photo(scan: ServedScan) -> str | None:
+    """The scan's photo ID, only when the Redis process serving it stored it.
+
+    A scan an earlier process stored may have been rolled back by a restart
+    from a snapshot, and its photo may be a filed receipt's image. A photo ID
+    is named whenever it is stored, even empty, and a scan stored with no run
+    ID never matches, since ``run_id`` is a str.
+    """
+    fields = scan.fields
+    if "photo_id" in fields and fields.get("redis_run_id") == scan.run_id:
+        return fields["photo_id"]
+    return None
+
+
+def claim(
+    scan: ServedScan, *, task_id: str, fence: str, hold_ms: int
+) -> Decided[Claim | Held | AlreadyFinished | None]:
+    """Take a scan for reading under ``fence``, for ``hold_ms``.
+
+    A ``processing`` scan whose claim has not reached its deadline is
+    ``Held`` for the task that holds it (a copy of its own message) and None
+    for any other. A finished scan is ``AlreadyFinished``, naming the photo
+    of one without a receipt (``unreadable``, ``failed``) as
+    ``_disposable_photo`` does, and never a receipt's. An unknown scan, a
+    reservation, a tombstone and a status this module does not know are
+    None. A ``queued`` scan, and a ``processing`` one with no deadline or one
+    at or past it, are claimed: the claim counts in ``attempts``, and the
+    scan is ``processing`` under this fence and task until ``hold_ms`` from
+    now.
+    """
+    fields = scan.fields
+    status = fields.get("status")
+    deadline = fields.get("deadline_ms")
+    if status == "processing" and deadline is not None and scan.now_ms < int(deadline):
+        if fields.get("task_id") == task_id:
+            return Decided(
+                Held(seconds_left=_seconds_until(int(deadline), scan.now_ms))
+            )
+        return Decided(None)
+    if _finished(status):
+        photo_id = (
+            _disposable_photo(scan) if status in {"unreadable", "failed"} else None
+        )
+        return Decided(AlreadyFinished(status=status, photo_id=photo_id))
+    if status not in {"queued", "processing"}:
+        return Decided(None)
+    attempts = int(fields.get("attempts", "0")) + 1
+    return Decided(
+        Claim(
+            fence=fence,
+            attempts=attempts,
+            photo_url=_required(fields, "photo_url"),
+            photo_id=_disposable_photo(scan),
+            captured_at=_required(fields, "captured_at"),
+        ),
+        Writes(
+            put={
+                "attempts": attempts,
+                "status": "processing",
+                "fence": fence,
+                "task_id": task_id,
+                "deadline_ms": scan.now_ms + hold_ms,
+                "started_ms": scan.now_ms,
+            }
+        ),
+    )
+
+
+def release(scan: Scan, *, fence: str) -> Decided[bool]:
+    """Put a scan ``fence`` claimed back in the queue, as just enqueued.
+
+    False, writing nothing, when the scan is not ``processing`` under this
+    fence. A fence past its deadline that nobody took over still releases.
+    """
+    fields = scan.fields
+    if fields.get("status") != "processing" or fields.get("fence") != fence:
+        return Decided(False)
+    return Decided(
+        True,
+        Writes(
+            put={"status": "queued", "enqueued_ms": scan.now_ms},
+            remove=("fence", "deadline_ms", "task_id"),
+        ),
+    )
+
+
+def commit(
+    scan: Scan,
+    *,
+    fence: str,
+    status: FinishedStatus,
+    receipt_json: str | None,
+    ttl_ms: int,
+) -> Decided[bool]:
+    """Record a scan's outcome under ``fence``, kept ``ttl_ms`` from now.
+
+    True with nothing to write when this fence committed already, whatever
+    the scan's status (a commit tried again after its reply was lost), so it
+    is checked first. False, writing nothing, when the scan is not
+    ``processing`` under this fence: another claim took it, or it was
+    deleted. An empty ``receipt_json`` stores no receipt.
+    """
+    fields = scan.fields
+    if fields.get("committed_fence") == fence:
+        return Decided(True)
+    if fields.get("status") != "processing" or fields.get("fence") != fence:
+        return Decided(False)
+    put: dict[str, str | int] = {
+        "status": status,
+        "finished_ms": scan.now_ms,
+        "committed_fence": fence,
+    }
+    if receipt_json:
+        put["result"] = receipt_json
+    return Decided(
+        True,
+        Writes(
+            put=put,
+            remove=("fence", "deadline_ms", "task_id"),
+            expire_ms=ttl_ms,
+        ),
+    )
 
 
 def claim_push(
