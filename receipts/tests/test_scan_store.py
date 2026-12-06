@@ -166,10 +166,12 @@ def _reads(transaction):
     return sum(command[0] in {"GET", "HGETALL"} for command in transaction.sent)
 
 
-CLOCK = (1_780_000_000, 123_456)
-"""What the scripted Redis answers ``TIME`` with: seconds and microseconds."""
+CLOCK = (1_780_000_000, 123_999)
+"""What the scripted Redis answers ``TIME`` with: seconds and microseconds,
+which round up to the next millisecond."""
 NOW_MS = 1_780_000_000_123
-"""``CLOCK`` in milliseconds, as the scan store reads it."""
+"""``CLOCK`` in whole milliseconds, as the scan store reads it and the scripts
+it replaced did (``math.floor``), never rounded up."""
 RUN_ID = "4c3f0d0f0b6e4b3a9e5f3b2d1c0a99887766aabb"
 """The run ID of the Redis process the scripted Redis is."""
 
