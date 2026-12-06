@@ -185,6 +185,8 @@ class TestSubmitScan:
 
         assert raised.value.retry_after == RETRY_AFTER_UNAVAILABLE == 5
         assert raised.value.__cause__ is error
+        (record,) = caplog.records
+        assert record.exc_info[1] is error
         steps.destroy.assert_called_once_with("r")
         steps.publish.assert_not_called()
 
