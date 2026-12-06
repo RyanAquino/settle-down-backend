@@ -2242,6 +2242,26 @@ class TestTransactionsOnRedis:
         assert scan_store.push_token(OWNER) == "ExponentPushToken[a]"
 
 
+EXPIRY_LEAD_MS = 500
+"""How long a scan has left to live when the call that outlives it starts.
+The call's first read must still find the scan, and a slow machine can pause
+between two statements, so the lead is as long a pause as the stall tests
+allow for."""
+
+
+def _until_removed(server):
+    """Wait until Redis has removed the expired scan, the only key there.
+
+    ``DBSIZE`` counts a key until Redis removes it, and removes nothing
+    itself, so the scan is waited for without being read: Redis's own active
+    expiry removes it, as it does a key nobody reads.
+    """
+    deadline = time.monotonic() + 5
+    while server.dbsize():
+        assert time.monotonic() < deadline, "Redis kept the expired scan for 5 s"
+        time.sleep(0.01)
+
+
 @pytest.mark.redis
 class TestScanTransactionsOnRedis:
     """What comes between a scan call's read and its write on the real Redis:
@@ -2408,14 +2428,15 @@ class TestScanTransactionsOnRedis:
     def test_a_scan_that_expires_before_its_message_is_recorded_stays_gone(
         self, redis_db
     ):
-        """Its expiry changes the watched key, so Redis applies none of the
-        confirm, which would have made a hash of ``enqueued_ms`` alone, with
-        no expiry, for good. Read again, the scan is unknown."""
+        """Redis removes the scan once it has expired, which changes the
+        watched key, so Redis applies none of the confirm, which would have
+        made a hash of ``enqueued_ms`` alone, with no expiry, for good. Read
+        again, the scan is unknown."""
         _accept_real()
-        redis_db.pexpire(STATE, 100)
+        redis_db.pexpire(STATE, EXPIRY_LEAD_MS)
 
         def outlive_the_scan(_transaction):
-            time.sleep(0.25)
+            _until_removed(redis_db)
 
         with (
             _on_read(after=_once(outlive_the_scan), read="_scan") as scans,
@@ -2451,14 +2472,15 @@ class TestScanTransactionsOnRedis:
     def test_a_scan_that_expires_between_the_read_and_the_write_stays_gone(
         self, finished_scan
     ):
-        """Its expiry changes the watched key, so Redis applies none of the
-        write, which would have made a hash of the push's fields with no
-        expiry, for good. Read again, the scan is gone, and nothing is
-        written. Redis older than 6.0.15, and 6.2.0 to 6.2.4, applied it."""
-        finished_scan.pexpire(STATE, 100)
+        """Redis removes the scan once it has expired, which changes the
+        watched key, so Redis applies none of the write, which would have made
+        a hash of the push's fields with no expiry, for good. Read again, the
+        scan is gone, and nothing is written. Redis older than 6.0.15, and
+        6.2.0 to 6.2.4, applied it."""
+        finished_scan.pexpire(STATE, EXPIRY_LEAD_MS)
 
         def outlive_the_scan(_transaction):
-            time.sleep(0.25)
+            _until_removed(finished_scan)
 
         with _on_read(after=_once(outlive_the_scan), read="_scan") as scans:
             scan_store.commit_push(OWNER, SCAN_ID)
