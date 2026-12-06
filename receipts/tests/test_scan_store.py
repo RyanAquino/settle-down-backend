@@ -2182,7 +2182,9 @@ class TestTransactionsOnRedis:
         """As a single command does, and as the app's upload time limit counts.
         redis-py's own pipeline waited three timeouts here, connecting again
         after the first only to unwatch a connection that had failed. The
-        pause lasts three timeouts, so a second wait would show."""
+        pause lasts three timeouts, so a second wait would show: it adds a
+        whole timeout, so the call ends within two only if it waited once,
+        which leaves the test most of a timeout for a slow machine."""
         timeout = 0.5
         scan_store.set_push_token(OWNER, stored)
         paused_at = []
@@ -2200,7 +2202,7 @@ class TestTransactionsOnRedis:
                 scan_store.forget_push_token(OWNER, "ExponentPushToken[a]")
             waited = time.monotonic() - paused_at[0]
 
-        assert timeout <= waited < 1.5 * timeout
+        assert timeout <= waited < 2 * timeout
         assert len(tokens) == reads
         assert scan_store.push_token(OWNER) == stored
 
@@ -2208,7 +2210,8 @@ class TestTransactionsOnRedis:
         self, redis_db, pause_redis
     ):
         """``lookup`` reads in one ``MULTI``/``EXEC`` and watches nothing, so
-        nothing is sent after its reply times out."""
+        nothing is sent after its reply times out. A second wait would add a
+        whole timeout, as for a transaction."""
         timeout = 0.5
         _accept_real()
 
@@ -2220,7 +2223,7 @@ class TestTransactionsOnRedis:
                 _lookup_real()
             waited = time.monotonic() - paused_at
 
-        assert timeout <= waited < 1.5 * timeout
+        assert timeout <= waited < 2 * timeout
 
     def test_a_connection_redis_py_may_replace_is_refused(self, redis_db):
         """A health check with a retry, as a ``REDIS_URL`` query can ask for:
