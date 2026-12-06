@@ -2262,6 +2262,27 @@ def _until_removed(server):
         time.sleep(0.01)
 
 
+def _redis_ms(server):
+    """Redis's clock in milliseconds, the one a key's expiry follows."""
+    seconds, microseconds = server.time()
+    return seconds * 1000 + microseconds // 1000
+
+
+FILLER_KEYS = 20_000
+"""Keys besides the scan that expire, in an hour. Redis's active expiry looks
+at about twenty keys with an expiry ten times a second, so among these it
+reaches the scan in the few milliseconds the scan is expired before the
+``EXEC`` about once in ten thousand runs, where it reached it at once as the
+only one. Filling them takes about a tenth of a second."""
+
+
+def _fill(server):
+    with server.pipeline(transaction=False) as filling:
+        for number in range(FILLER_KEYS):
+            filling.set(f"filler:{number}", "", px=3_600_000)
+        filling.execute()
+
+
 @pytest.mark.redis
 class TestScanTransactionsOnRedis:
     """What comes between a scan call's read and its write on the real Redis:
@@ -2475,8 +2496,9 @@ class TestScanTransactionsOnRedis:
         """Redis removes the scan once it has expired, which changes the
         watched key, so Redis applies none of the write, which would have made
         a hash of the push's fields with no expiry, for good. Read again, the
-        scan is gone, and nothing is written. Redis older than 6.0.15, and
-        6.2.0 to 6.2.4, applied it."""
+        scan is gone, and nothing is written. Every release refuses a write
+        to a watched key it removed, so this pins no minimum Redis: the next
+        test does."""
         finished_scan.pexpire(STATE, EXPIRY_LEAD_MS)
 
         def outlive_the_scan(_transaction):
@@ -2487,6 +2509,35 @@ class TestScanTransactionsOnRedis:
 
         assert [scan.fields.get("status") for scan in scans] == ["ready", None]
         assert finished_scan.pttl(STATE) == -2
+
+    def test_a_scan_expired_but_still_in_memory_at_the_write_stays_gone(self, redis_db):
+        """The case that sets the minimum Redis. The claim reads the queued
+        scan, which then expires, on Redis's clock, while Redis still holds
+        it: nothing reads it, and Redis's active expiry does not reach it
+        among ``FILLER_KEYS`` others (``DBSIZE``, which removes nothing,
+        still counts it). A supported Redis refuses an ``EXEC`` whose watched
+        key has expired, so the claim reads again and finds nothing. 6.2.0
+        to 6.2.4 and 6.0.8 to 6.0.14 were measured to apply it: the claim's
+        write makes the scan again as a hash of the claim's fields, with no
+        photo and no expiry, and the claim answers a ``Claim``."""
+        _fill(redis_db)
+        _accept_real()
+        ends_ms = _redis_ms(redis_db) + EXPIRY_LEAD_MS
+        redis_db.pexpireat(STATE, ends_ms)
+        in_memory = []
+
+        def outlive_the_scan(_transaction):
+            while _redis_ms(redis_db) <= ends_ms:
+                time.sleep(0.005)
+            in_memory.append(redis_db.dbsize())
+
+        with _on_read(after=_once(outlive_the_scan), read="_served_scan") as scans:
+            claimed = _claim()
+
+        assert in_memory == [FILLER_KEYS + 1], "Redis removed the scan before EXEC"
+        assert claimed is None
+        assert [scan.fields.get("status") for scan in scans] == ["queued", None]
+        assert redis_db.pttl(STATE) == -2
 
 
 @pytest.mark.redis
