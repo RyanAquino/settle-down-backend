@@ -254,9 +254,9 @@ CI does not run these; check them locally with `uv run lint-imports` before chan
 
 - The apps never import `settledown`, and `receipts` and `settle_up` never import each other.
 - Inside each app, a module may only import the layers below it, and siblings separated by `|` may not import each other:
-  - `receipts`: `api` > `scan_jobs` > `tasks` > `services` > `ocr | image_hosting | schemas | scan_store | expo_push` > `allocation | llm7 | notifications` > `transcription`.
+  - `receipts`: `api` > `scan_jobs` > `tasks` > `services` > `ocr | image_hosting | schemas | scan_store | expo_push` > `allocation | llm7 | notifications | scan_decisions` > `transcription`.
   - `settle_up`: `api` > `services` > `schemas` > `splitting | firebase_auth` > `dto`.
-- `receipts.allocation`, `receipts.notifications` and `settle_up.splitting` must not import Django, ninja, `requests`, Celery, Redis, or any SDK, which is why `splitting` types its inputs structurally (`MemberCost` protocol) instead of importing `schemas.UserTransactionSchema`, and why `receipts/transcription.py` must stay Django-free.
+- `receipts.allocation`, `receipts.notifications`, `receipts.scan_decisions` and `settle_up.splitting` must not import Django, ninja, `requests`, Celery, Redis, or any SDK, which is why `splitting` types its inputs structurally (`MemberCost` protocol) instead of importing `schemas.UserTransactionSchema`, and why `receipts/transcription.py` must stay Django-free.
 
 A new module is unchecked until it is listed in its app's layers; a new pure module also belongs in the purity contract's `source_modules` and the strict mypy override.
 

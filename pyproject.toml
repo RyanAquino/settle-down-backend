@@ -144,6 +144,7 @@ enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
 module = [
     "receipts.allocation",
     "receipts.notifications",
+    "receipts.scan_decisions",
     "receipts.scan_store",
     "receipts.scan_jobs",
     "receipts.tasks",
@@ -205,7 +206,7 @@ layers = [
     "tasks",
     "services",
     "ocr | image_hosting | schemas | scan_store | expo_push",
-    "allocation | llm7 | notifications",
+    "allocation | llm7 | notifications | scan_decisions",
     "transcription",
 ]
 
@@ -222,11 +223,12 @@ layers = [
 ]
 
 [[tool.importlinter.contracts]]
-name = "Money math and push copy are pure: no web framework, HTTP, cache, queue or SDK imports"
+name = "Money math, push copy and scan decisions are pure: no web framework, HTTP, cache, queue or SDK imports"
 type = "forbidden"
 source_modules = [
     "receipts.allocation",
     "receipts.notifications",
+    "receipts.scan_decisions",
     "settle_up.splitting",
 ]
 forbidden_modules = [
