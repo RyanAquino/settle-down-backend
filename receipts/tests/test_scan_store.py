@@ -2496,9 +2496,9 @@ class TestScanTransactionsOnRedis:
         """Redis removes the scan once it has expired, which changes the
         watched key, so Redis applies none of the write, which would have made
         a hash of the push's fields with no expiry, for good. Read again, the
-        scan is gone, and nothing is written. Every release refuses a write
-        to a watched key it removed, so this pins no minimum Redis: the next
-        test does."""
+        scan is gone, and nothing is written. Every release the store
+        supports refuses a write to a watched key it removed, so this is not
+        what sets the minimum Redis: the next test pins that."""
         finished_scan.pexpire(STATE, EXPIRY_LEAD_MS)
 
         def outlive_the_scan(_transaction):
