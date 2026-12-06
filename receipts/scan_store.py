@@ -8,14 +8,21 @@ message is only a hint to look at a scan; what happens to it is decided here.
 The types the calls answer with live in ``receipts.scan_decisions``, which
 talks to nothing, and are re-exported here.
 
-Every change is atomic. A change to a scan is one Lua script, and a push
-token that is forgotten only while it is unchanged is one transaction
-(``_transact``): the key is watched and read, the call is decided in
-``receipts.scan_decisions``, and its writes are applied only if the key did
-not change since the read. Every timestamp comes from Redis's own clock
-(``TIME``), so the web service and the worker never compare clocks. A Redis
-that answers but takes no writes for now raises ``WritesRefusedError`` from
-any call with something to write, before the call has changed anything.
+Every change is atomic. Claiming, recording and giving back a scan's push,
+and forgetting a push token only while it is unchanged, are each one
+transaction (``_transact``): the key is watched and read, the call is decided
+in ``receipts.scan_decisions``, and its writes are applied only if the key did
+not change, or expire, since the read. Every other change to a scan is one Lua
+script. Every timestamp comes from Redis's own clock (``TIME``), so the web
+service and the worker never compare clocks. A Redis that answers but takes
+no writes for now raises ``WritesRefusedError`` from any call with something
+to write, before the call has changed anything.
+
+A key that expires between a transaction's read and its write must make Redis
+refuse the write, or the write would make the key again, with no expiry.
+Redis does so from 6.0.15 on the 6.0 line and from 6.2.5, which is why the
+scan store needs one of those or later: measured, 6.0.8 to 6.0.14 and 6.2.0
+to 6.2.4 applied the write to a new hash.
 
 A scan keeps the run ID of the Redis process that stored it. Redis restarts
 from its last snapshot, which can hold a scan that finished since as still
@@ -94,6 +101,7 @@ from receipts.scan_decisions import (
     FinishedStatus,
     Held,
     PushHeld,
+    Scan,
     ScanConflictError,
     ScanDeletedError,
     ScanRecord,
@@ -183,11 +191,6 @@ local function record(key)
   return redis.call('HMGET', key, 'status', 'captured_at', 'result')
 end
 
-local function finished(status)
-  return status == 'ready' or status == 'needs_review'
-    or status == 'unreadable' or status == 'failed'
-end
-
 local function stuck(key, at, requeue_after)
   local f = redis.call('HMGET', key, 'status', 'enqueued_ms', 'deadline_ms')
   if f[1] == 'queued' then
@@ -228,7 +231,6 @@ local function known(key, digest, at, requeue_after)
 end
 """
 """Shared by the scripts below. ``now()`` is Redis's clock in milliseconds,
-``finished`` whether a status is one a scan ends with,
 ``run_id()`` the running Redis process's ID, ``disposable_photo`` a scan's
 photo ID only when that process stored the scan, and ``known`` answers an
 upload under a known ID, or returns nil for a new one."""
@@ -328,42 +330,6 @@ with no ``photo_id`` for a scan an earlier Redis process stored,
 ``{0, 'held', ms_left}`` while this task holds the scan, and ``{0, status,
 photo_id}`` when the scan is not waiting to be read, with a ``photo_id`` only
 for an ``unreadable`` or ``failed`` scan the running Redis stored."""
-
-_CLAIM_PUSH = _LUA_HELPERS + """
-local key = KEYS[1]
-local fence, hold_ms = ARGV[1], tonumber(ARGV[2])
-local f = redis.call('HMGET', key, 'status', 'pushed_ms', 'push_fence',
-  'push_deadline_ms')
-if f[2] or not finished(f[1]) then
-  return false
-end
-local at = now()
-if f[3] ~= fence and f[4] and at < tonumber(f[4]) then
-  return {0, tonumber(f[4]) - at}
-end
-redis.call('HSET', key, 'push_fence', fence, 'push_deadline_ms', at + hold_ms)
-local r = record(key)
-return {1, r[1], r[2], r[3], redis.call('HGET', key, 'captured_label')}
-"""
-"""Returns ``{1, status, captured_at, result, captured_label}`` for a claim,
-also when ``fence`` already holds it, ``{0, ms_left}`` while another fence
-does, and nothing for a scan with no push to send: unknown, deleted, still
-going, or pushed already."""
-
-_COMMIT_PUSH = _LUA_HELPERS + """
-if finished(redis.call('HGET', KEYS[1], 'status')) then
-  redis.call('HSET', KEYS[1], 'pushed_ms', now())
-  redis.call('HDEL', KEYS[1], 'push_fence', 'push_deadline_ms')
-end
-"""
-"""Writes nothing to a scan that is gone or deleted: a tombstone stays as it
-is, and an expired scan is not brought back as a key with no expiry."""
-
-_RELEASE_PUSH = """
-if redis.call('HGET', KEYS[1], 'push_fence') == ARGV[1] then
-  redis.call('HDEL', KEYS[1], 'push_fence', 'push_deadline_ms')
-end
-"""
 
 _RELEASE = _LUA_HELPERS + """
 local f = redis.call('HMGET', KEYS[1], 'status', 'fence')
@@ -819,19 +785,11 @@ def claim_push(
     caller that lost the reply can ask again. A claim lasts as long as a scan's
     (see ``claim``), so it has ended by itself once its run cannot be sending.
     """
-    reply = _run(_CLAIM_PUSH, (_state_key(owner, scan_id),), (fence, _hold_ms()))
-    if reply is None:
-        return None
-    claimed, *rest = _reply(reply)
-    if claimed != 1:
-        return PushHeld(seconds_left=math.ceil(cast(int, rest[0]) / 1000))
-    status, captured_at, result, label = rest
-    record = _record(status, captured_at, result)
-    return FinishedScan(
-        status=cast(FinishedStatus, record.status),
-        captured_at=record.captured_at,
-        receipt_json=record.receipt_json,
-        captured_label=None if label is None else _text(label),
+    hold_ms = _hold_ms()
+    return _transact(
+        _state_key(owner, scan_id),
+        _scan,
+        lambda scan: scan_decisions.claim_push(scan, fence=fence, hold_ms=hold_ms),
     )
 
 
@@ -841,12 +799,30 @@ def commit_push(owner: str, scan_id: str) -> None:
     It needs no fence: a push that was sent stays sent, whoever holds the
     claim by now.
     """
-    _run(_COMMIT_PUSH, (_state_key(owner, scan_id),), ())
+    _transact(_state_key(owner, scan_id), _scan, scan_decisions.commit_push)
 
 
 def release_push(owner: str, scan_id: str, *, fence: str) -> None:
     """Give the push claimed under ``fence`` back, so a retry can claim it at once."""
-    _run(_RELEASE_PUSH, (_state_key(owner, scan_id),), (fence,))
+    _transact(
+        _state_key(owner, scan_id),
+        _scan,
+        lambda scan: scan_decisions.release_push(scan, fence=fence),
+    )
+
+
+def _scan(client: redis.Redis, key: str) -> Scan:
+    """The scan at ``key``, and Redis's clock in milliseconds after reading it.
+
+    Both are read on the watching connection, so the write the call decides on
+    them is applied only if the scan did not change, or expire, since.
+    """
+    fields = client.hgetall(key)
+    seconds, microseconds = client.time()
+    return Scan(
+        fields={_text(name): _text(value) for name, value in fields.items()},
+        now_ms=seconds * 1000 + microseconds // 1000,
+    )
 
 
 def _token(client: redis.Redis, key: str) -> str | None:

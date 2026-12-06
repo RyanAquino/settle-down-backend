@@ -96,19 +96,23 @@ class Dropped:
 class ScriptedTransaction:
     """The scan store's transaction on a scripted Redis, which records it.
 
-    ``GET`` answers ``values`` in turn, and the last one again for every later
-    read. ``faults`` maps a command to what it meets on each of its turns: an
-    error to raise, None to go through, or ``Dropped(error)``, which is raised
-    as redis-py raises it, a ``WatchError`` with the failure as its context.
-    ``sent`` lists every command, with its arguments, in the order the scan
-    store gave them; the ones between ``MULTI`` and ``EXEC`` are queued, and
-    redis-py sends them with the ``EXEC``.
+    ``GET`` and ``HGETALL`` answer ``values`` in turn, one per read, and the
+    last one again for every later read. ``TIME`` answers ``clock``, and
+    ``INFO`` a server whose run ID is ``run_id``. ``faults`` maps a command to
+    what it meets on each of its turns: an error to raise, None to go
+    through, or ``Dropped(error)``, which is raised as redis-py raises it, a
+    ``WatchError`` with the failure as its context. ``sent`` lists every
+    command, with its arguments, in the order the scan store gave them; the
+    ones between ``MULTI`` and ``EXEC`` are queued, and redis-py sends them
+    with the ``EXEC``.
     """
 
-    def __init__(self, values, faults, connection):
+    def __init__(self, values, faults, connection, clock, run_id):
         self.values = list(values)
         self.faults = {command: list(turns) for command, turns in faults.items()}
         self.connection = connection
+        self.clock = clock
+        self.run_id = run_id
         self.sent = []
 
     def __enter__(self):
@@ -134,9 +138,24 @@ class ScriptedTransaction:
     def watch(self, key):
         self._send("WATCH", key)
 
+    def _read(self):
+        return self.values.pop(0) if len(self.values) > 1 else self.values[0]
+
     def get(self, key):
         self._send("GET", key)
-        return self.values.pop(0) if len(self.values) > 1 else self.values[0]
+        return self._read()
+
+    def hgetall(self, key):
+        self._send("HGETALL", key)
+        return self._read()
+
+    def time(self):
+        self._send("TIME")
+        return self.clock
+
+    def info(self, section):
+        self._send("INFO", section)
+        return {"run_id": self.run_id, "redis_version": "8.10.3"}
 
     def unwatch(self):
         self._send("UNWATCH")
@@ -161,7 +180,15 @@ class ScriptedTransaction:
 
 
 def _reads(transaction):
-    return sum(command[0] == "GET" for command in transaction.sent)
+    return sum(command[0] in {"GET", "HGETALL"} for command in transaction.sent)
+
+
+CLOCK = (1_780_000_000, 123_456)
+"""What the scripted Redis answers ``TIME`` with: seconds and microseconds."""
+NOW_MS = 1_780_000_000_123
+"""``CLOCK`` in milliseconds, as the scan store reads it."""
+RUN_ID = "4c3f0d0f0b6e4b3a9e5f3b2d1c0a99887766aabb"
+"""The run ID of the Redis process the scripted Redis is."""
 
 
 @pytest.fixture
@@ -170,7 +197,8 @@ def transacted():
     ``transacted(*values, faults=..., connection=...)``.
 
     ``connection`` is the one that watches, by default as the project's cache
-    builds it: no health check, no retries.
+    builds it: no health check, no retries. The scripted Redis's clock reads
+    ``CLOCK``, and its run ID is ``RUN_ID``.
     """
     with (
         patch("receipts.scan_store.get_redis_connection"),
@@ -179,7 +207,7 @@ def transacted():
 
         def script(*values, faults=None, connection=None):
             transaction = ScriptedTransaction(
-                values, faults or {}, connection or Connection()
+                values, faults or {}, connection or Connection(), CLOCK, RUN_ID
             )
             opened.return_value = transaction
             return transaction
@@ -484,52 +512,132 @@ class TestWorkerReplies:
         assert source is scan_store._DELETE
         assert (keys, args) == ([STATE], [60_000])
 
+
+def _hash(**fields):
+    """A scan's hash as redis-py reads it, every name and value in bytes."""
+    return {name.encode(): str(value).encode() for name, value in fields.items()}
+
+
+FINISHED_HASH = _hash(
+    status="ready",
+    captured_at=CAPTURED_AT,
+    result="{}",
+    captured_label="7:05 PM",
+    photo_url=PHOTO_URL,
+    photo_id=PHOTO_ID,
+)
+"""A scan that ended ``ready``, whose push nobody has claimed."""
+READ_SCAN = [("WATCH", STATE), ("HGETALL", STATE), ("TIME",)]
+"""What a transaction on a scan sends before it decides."""
+
+
+class TestPushCalls:
+    """Claiming, recording and giving back a push, as transactions on a
+    scripted Redis: what each reads, writes and answers. What each decides,
+    state by state, is in ``test_scan_decisions.py``."""
+
     @override_settings(CELERY_TASK_TIME_LIMIT=300)
-    @pytest.mark.parametrize(
-        ("reply", "claimed"),
-        [
-            (
-                [1, b"ready", CAPTURED_AT.encode(), b"{}", b"7:05 PM"],
-                FinishedScan("ready", CAPTURED_AT, "{}", "7:05 PM"),
-            ),
-            (
-                [1, b"failed", CAPTURED_AT.encode(), None, None],
-                FinishedScan("failed", CAPTURED_AT, None),
-            ),
-            ([0, 359_001], PushHeld(seconds_left=360)),
-            ([0, 1], PushHeld(seconds_left=1)),
-            (None, None),
-        ],
-    )
-    def test_claim_push(self, scripted, reply, claimed):
-        """The push is held as long as a scan: the hard time limit plus a
-        minute. A scan with no label was uploaded without the phone's time. No
-        reply means there is no push to send: the scan is unknown, deleted or
-        still going, or its push was sent."""
-        client = scripted(reply)
+    def test_a_push_is_claimed_for_the_hard_time_limit_plus_a_minute(self, transacted):
+        transaction = transacted(FINISHED_HASH)
 
-        assert scan_store.claim_push(OWNER, SCAN_ID, fence="fence-1") == claimed
-        ((source, keys, args),) = client.calls
-        assert source is scan_store._CLAIM_PUSH
-        assert (keys, args) == ([STATE], ["fence-1", 360_000])
+        claimed = scan_store.claim_push(OWNER, SCAN_ID, fence="push-1")
 
-    def test_commit_push(self, scripted):
-        client = scripted(None)
+        assert claimed == FinishedScan("ready", CAPTURED_AT, "{}", "7:05 PM")
+        assert transaction.sent == [
+            *READ_SCAN,
+            ("MULTI",),
+            (
+                "HSET",
+                STATE,
+                {"push_fence": "push-1", "push_deadline_ms": 1_780_000_360_123},
+            ),
+            ("EXEC",),
+        ]
+
+    def test_a_push_another_run_holds_is_left_alone(self, transacted):
+        """359 001 ms are left of its claim: 360 whole seconds."""
+        transaction = transacted(
+            {
+                **FINISHED_HASH,
+                **_hash(push_fence="push-2", push_deadline_ms=1_780_000_359_124),
+            }
+        )
+
+        held = scan_store.claim_push(OWNER, SCAN_ID, fence="push-1")
+
+        assert held == PushHeld(seconds_left=360)
+        assert transaction.sent == [*READ_SCAN, ("UNWATCH",)]
+
+    def test_a_scan_with_no_push_to_send_is_left_alone(self, transacted):
+        transaction = transacted({})
+
+        assert scan_store.claim_push(OWNER, SCAN_ID, fence="push-1") is None
+        assert transaction.sent == [*READ_SCAN, ("UNWATCH",)]
+
+    @override_settings(CELERY_TASK_TIME_LIMIT=300)
+    def test_a_push_claimed_meanwhile_is_decided_again(self, transacted):
+        """Another run claimed it between the read and the write, so Redis
+        applied nothing, and the second read finds that run's claim."""
+        transaction = transacted(
+            FINISHED_HASH,
+            {
+                **FINISHED_HASH,
+                **_hash(push_fence="push-2", push_deadline_ms=1_780_000_360_000),
+            },
+            faults={"EXEC": [_changed()]},
+        )
+
+        held = scan_store.claim_push(OWNER, SCAN_ID, fence="push-1")
+
+        assert held == PushHeld(seconds_left=360)
+        assert transaction.sent[6:] == [*READ_SCAN, ("UNWATCH",)]
+
+    def test_a_push_that_was_sent_is_recorded_and_its_claim_ended(self, transacted):
+        transaction = transacted(
+            {**FINISHED_HASH, **_hash(push_fence="push-1", push_deadline_ms=1)}
+        )
 
         scan_store.commit_push(OWNER, SCAN_ID)
 
-        ((source, keys, args),) = client.calls
-        assert source is scan_store._COMMIT_PUSH
-        assert (keys, args) == ([STATE], [])
+        assert transaction.sent == [
+            *READ_SCAN,
+            ("MULTI",),
+            ("HSET", STATE, {"pushed_ms": NOW_MS}),
+            ("HDEL", STATE, "push_fence", "push_deadline_ms"),
+            ("EXEC",),
+        ]
 
-    def test_release_push(self, scripted):
-        client = scripted(None)
+    def test_a_tombstone_records_no_push(self, transacted):
+        transaction = transacted(_hash(status="deleted", deleted_ms=1))
 
-        scan_store.release_push(OWNER, SCAN_ID, fence="fence-1")
+        scan_store.commit_push(OWNER, SCAN_ID)
 
-        ((source, keys, args),) = client.calls
-        assert source is scan_store._RELEASE_PUSH
-        assert (keys, args) == ([STATE], ["fence-1"])
+        assert transaction.sent == [*READ_SCAN, ("UNWATCH",)]
+
+    @pytest.mark.parametrize(
+        ("fence", "written"),
+        [
+            (
+                "push-1",
+                [
+                    ("MULTI",),
+                    ("HDEL", STATE, "push_fence", "push_deadline_ms"),
+                    ("EXEC",),
+                ],
+            ),
+            ("push-2", [("UNWATCH",)]),
+        ],
+    )
+    def test_only_the_fence_that_holds_a_push_gives_it_back(
+        self, transacted, fence, written
+    ):
+        transaction = transacted(
+            {**FINISHED_HASH, **_hash(push_fence="push-1", push_deadline_ms=1)}
+        )
+
+        scan_store.release_push(OWNER, SCAN_ID, fence=fence)
+
+        assert transaction.sent == [*READ_SCAN, *written]
 
 
 MISCONF = (
@@ -697,7 +805,7 @@ class TestRefusedWrites:
         scripted(error)
 
         with pytest.raises(type(error)) as raised:
-            scan_store.claim_push(OWNER, SCAN_ID, fence="fence-1")
+            scan_store.delete(OWNER, SCAN_ID)
 
         assert raised.value is error
 
@@ -1643,27 +1751,41 @@ class TestDeleteAndTokensOnRedis:
 
 
 @contextmanager
-def _on_read(before=None, after=None):
-    """Act around every read of the push token in a transaction.
+def _on_read(before=None, after=None, read="_token"):
+    """Act around every read a transaction makes with ``read``, a reader of
+    ``scan_store``: the push token's by default.
 
     ``before`` and ``after`` get the transaction, whose commands go out on its
-    own watching connection, and run around the real read. Yields the tokens
-    read, one per try.
+    own watching connection, and run around the real read. Yields what was
+    read, one per try, including the reads of any call ``after`` makes.
     """
-    read = scan_store._token
-    tokens = []
+    reader = getattr(scan_store, read)
+    values = []
 
     def reading(client, key):
         if before is not None:
             before(client)
-        token = read(client, key)
-        tokens.append(token)
+        value = reader(client, key)
+        values.append(value)
         if after is not None:
             after(client)
-        return token
+        return value
 
-    with patch.object(scan_store, "_token", reading):
-        yield tokens
+    with patch.object(scan_store, read, reading):
+        yield values
+
+
+def _once(act):
+    """``act`` around the first read only, also when ``act`` reads itself."""
+    acted = False
+
+    def acting(transaction):
+        nonlocal acted
+        if not acted:
+            acted = True
+            act(transaction)
+
+    return acting
 
 
 def _transactions_run(server):
@@ -1831,6 +1953,52 @@ class TestTransactionsOnRedis:
 
         assert tokens == []
         assert scan_store.push_token(OWNER) == "ExponentPushToken[a]"
+
+
+@pytest.mark.redis
+class TestScanTransactionsOnRedis:
+    """What comes between a scan call's read and its write on the real Redis:
+    another call on the same scan, or the scan's expiry."""
+
+    def test_a_push_claimed_between_the_read_and_the_write_stays_claimed(
+        self, finished_scan
+    ):
+        """The other run's claim changes the scan, so Redis applies none of
+        this one's, which reads the scan again and finds the push held."""
+        meanwhile = []
+
+        def another_run_claims(_transaction):
+            meanwhile.append(_claim_push(fence="push-2"))
+
+        with _on_read(after=_once(another_run_claims), read="_scan") as scans:
+            held = _claim_push(fence="push-1")
+
+        assert meanwhile == [FINISHED]
+        assert isinstance(held, PushHeld)
+        assert [scan.fields.get("push_fence") for scan in scans] == [
+            None,
+            None,
+            "push-2",
+        ]
+        assert finished_scan.hget(STATE, "push_fence") == b"push-2"
+
+    def test_a_scan_that_expires_between_the_read_and_the_write_stays_gone(
+        self, finished_scan
+    ):
+        """Its expiry changes the watched key, so Redis applies none of the
+        write, which would have made a hash of the push's fields with no
+        expiry, for good. Read again, the scan is gone, and nothing is
+        written. Redis older than 6.0.15, and 6.2.0 to 6.2.4, applied it."""
+        finished_scan.pexpire(STATE, 100)
+
+        def outlive_the_scan(_transaction):
+            time.sleep(0.25)
+
+        with _on_read(after=_once(outlive_the_scan), read="_scan") as scans:
+            scan_store.commit_push(OWNER, SCAN_ID)
+
+        assert [scan.fields.get("status") for scan in scans] == ["ready", None]
+        assert finished_scan.pttl(STATE) == -2
 
 
 @pytest.mark.redis

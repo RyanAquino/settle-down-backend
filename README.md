@@ -170,7 +170,7 @@ A crash loses what changed since the last snapshot, and a restart without a volu
 
 - **Python 3.14**, pinned in `.python-version`; `uv sync` downloads it if it is missing
 - **[uv](https://docs.astral.sh/uv/)** package manager
-- **Redis** (the cache backend is required for token and metadata caching); background scans need Redis 6.0 or later, with its default configuration
+- **Redis** (the cache backend is required for token and metadata caching); background scans need Redis 6.2.5 or later (6.0.15 or later on the 6.0 line), with its default configuration (see [Deployment](#deployment))
 - Credentials for the external services used by the app: an LLM API key, Cloudinary credentials, and Settle Up / Firebase credentials (see [Environment variables](#environment-variables))
 
 ## Getting Started
@@ -830,7 +830,8 @@ Production runs on Railway, from the one image this repository builds:
   Celery answers `SIGTERM` with a warm shutdown: it takes no more messages, waits for the scans being read, each of which ends within the hard time limit (300 s), and puts back the retries it holds for later.
   A worker killed before that leaves those scans `processing` and their messages unacknowledged, so each deploy leaves the scans it interrupts unread for 15 to 17 minutes, unless the app asks first (see [Flow 3](#flow-3---background-receipt-scans)).
   Docker Compose gives the worker the same time with `stop_grace_period`; raise both with the hard time limit.
-- **Redis:** 6.0 or later, with its default configuration.
+- **Redis:** 6.2.5 or later (6.0.15 or later on the 6.0 line), with its default configuration.
+  The scan store writes a scan only if it did not change or expire since it was read, and older releases apply a write to a scan that expired in between, which leaves a scan that never expires.
   The broker uses database 2 of the same Redis unless `CELERY_BROKER_URL` says otherwise.
   Redis keeps each scan's state and its photo's Cloudinary URL and public ID, never the photo, so its memory stays small.
   A volume is recommended, so a restart keeps the scans in flight and the push tokens; nothing breaks without one, and a lost scan is uploaded again by the app (see [Flow 3](#flow-3---background-receipt-scans)).

@@ -53,7 +53,7 @@ UPDATE_OPENAPI_SNAPSHOT=1 uv run pytest settledown/tests/test_openapi_schema.py 
 
 `uv run python manage.py migrate` is **optional**: there are no app models or migrations, only Django's built-ins.
 The running app **does** require Redis (`django_redis` cache backend) and the env vars documented in `README.md`; the tests do not, except the ones marked `redis`.
-Background scans also need the worker, Redis 6.0 or later (`docker compose up redis` runs one) and working Cloudinary credentials.
+Background scans also need the worker, Redis 6.2.5 or later (6.0.15 or later on the 6.0 line, for the reason under Background scans; `docker compose up redis` runs one) and working Cloudinary credentials.
 For the `redis` tests, start a throwaway one, which must be a server of their own (see Testing): `docker run -d --rm --name settledown-test-redis -p 127.0.0.1:6380:6379 redis:8`.
 
 ## Architecture
@@ -93,7 +93,8 @@ The phone uploads a photo under a scan ID it generates (`PUT /scans/{scan_id}`),
 The contract the app is built against is `openapi.json` plus the README's API reference (status codes, `Retry-After`, the push payload and copy, and what the app relies on).
 
 - **The Redis state is the source of truth; a Celery message is only a hint.**
-  Every state change is one Lua script in `scan_store.py`, with Redis's own `TIME`, on a key that names the owner (`scan:{owner}:{scan_id}`), so another owner's scan is never found.
+  Every state change is atomic, with Redis's own `TIME`, on a key that names the owner (`scan:{owner}:{scan_id}`), so another owner's scan is never found.
+  A scan's push and a push token change in a transaction that writes only if the key did not change or expire since its read (`scan_store._transact`), deciding in the pure `scan_decisions.py`; every other change is one Lua script in `scan_store.py`.
 - **The photo lives on Cloudinary; Redis keeps only its reference** (`photo_url`, `photo_id` in the scan hash).
   There is no pending-bytes cap: a scan is a few small fields.
 - **Recognise, then host, then accept, then publish, then confirm**, in `scan_jobs.submit_scan`: `recognise` answers a known ID (a replay, a 409, a 410) before anything is hosted, and reserves a new one (a status-less hash with `reserved_ms`, for `scan_store.RESERVATION_SECONDS`, which every script reads as unknown); only a new ID's photo is hosted, with `image_hosting.cloudinary_upload_file` (no catbox fallback: catbox uploads are public and cannot be destroyed); `accept` stores the `queued` scan with the reference, the publish queues `process_scan`, and `confirm` records the enqueue (`enqueued_ms`).
@@ -124,7 +125,8 @@ The contract the app is built against is `openapi.json` plus the README's API re
   - `GET` and `DELETE /scans/{scan_id}` answer 503 only when Redis cannot serve the scan store, never for a photo host problem: `scan_jobs.scan_status` and `discard_scan` raise `ScanUnavailableError` for a `redis.RedisError` alone, and neither calls Cloudinary (`destroy_later` only queues, and logs a publish that fails).
     A 503 or 429 to one of them pauses every scan request of the app, uploads included, where one to `PUT` holds back its uploads alone, so a photo host outage must stay a `PUT` answer.
   - `captured_at` is the receipt's time, not the upload's: a retake, and a new scan ID for the same photo, carry the time of the receipt's first photo, so the push, the app's inbox and the date of a receipt that prints none agree.
-- **The minimum Redis is 6.0**, set by the client: redis-py 8 speaks RESP3 by default, which needs `HELLO` (6.0); the scripts use nothing newer, and they declare no shebang flags (a 7.0 feature).
+- **The minimum Redis is 6.2.5, or 6.0.15 on the 6.0 line**, set by the transactions: a scan whose time to live ends between a transaction's read and its `EXEC` must make Redis refuse the `EXEC`, and older releases apply it (measured: 6.0.8 to 6.0.14 and 6.2.0 to 6.2.4), which makes the scan's key again as a hash with no expiry, written on a stale read.
+  redis-py 8 speaks RESP3 by default, which needs `HELLO` (6.0); the scripts use nothing newer, and they declare no shebang flags (a 7.0 feature).
   A command or script feature newer than that raises the minimum in the README and here.
 - **Fencing.** `claim` moves `queued` to `processing` with a fresh fence and a deadline (hard limit + 60 s); `commit` and `release` only apply while the fence matches, and `delete` replaces the hash with a tombstone, so a worker still reading a deleted scan loses.
   A claim also takes back a scan past its deadline.
@@ -156,7 +158,7 @@ The contract the app is built against is `openapi.json` plus the README's API re
   A message that finds the push held gets `scan_store.PushHeld`, sends nothing and retries at the deadline (one of its three retries), so a copy of the message never sends while the first delivery may.
   A claim ends in three ways only: it is given back (`release_push`, fenced, after a temporary Expo failure, so the retry claims at once), the push is recorded (`commit_push` sets `pushed_ms` once Expo answered for good, after which no message is handed it), or its deadline passes.
   **Never let a task ID or a retry count take a live push claim**: a copy the visibility timeout puts back has the task ID of the delivery it copies, and a copy of a retry has its retry count too, so nothing a message carries tells its own retry from a copy that runs while the first delivery sends.
-  A claim nobody ended therefore delays the push to its deadline, where it used to lose it: a worker child that died while sending (its message is requeued at once and finds the push held), a claim whose reply was lost on every try of the run (`tasks._insist` asks again under the same fence, which `_CLAIM_PUSH` answers again), or a claim that could not be given back.
+  A claim nobody ended therefore delays the push to its deadline, where it used to lose it: a worker child that died while sending (its message is requeued at once and finds the push held), a claim whose reply was lost on every try of the run (`tasks._insist` asks again under the same fence, which `claim_push` answers again), or a claim that could not be given back.
   A whole worker that is killed while sending puts nothing back (see Celery below), so its notify message comes back only after the visibility timeout, long after the claim ended, and that push is 15 to 17 minutes late.
   Only a message with no retry left that finds the push held gives up, with an error log.
   Such a push can arrive twice (the worker that died had sent it), which the app handles; a missing push is silent, so when in doubt the code sends.
@@ -313,6 +315,7 @@ The mocked members endpoint returns exactly **Member 1 and Member 2** (`GROUP_ME
   That is all the guard can see, so the server is shared with nothing else, and with no second test run at the same time.
   Coverage reaches 100% without them: `scan_store.py`'s Python side has mocked tests too, and its transactions run on a scripted Redis that records what they send (the `transacted` fixture).
   `TestTransactionsOnRedis` puts something between a transaction's read and its write on the real Redis: another client's write, a `CLIENT KILL` of the watching connection, writes that never stop, a stall, and a connection redis-py could replace.
+  `TestScanTransactionsOnRedis` does it with the scan calls themselves (another call on the same scan, or the scan's expiry, through `_on_read` and `_once`), and `test_scan_decisions.py` holds what each call decides, state by state, with no Redis.
 - `receipts/tests/conftest.py` also fails any receipts test that would publish a real Celery message (the broker is the developer's own Redis); a test that queues a task patches `receipts.scan_jobs._publish`, `destroy_later` (in `scan_jobs` and in `tasks`, which each hold their own reference) or the task's `delay`.
   It also fails any receipts test that reaches the real Cloudinary API (`cloudinary.uploader._http.request`): the settings read `.env`, so real credentials are loaded in tests.
 - `test_tasks.py` runs the tasks through `.run` with a pushed request and `retry` patched, and the `worker_loop` fixture gives each test its own loop, closed afterwards (an unclosed loop is a `ResourceWarning`, which fails the suite).

@@ -13,9 +13,10 @@ what was read (a ``Scan``, or a push token) and the call's arguments to a
 Nothing a decision does can reach Redis while the key is watched.
 """
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Literal, get_args
+from typing import Literal, TypeIs, get_args
 
 ScanStatus = Literal[
     "queued", "processing", "ready", "needs_review", "unreadable", "failed"
@@ -205,3 +206,90 @@ def forget_token(stored: str | None, token: str) -> Decided[None]:
     registered since is another one, and is kept.
     """
     return Decided(None, Writes(drop=True) if stored == token else None)
+
+
+def _finished(status: str | None) -> TypeIs[FinishedStatus]:
+    """Whether ``status`` is one a scan ends with."""
+    return status in FINISHED_STATUSES
+
+
+def _required(fields: Mapping[str, str], name: str) -> str:
+    """A field every accepted scan has.
+
+    A hash without it was written by nothing in this module, so it is a
+    ``ValueError``: never a ``KeyError``, which the scan store's callers read
+    as an unknown scan.
+    """
+    if name not in fields:
+        raise ValueError(f"The scan has no {name}")
+    return fields[name]
+
+
+def _seconds_until(deadline_ms: int, now_ms: int) -> int:
+    """The whole seconds from ``now_ms`` until ``deadline_ms``, rounded up."""
+    return math.ceil((deadline_ms - now_ms) / 1000)
+
+
+def claim_push(
+    scan: Scan, *, fence: str, hold_ms: int
+) -> Decided[FinishedScan | PushHeld | None]:
+    """Hand a finished scan's push to the run with ``fence`` for ``hold_ms``.
+
+    None when there is no push to send: the scan is unknown, a reservation,
+    deleted or still going, or its push was recorded (``pushed_ms``, present
+    even when empty). ``PushHeld`` while another fence's claim has not reached
+    its deadline. Otherwise the claim is this fence's, new, taken back from a
+    claim past its deadline, or renewed: the same fence claiming again (its
+    reply was lost) is handed the scan again, and its deadline starts again.
+    """
+    fields = scan.fields
+    status = fields.get("status")
+    if "pushed_ms" in fields or not _finished(status):
+        return Decided(None)
+    deadline = fields.get("push_deadline_ms")
+    if (
+        fields.get("push_fence") != fence
+        and deadline is not None
+        and scan.now_ms < int(deadline)
+    ):
+        return Decided(
+            PushHeld(seconds_left=_seconds_until(int(deadline), scan.now_ms))
+        )
+    return Decided(
+        FinishedScan(
+            status=status,
+            captured_at=_required(fields, "captured_at"),
+            receipt_json=fields.get("result"),
+            captured_label=fields.get("captured_label"),
+        ),
+        Writes(put={"push_fence": fence, "push_deadline_ms": scan.now_ms + hold_ms}),
+    )
+
+
+def commit_push(scan: Scan) -> Decided[None]:
+    """Record that a finished scan's push was sent, and end its claim.
+
+    Whoever holds the claim, and again if it was recorded before. Nothing is
+    written to a scan that is not finished: a tombstone stays as it is, and a
+    scan that expired is not brought back as a key with no expiry.
+    """
+    if not _finished(scan.fields.get("status")):
+        return Decided(None)
+    return Decided(
+        None,
+        Writes(
+            put={"pushed_ms": scan.now_ms},
+            remove=("push_fence", "push_deadline_ms"),
+        ),
+    )
+
+
+def release_push(scan: Scan, *, fence: str) -> Decided[None]:
+    """End the push claim only while ``fence`` holds it, whatever its deadline.
+
+    It only removes fields, so it never makes a key: a scan that is gone, and
+    a tombstone, have no ``push_fence``.
+    """
+    if scan.fields.get("push_fence") != fence:
+        return Decided(None)
+    return Decided(None, Writes(remove=("push_fence", "push_deadline_ms")))
