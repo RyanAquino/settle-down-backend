@@ -88,8 +88,9 @@ def submit_scan(
     Raises ``ScanDeletedError`` for a deleted scan, ``ScanConflictError`` for a
     different photo under a known ID, ``PhotoRefusedError`` for a photo the
     host refuses, and ``ScanUnavailableError`` when the photo host, Redis or
-    the broker cannot be reached, or the scan expired before its message was
-    recorded (a ``KeyError`` from ``confirm``).
+    the broker cannot be reached, other requests kept changing the scan
+    (``ContendedError``), or the scan expired before its message was recorded
+    (a ``KeyError`` from ``confirm``).
     """
     digest = hashlib.sha256(photo).hexdigest()
     try:
@@ -151,7 +152,9 @@ def _accept_new(
 
     Another request may have taken the ID since it was found new: a concurrent
     upload, or a delete. The answer is then the one that request left, and the
-    photo just hosted is destroyed, since no scan refers to it.
+    photo just hosted is destroyed, since no scan refers to it. So is the
+    photo of an accept that other requests kept from writing
+    (``ContendedError``, which stores nothing), and the phone sends it again.
     """
     try:
         accepted = scan_store.accept(
@@ -163,7 +166,11 @@ def _accept_new(
             captured_at=captured_at,
             captured_label=captured_label,
         )
-    except scan_store.ScanConflictError, scan_store.ScanDeletedError:
+    except (
+        scan_store.ScanConflictError,
+        scan_store.ScanDeletedError,
+        scan_store.ContendedError,
+    ):
         destroy_later(hosted.public_id)
         raise
     if not accepted.created:

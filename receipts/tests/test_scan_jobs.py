@@ -168,6 +168,26 @@ class TestSubmitScan:
         steps.destroy.assert_called_once_with("r")
         steps.publish.assert_not_called()
 
+    def test_an_id_others_kept_changing_destroys_the_photo_and_asks_to_try_again(
+        self, steps, caplog
+    ):
+        """Other requests changed the scan between the accept's read and its
+        write on every try, so the accept wrote nothing and no scan refers to
+        the photo just hosted. The phone sends the same photo again."""
+        error = ContendedError("Another client changed the key")
+        steps.accept.side_effect = error
+
+        with (
+            caplog.at_level(logging.ERROR, logger="receipts.scan_jobs"),
+            pytest.raises(ScanUnavailableError) as raised,
+        ):
+            _submit()
+
+        assert raised.value.retry_after == RETRY_AFTER_UNAVAILABLE == 5
+        assert raised.value.__cause__ is error
+        steps.destroy.assert_called_once_with("r")
+        steps.publish.assert_not_called()
+
     def test_a_new_scan_keeps_its_photo(self, steps):
         steps.accept.return_value = NEW
         steps.confirm.return_value = QUEUED
@@ -241,7 +261,6 @@ class TestSubmitScan:
             ("recognise", redis.ConnectionError("refused")),
             ("accept", redis.ConnectionError("refused")),
             ("accept", redis.ResponseError("OOM command not allowed")),
-            ("accept", ContendedError("Another client changed the key")),
             ("publish", OperationalError("broker down")),
             ("confirm", redis.TimeoutError("slow")),
             ("confirm", ContendedError("Another client changed the key")),

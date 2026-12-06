@@ -463,7 +463,7 @@ Upload a receipt photo to be scanned in the background (`multipart/form-data`).
 - `410`: the scan was deleted.
 - `413`: the photo is larger than `RECEIPT_IMAGE_MAX_BYTES`, and refused before it is hosted or stored, or Cloudinary refused it (a `400`: over the plan's size limit, or not an image it can read), and nothing was stored.
   No upload of this photo can succeed: take another one.
-- `503`: try again after `Retry-After`: Cloudinary did not take the photo for a reason that may pass (it could not be reached, a `5xx`, a rate limit, or the credentials; `Retry-After: 30`, since every retry sends the whole photo again), or Redis or the broker cannot be reached (`Retry-After: 5`).
+- `503`: try again after `Retry-After`: Cloudinary did not take the photo for a reason that may pass (it could not be reached, a `5xx`, a rate limit, or the credentials; `Retry-After: 30`, since every retry sends the whole photo again), or Redis or the broker cannot be reached, or other requests kept changing the scan meanwhile (`Retry-After: 5`).
   Retry with the same photo and scan ID.
 
 A replay, a conflict and a deleted scan are answered from Redis before anything is hosted.
@@ -490,7 +490,7 @@ curl -X PUT "http://localhost:8000/api/v1/receipts/scans/0f8fad5b-d9cb-469f-a165
 
 #### `GET /api/v1/receipts/scans/{scan_id}`
 
-The scan's state: `200` with `ScanOut`, `404` when it is unknown, expired or lost in a Redis crash (upload the photo again under a new scan ID), `410` when it was deleted, and `503` with `Retry-After` when Redis cannot be reached.
+The scan's state: `200` with `ScanOut`, `404` when it is unknown, expired or lost in a Redis crash (upload the photo again under a new scan ID), `410` when it was deleted, and `503` with `Retry-After` when Redis cannot be reached or other requests kept changing the scan meanwhile.
 A scan that is stuck (`queued` for `SCAN_REQUEUE_AFTER`, or `processing` past its deadline) is queued again first, so it may come back `queued`.
 
 ```json
