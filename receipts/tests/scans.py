@@ -31,6 +31,9 @@ def scan_payload(vector: dict[str, Any], **changes: Any) -> dict[str, Any]:
         "en_shop_name": "Test Pharmacy",
         "receipt_date": "2026-11-23T15:16:00",
         "decimal_places": vector["decimal_places"],
+        "currency": vector.get(
+            "currency", "JPY" if vector["decimal_places"] == 0 else "USD"
+        ),
         "items": [
             {
                 "item_order": order,

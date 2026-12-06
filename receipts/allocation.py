@@ -22,6 +22,17 @@ be resolved, allocates nothing: every cost is 0. A client that checks the items
 against the total then always rejects it instead of filing a guessed split;
 printed prices could add up to a misread total.
 
+Bounded work. ``MAX_ITEMS``, ``MAX_ADJUSTMENTS``, ``MAX_TAX_LINES`` and
+``MAX_AMOUNT`` (in minor units) are sizes no real receipt reaches. Past them a
+receipt is not read at all, which keeps every search below bounded and every
+sum a finite float. ``_SEARCH_STEPS`` is the work one allocation may spend on
+exact searches over sets of items: one step per reachable sum per item, shared
+by every search in the allocation so that many lines cannot multiply it. A
+search past it gives up, which fails closed (the scope stays unresolved, or
+the receipt does not reconcile). ``_MAX_GROUP_TARGET`` is the largest printed
+amount the per-rate grouping check searches against; a larger receipt skips
+that check.
+
 Pure: no Django, HTTP, cache or SDK imports (enforced by import-linter).
 """
 
@@ -38,20 +49,12 @@ ScopeStatus = Literal["verified", "assumed", "unresolved"]
 ReceiptStatus = Literal["reconciled", "needs_review", "mismatch"]
 
 MAX_DECIMAL_PLACES = 3
-# Sizes no real receipt reaches. Past them a receipt is not read at all, which
-# keeps every search below bounded and every sum a finite float.
 MAX_ITEMS = 500
 MAX_ADJUSTMENTS = 100
 MAX_TAX_LINES = 20
-MAX_AMOUNT = 10**12  # minor units
+MAX_AMOUNT = 10**12
 
-# Work one allocation may spend on exact searches over sets of items: one step
-# per reachable sum per item, shared by every search in the allocation so that
-# many lines cannot multiply it. A search past it gives up, which fails closed
-# (the scope stays unresolved, or the receipt does not reconcile).
 _SEARCH_STEPS = 1_000_000
-# Largest printed amount the per-rate grouping check searches against; a
-# larger receipt skips that check.
 _MAX_GROUP_TARGET = 5_000_000
 
 
@@ -67,12 +70,17 @@ class Item:
 
 @dataclass(frozen=True)
 class Adjustment:
+    """A printed line that changes the amount to pay.
+
+    ``item_orders`` are the items the receipt ties this line to, as the model
+    read it.
+    """
+
     label: str
     kind: AdjustmentKind
     amount: int
     percentage: Fraction | None = None
     eligible_subtotal: int | None = None
-    # Item orders the receipt ties this line to, as the model read it.
     item_orders: tuple[int, ...] = ()
 
 
@@ -96,29 +104,39 @@ class PrintedReceipt:
 
 @dataclass(frozen=True)
 class AllocatedAdjustment:
+    """An adjustment with the items it applies to and what each one took.
+
+    ``item_orders`` is the resolved scope, or the model's hint when the scope
+    is unresolved. ``allocations`` is what each item in the scope took, in
+    minor units, and is empty when unresolved.
+    """
+
     adjustment: Adjustment
     status: ScopeStatus
-    # The resolved scope, or the model's hint when the scope is unresolved.
     item_orders: tuple[int, ...]
-    # What each item in the scope took, in minor units. Empty when unresolved.
     allocations: dict[int, int]
 
 
 @dataclass(frozen=True)
 class Allocation:
+    """What each item cost, and whether that reconciles with the printed totals.
+
+    ``costs`` maps each item_order, in printed order, to its final cost when
+    reconciled (before tax when tax is added on top), otherwise 0, so that the
+    costs never look reconciled to a client that checks them against the
+    total. ``total`` is what the group splits: the amount paid, after every
+    discount and points. ``tax_rate`` is the rate a client adds on top when
+    ``tax_added``; otherwise it is display only. ``difference`` is the
+    unexplained difference when the status is ``mismatch``, otherwise 0: the
+    amount due less the allocated items, or, when only the printed taxable
+    bases disagree, the bases less the total.
+    """
+
     status: ReceiptStatus
-    # Per item_order, in printed order: the final cost when reconciled (before
-    # tax when tax is added on top), otherwise 0, so that the costs never look
-    # reconciled to a client that checks them against the total.
     costs: dict[int, int]
-    # What the group splits: the amount paid, after every discount and points.
     total: int
-    # The rate a client adds on top when ``tax_added``; otherwise display only.
     tax_rate: Fraction | None
     tax_added: bool
-    # Unexplained difference when the status is ``mismatch``, otherwise 0: the
-    # amount due less the allocated items, or, when only the printed taxable
-    # bases disagree, the bases less the total.
     difference: int
     adjustments: tuple[AllocatedAdjustment, ...]
 
@@ -182,6 +200,10 @@ def printed_receipt(scan: ReceiptScan) -> PrintedReceipt:
     Raises ``TranscriptionError`` only for what the model has to read again:
     no items, a negative price, a non-positive amount due, or an impossible
     number of decimal places.
+
+    Items are numbered by printed position. The model's own numbers only
+    translate its hints, and only when they identify each item uniquely. An
+    adjustment's sign comes from its kind; a copied minus sign is not an error.
     """
     if not scan.items:
         raise TranscriptionError(
@@ -226,8 +248,6 @@ def printed_receipt(scan: ReceiptScan) -> PrintedReceipt:
         ],
     )
 
-    # Items are numbered by printed position. The model's own numbers only
-    # translate its hints, and only when they identify each item uniquely.
     model_orders = [item.item_order for item in scan.items]
     positions = (
         {order: position for position, order in enumerate(model_orders, start=1)}
@@ -245,12 +265,11 @@ def printed_receipt(scan: ReceiptScan) -> PrintedReceipt:
         return units or None
 
     def amount_or_none(amount: float | None) -> int | None:
-        # A printed tax of 0 is printed: it says the rate's items carry no tax.
+        """A printed tax of 0 is printed: it says the rate's items carry no tax."""
         return None if amount is None else abs(minor(amount))
 
     adjustments: list[Adjustment] = []
     for scanned in scan.adjustments:
-        # The sign comes from the kind; a copied minus sign is not an error.
         amount = abs(minor(scanned.amount))
         if amount == 0:
             continue
@@ -344,11 +363,14 @@ def _subsets_reaching(
     The count is capped at 2, which also stands for a search that gave up when
     the budget ran out; with exactly one subset, it comes along. Weights must
     be positive.
+
+    It counts the subsets reaching each sum (capped at 2) and records how each
+    sum was first reached: the sum before it and the position of the item
+    added. With exactly one subset, the first way each sum on its path was
+    reached is that subset.
     """
     if sum(weights[order] for order in orders) < target:
         return 0, None
-    # Number of subsets reaching each sum (capped at 2), and how each sum was
-    # first reached: the sum before it and the position of the item added.
     counts: dict[int, int] = {0: 1}
     first: dict[int, tuple[int, int]] = {}
     for position, order in enumerate(orders):
@@ -366,8 +388,6 @@ def _subsets_reaching(
     found = counts.get(target, 0)
     if found != 1:
         return found, None
-    # With exactly one subset, the first way each sum on its path was reached
-    # is that subset.
     chosen: set[int] = set()
     reached = target
     while reached:
@@ -434,10 +454,10 @@ def _nearest_reachable(reachable: int, target: int) -> int:
     """How far ``target`` is from the nearest sum set in ``reachable``.
 
     ``reachable`` must hold every sum up to at least twice the target. A sum
-    beyond that is farther than the empty sum, 0, so it never decides.
+    beyond that is farther than the empty sum, 0, so it never decides. The
+    nearest is the highest sum at or below the target (the empty set always
+    reaches 0) or the lowest at or above it.
     """
-    # The highest sum at or below the target (the empty set always reaches 0),
-    # and the lowest at or above it.
     below = target - ((reachable & ((1 << (target + 1)) - 1)).bit_length() - 1)
     above = reachable >> target
     if not above:
@@ -495,14 +515,19 @@ def _scope_from_percentage(
     prices: Mapping[int, int],
     item_specific: set[int],
 ) -> tuple[int, ...] | None:
+    """The items a printed percent fits, or None when it does not settle them.
+
+    One named item is doubtful when another item fits on its printed price
+    and the named one either fits only after an earlier deduction or already
+    has a discount of its own: that is the misread of two item discounts both
+    placed under one item. With no usable hint, the line is settled only when
+    exactly one reading fits: one item, every item, or every item without a
+    discount of its own.
+    """
     if len(hint) == 1:
         (named,) = hint
         on_price = _percent_fits(percentage, prices[named], amount)
         if on_price or _percent_fits(percentage, nets[named], amount):
-            # The named item is doubtful when another item fits on its printed
-            # price and the named one either fits only after an earlier
-            # deduction or already has a discount of its own: that is the
-            # misread of two item discounts both placed under one item.
             rivals = [
                 order
                 for order in live
@@ -516,8 +541,6 @@ def _scope_from_percentage(
         for basis in (prices, nets)
     ):
         return hint
-    # With no usable hint, settle the line only when exactly one reading fits:
-    # one item, every item, or every item without a discount of its own.
     readings: list[tuple[int, ...]] = []
     if (single := _single_item_fit(percentage, amount, live, nets, prices)) is not None:
         readings.append(single)
@@ -540,6 +563,11 @@ def _resolve_scope(
     item_specific: set[int],
     budget: _Budget,
 ) -> tuple[ScopeStatus, tuple[int, ...]]:
+    """An adjustment's scope and status, resolved from the printed numbers first.
+
+    The percent is taken on the printed base: if they disagree, one of them
+    was misread, whichever items happen to add up to the base.
+    """
     live = tuple(order for order, net in nets.items() if net > 0)
     hint = tuple(order for order in adjustment.item_orders if nets.get(order, 0) > 0)
     unspecific = tuple(order for order in live if order not in item_specific)
@@ -552,8 +580,6 @@ def _resolve_scope(
         if adjustment.percentage is not None and not _percent_fits(
             adjustment.percentage, base, adjustment.amount
         ):
-            # The percent is taken on the printed base: if they disagree, one of
-            # them was misread, whichever items happen to add up to the base.
             scope = None
     elif adjustment.percentage is not None:
         scope = _scope_from_percentage(
@@ -595,8 +621,9 @@ def _apply(
 def _display_rate(tax_lines: Sequence[TaxLine]) -> Fraction | None:
     """The rate to show: the only printed rate, or the one with the largest base.
 
-    A 0% line is never it, as it is never the rate a client adds on top: a
-    receipt reconciled with tax added shows the rate it added, in review too.
+    Ties go to the higher rate. A 0% line is never it, as it is never the rate
+    a client adds on top: a receipt reconciled with tax added shows the rate it
+    added, in review too.
     """
     rates = {line.rate for line in tax_lines if line.rate}
     if len(rates) == 1:
@@ -607,7 +634,6 @@ def _display_rate(tax_lines: Sequence[TaxLine]) -> Fraction | None:
             bases[line.rate] = bases.get(line.rate, 0) + line.taxable_amount
     if not bases:
         return None
-    # Ties go to the higher rate.
     return max(bases, key=lambda rate: (bases[rate], rate))
 
 
@@ -645,10 +671,13 @@ def _prices_include_tax(
     points paid after tax leave the bases unchanged. With complete lines, a
     base that includes its tax means the prices do; a base before tax means the
     prices include tax when they add up to the bases plus the tax, and exclude
-    it when they add up to the bases alone, and says nothing when they do both
-    (points equal to the tax). Without bases, one rate's tax is read against
-    the items themselves, and several rates' tax that no price could hold
-    inside it means the tax was added on top.
+    it when they add up to the bases alone; only a reading the subtotals single
+    out says anything, so it says nothing when they do both (points equal to
+    the tax). Without bases, one rate's tax is read against each subtotal, and
+    says something only when those readings agree. Several rates' tax that no
+    price could hold inside it means the tax was added on top: tax inside the
+    prices at rate r, printed as t, needs a base above (t - 1)(100 + r) / r,
+    and the rates' bases are separate parts of the items.
     """
     if complete is not None:
         forms = {
@@ -664,7 +693,6 @@ def _prices_include_tax(
             bases = sum(line.taxable_amount or 0 for line in complete)
             tax = sum(line.tax_amount or 0 for line in complete)
             including, excluding = bases + tax in subtotals, bases in subtotals
-            # Only a reading the subtotals single out says anything.
             if including != excluding:
                 return including
         return None
@@ -673,7 +701,6 @@ def _prices_include_tax(
         return None
     if len(taxed) == 1:
         (line,) = taxed
-        # Read against each subtotal; only readings that agree say anything.
         forms = {
             _tax_form(line.rate or Fraction(0), subtotal, line.tax_amount or 0)
             for subtotal in subtotals
@@ -681,8 +708,6 @@ def _prices_include_tax(
         if len(forms) == 1:
             return forms == {"inside"}
         return None
-    # Tax inside the prices at rate r, printed as t, needs a base above
-    # (t - 1)(100 + r) / r; the rates' bases are separate parts of the items.
     least = sum(
         ((line.tax_amount or 0) - 1) * (100 + (line.rate or 0)) / (line.rate or 1)
         for line in taxed
@@ -699,7 +724,8 @@ def _reading(
     """How the items, at ``subtotal``, come to the amount due, if they do.
 
     - included: they are the amount due (tax inside the prices, or none);
-    - added: one printed rate added on top, which a client adds itself;
+    - added: one printed rate added on top, which a client adds itself; a tax
+      amount printed for it must be what was added, to the unit;
     - spread: tax printed with no rate, to be spread into the costs;
     - spread by rate: tax at printed rates, each into the items its base names;
     - before points: the amount due was read before points were taken off.
@@ -708,6 +734,12 @@ def _reading(
     tax added on top, printed with a rate or without, explains the amount due
     as read: points equal to that tax fit both, and nothing printed tells
     them apart, so neither is.
+
+    One entry is one printed line, and a line without a rate beside lines
+    with one is their total, not more tax. So whenever a rate is printed only
+    the lines that print one are the tax (``rated_tax``), and every line added
+    up (``all_tax``) is the tax only when none prints a rate. "before points"
+    is checked against both sums, which can only withhold it.
     """
     complete = _complete_tax_lines(tax_lines)
     includes_tax = _prices_include_tax(
@@ -715,7 +747,7 @@ def _reading(
     )
     rates = sorted({line.rate for line in tax_lines if line.rate})
     rated_tax = sum(line.tax_amount or 0 for line in tax_lines if line.rate is not None)
-    unrated_tax = sum(line.tax_amount or 0 for line in tax_lines)
+    all_tax = sum(line.tax_amount or 0 for line in tax_lines)
     before_points = bool(
         points
         and includes_tax is not False
@@ -734,20 +766,19 @@ def _reading(
             for line in tax_lines
             if line.rate == rates[0] and line.tax_amount is not None
         ]
-        # A printed tax amount must be what was added, to the unit.
         if not printed or due - subtotal == sum(printed):
             return None if before_points else "added"
     if (
         not any(line.rate is not None for line in tax_lines)
-        and unrated_tax
+        and all_tax
         and subtotal
-        and subtotal + unrated_tax == due
+        and subtotal + all_tax == due
     ):
         return None if before_points else "spread"
     if includes_tax is False and complete is not None and subtotal + rated_tax == due:
         return "spread by rate"
     if before_points and (
-        includes_tax is True or due - subtotal not in (rated_tax, unrated_tax)
+        includes_tax is True or due - subtotal not in (rated_tax, all_tax)
     ):
         return "before points"
     return None
@@ -830,7 +861,10 @@ def _rate_groups_gap(
     Checked when prices include tax and every rate prints its base: some items
     must add up to each smaller rate's base (the largest takes the rest),
     within one unit per deduction spread over several items, since a till may
-    round each rate's share of it separately.
+    round each rate's share of it separately. Bases that come to the total
+    plus the points mean the points were paid after tax: the bases are then
+    the items before them. A base too large to search is skipped, and one
+    search, as wide as twice the largest base left, answers every other one.
     """
     rated = [line for line in tax_lines if line.rate is not None]
     if len({line.rate for line in rated}) < 2 or any(
@@ -847,7 +881,6 @@ def _rate_groups_gap(
         )
     costs = nets
     if sum(targets.values()) == total + points and points:
-        # Points paid after tax: the bases are the items before them.
         costs = nets_before_points
     elif sum(targets.values()) != total:
         if (
@@ -857,8 +890,6 @@ def _rate_groups_gap(
             targets = with_tax
         else:
             return 0
-    # A base too large to search is skipped. One search, as wide as twice the
-    # largest base left, answers every one of them.
     searched = [
         target
         for target in sorted(targets.values())[:-1]
@@ -949,6 +980,9 @@ def allocate(
     for a person correcting the receipt. Each chosen scope must name existing
     items that can absorb the adjustment, or ``ValueError`` is raised; so is a
     surcharge that is the printed tax read a second time.
+
+    A discount on some of the items (one item, a bundle, a subset) marks them,
+    so that a later "everything else" line excludes them.
     """
     if scopes is not None and len(scopes) != len(receipt.adjustments):
         raise ValueError("Choose exactly one scope for every adjustment.")
@@ -972,8 +1006,6 @@ def allocate(
             continue
         live = {order for order, net in nets.items() if net > 0}
         if adjustment.kind == "discount" and set(scope) < live:
-            # A discount on some of the items (one item, a bundle, a subset):
-            # a later "everything else" line excludes them.
             item_specific.update(scope)
         allocations = _apply(adjustment, scope, nets)
         allocated.append(AllocatedAdjustment(adjustment, status, scope, allocations))
@@ -994,6 +1026,17 @@ def _reconcile(
     repeats the printed tax then raises ``ValueError`` when the receipt adds
     up without it, since no choice of items can settle it; otherwise the
     choice stands.
+
+    With an unresolved line, the items come to the same subtotal whichever
+    items it covers, so a receipt that cannot add up even then was misread.
+    Tax added on top stays out of the costs when one printed rate lets the
+    client add it, exactly as it does for such receipts today; otherwise it
+    goes into them, in proportion when no rate is printed, or each rate's tax
+    into the items its printed base singles out. A mismatch's difference is
+    the amount due less the items, or, when they agree but the printed tax
+    lines say the prices exclude tax, the tax that is missing. When no split
+    of the costs matches the printed per-rate bases, lines placed on the
+    model's word go back to a person; otherwise the receipt was misread.
     """
     due = receipt.amount_due
     display_rate = _display_rate(receipt.tax_lines)
@@ -1003,9 +1046,11 @@ def _reconcile(
         entries: Sequence[AllocatedAdjustment] = allocated,
         difference: int = 0,
     ) -> Allocation:
-        # Nothing is allocated unless everything reconciles. Every cost is then
-        # 0, which a client that checks the costs against the total always
-        # rejects: printed prices could add up to a misread total.
+        """A result that allocates nothing, since not everything reconciles.
+
+        Every cost is 0, which a client that checks the costs against the total
+        always rejects: printed prices could add up to a misread total.
+        """
         return Allocation(
             status=status,
             costs=dict.fromkeys(prices, 0),
@@ -1022,8 +1067,6 @@ def _reconcile(
         if adjustment.kind == "points"
     )
     if any(entry.status == "unresolved" for entry in allocated):
-        # Whichever items the unsettled lines cover, the items come to the same
-        # subtotal. If even that cannot add up, the receipt was misread.
         subtotal = sum(prices.values()) + sum(
             adjustment.amount if adjustment.kind == "surcharge" else -adjustment.amount
             for adjustment in receipt.adjustments
@@ -1050,26 +1093,18 @@ def _reconcile(
     reading = _reading(receipt.tax_lines, subtotal, due, points)
     total, tax_added = due, False
     if reading is None:
-        # The amount due less the items, or, when they agree but the printed
-        # tax lines say the prices exclude tax, the tax that is missing.
         rated_tax = sum(
             line.tax_amount or 0 for line in receipt.tax_lines if line.rate is not None
         )
         return outcome("mismatch", difference=due - subtotal or -rated_tax)
     if reading == "added":
-        # One printed rate added on top: the costs stay before tax and the
-        # client adds the rate, exactly as it does for such receipts today.
         tax_added = True
         display_rate = sorted({line.rate for line in receipt.tax_lines if line.rate})[0]
     elif reading == "spread":
-        # Tax added on top with no printed rate: no rate for the client to add,
-        # so the printed tax goes into the costs in proportion.
         tax = sum(line.tax_amount or 0 for line in receipt.tax_lines)
         for order, share in split_proportionally(tax, nets).items():
             nets[order] += share
     elif reading == "spread by rate":
-        # Tax added on top at printed rates the client cannot add itself: each
-        # rate's tax goes into the items its printed base singles out.
         complete = _complete_tax_lines(receipt.tax_lines) or []
         spanning = sum(1 for entry in allocated if len(entry.allocations) > 1)
         taxed = _tax_by_items(complete, nets, spanning, budget)
@@ -1094,9 +1129,6 @@ def _reconcile(
         if gap := _rate_groups_gap(
             receipt.tax_lines, nets, nets_before_points, total, points, spanning
         ):
-            # No split of the costs matches the printed per-rate bases. Lines
-            # placed on the model's word go back to a person; otherwise the
-            # receipt was misread.
             if any(entry.status == "assumed" for entry in allocated):
                 return outcome(
                     "needs_review",

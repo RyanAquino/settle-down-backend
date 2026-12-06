@@ -18,6 +18,22 @@ jobs:
   latest-dependencies:
     name: Canary on the newest allowed dependencies
     runs-on: ubuntu-latest
+    # The same Redis as ci.yml's test job, so the tests marked redis (Lua
+    # scripts, fencing) run on the newest redis-py, kombu and Celery
+    # instead of skipping; the mocked tests replace the Redis client.
+    services:
+      redis:
+        image: redis:8@sha256:56a1737794e36c3ebe8a4544a8ab421af3ab1a6488fb2238aec228c404933fed
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 15
+    env:
+      REDIS_TEST_URL: redis://localhost:6380/15
+      REQUIRE_REDIS: "1"
     steps:
       - uses: actions/checkout@v7.0.1
         with:

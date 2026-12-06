@@ -16,7 +16,14 @@ underlying model/provider.
 The model only transcribes what is printed (``ReceiptScan``). It never nets a
 discount into a price or computes a total: ``receipts.allocation``
 does all of the money math, and the output validator uses it to decide whether
-a transcription is worth reading again.
+a transcription is worth reading again. Attempts rank best first
+(``_STATUS_RANK``): a scan that reconciles, then one that only needs a person
+to confirm which items an adjustment covers, then one that does not add up.
+``TRANSLATION_UNAVAILABLE`` is what the translate tool answers when the
+translation fails.
+
+``_HEIC_BRANDS`` are the brands a phone writes in a HEIC photo's "ftyp" box
+(bytes 8-12).
 """
 
 import logging
@@ -48,7 +55,7 @@ You are an expert receipt-reading system for Japanese and English receipts.
 You receive a receipt as an image. Transcribe it into the output schema. Copy what is printed; never calculate, net or adjust an amount yourself.
 
 - Languages: the receipt may be Japanese, English, or both. For every item and the shop, give the name as printed and an English translation. Never discard the original text.
-- Amounts: report every amount in the receipt's own currency; do not convert. Strip currency marks (¥, 円, $, NT$, HK$, US$, €) and comma grouping ("1,200" -> 1200); digits may be full-width (１２３). Every amount is a positive number: the field says what it means, so drop printed minus signs, triangle marks and brackets. `decimal_places` is 0 for currencies without minor units (yen, won, Taiwan dollars) and 2 for currencies with cents (US dollars, euros, Hong Kong dollars); amounts keep the decimals they are printed with.
+- Amounts: report every amount in the receipt's own currency; do not convert. Strip currency marks (¥, 円, $, NT$, HK$, US$, €) and comma grouping ("1,200" -> 1200); digits may be full-width (１２３). Every amount is a positive number: the field says what it means, so drop printed minus signs, triangle marks and brackets. `decimal_places` is 0 for currencies without minor units (yen, won, Taiwan dollars) and 2 for currencies with cents (US dollars, euros, Hong Kong dollars); amounts keep the decimals they are printed with. `currency` is the ISO 4217 code of that currency (JPY for ¥ or 円 on a Japanese receipt, USD, EUR, TWD, HKD), judged by the currency marks and, where none is printed, by the shop's country; use null only when the receipt gives no sign of it.
 - Items: list every purchased line in printed order, numbered from 1 in `item_order`. `printed_price` is the amount printed on the item's own line for the quantity shown, BEFORE any discount line; never subtract anything from it. Keep an item even when a coupon makes it free. Discount lines, totals, tax lines and payment lines are never items. Marks before a name, such as *, ※, 軽, A or B, are not part of the name.
 - Adjustments: list EVERY printed line that lowers or raises the amount to pay, in printed order, each exactly once: item discounts (値引, 割引, 1品割引, 見切り, 半額), multi-item and all-item discounts (まとめ値引, セット割, 全品割引), coupons (クーポン), loyalty points used (ポイント値引, ポイント利用, ポイント支払) and surcharges (サービス料, service charge). `amount` is the money amount printed on that line and `percentage` is the percent printed on it, if any. Never compute one from the other.
 - Scope: fill `item_orders` only when the receipt shows which items a line applies to. A discount printed directly under one item applies to that item. A set discount applies to the items it names. Leave `item_orders` empty when the line applies to the whole receipt or the receipt does not identify its items; never guess. When the receipt prints the base amount a line was calculated on (対象金額, 割引対象額), copy it into that line's `eligible_subtotal`. The base line itself is not an item, a total or an adjustment.
@@ -58,13 +65,10 @@ You receive a receipt as an image. Transcribe it into the output schema. Copy wh
 - Date: report `receipt_date` in Japan Standard Time. If the receipt shows no date, use null.
 """
 
-# What the translate tool answers when the translation fails.
 TRANSLATION_UNAVAILABLE = (
     "Translation is unavailable. Translate this text into English yourself."
 )
 
-# Best first: a scan that reconciles, then one that only needs a person to
-# confirm which items an adjustment covers, then one that does not add up.
 _STATUS_RANK = {"reconciled": 0, "needs_review": 1, "mismatch": 2}
 
 
@@ -140,6 +144,14 @@ def _build_agent(model: Model) -> Agent[ScanAttempts, ReceiptScan]:
 
     Everything except the underlying model/provider is shared: the output
     schema, instructions, retry budget, output validator, and translate tool.
+
+    The translate tool's docstring is its description for the model, so its
+    reasoning is here. The googletrans ``Translator`` owns an HTTP client;
+    leaving its ``async with`` block closes it, or every call would leave its
+    connection open. googletrans scrapes an unofficial endpoint and fails in
+    many ways. The model reads Japanese itself, so on a failure the tool has
+    it translate on its own instead: retrying the tool would spend the run's
+    retry budget and end the whole scan in an error.
     """
     agent = Agent(
         model=model,
@@ -155,15 +167,9 @@ def _build_agent(model: Model) -> Agent[ScanAttempts, ReceiptScan]:
         """Translate Japanese text to English text."""
 
         try:
-            # The Translator owns an HTTP client; leaving the block closes it,
-            # or every call would leave its connection open.
             async with Translator() as translator:
-                text_result = await translator.translate(text, dest="en")
+                text_result = await translator.translate(text)
         except Exception:
-            # googletrans scrapes an unofficial endpoint and fails in many
-            # ways. The model reads Japanese itself, so it translates on its
-            # own instead: retrying the tool would spend the run's retry
-            # budget and end the whole scan in an error.
             logger.warning(
                 "Translation failed; the model translates itself", exc_info=True
             )
@@ -201,7 +207,6 @@ def get_openrouter_receipt_agent() -> Agent[ScanAttempts, ReceiptScan]:
     return _build_agent(model)
 
 
-# Brands a phone writes in a HEIC photo's "ftyp" box (bytes 8-12).
 _HEIC_BRANDS = {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"mif1", b"msf1"}
 
 

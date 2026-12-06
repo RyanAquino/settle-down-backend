@@ -4,8 +4,13 @@ Requests go through Django's test ``Client``, so they traverse the real URL
 conf, middleware stack and ninja's auth exactly as a deployed request does.
 Only the outbound boundaries are mocked: the OCR agent and the image hosts,
 patched per test.
+
+``RECEIPT`` is a plain receipt as the OCR model transcribes it: one line, 10%
+tax added on top. Its response is the same as before discounts were allocated.
+The model reports the receipt's JST wall time, without an offset.
 """
 
+import asyncio
 import logging
 import threading
 from datetime import UTC, datetime
@@ -18,6 +23,8 @@ from django.test import override_settings
 from pydantic_ai import BinaryContent, UnexpectedModelBehavior
 
 from receipts.allocation import allocate_scan
+from receipts.image_hosting import HostedPhoto
+from receipts.services import scan_hosted_receipt
 from receipts.tests import client_gate, scans
 from receipts.transcription import ReceiptScan
 
@@ -25,6 +32,7 @@ TOKEN = "test-app-token"
 AUTH = {"HTTP_AUTHORIZATION": f"Bearer {TOKEN}"}
 
 RECEIPT_URL = "/api/v1/receipts/receipt-items/"
+HOSTED = HostedPhoto(url="https://res.cloudinary.com/r.jpg", public_id="r")
 
 
 @pytest.fixture(autouse=True)
@@ -49,15 +57,13 @@ def _no_real_catbox_upload():
         yield
 
 
-# A plain receipt as the OCR model transcribes it: one line, 10% tax added on
-# top. Its response is the same as before discounts were allocated.
 RECEIPT = ReceiptScan.model_validate(
     {
         "jp_shop_name": "サンプルマート",
         "en_shop_name": "Sample Mart",
-        # The model reports the receipt's JST wall time, without an offset.
         "receipt_date": "2026-05-30T12:34:56",
         "decimal_places": 0,
+        "currency": "JPY",
         "items": [
             {
                 "item_order": 1,
@@ -98,16 +104,19 @@ def _upload():
 
 class TestReceiptEndpoint:
     def test_response_body_is_the_scan_contract(self, client, ocr_agent):
-        """Every field the installed app parses is unchanged; the rest is additive."""
+        """Every field the installed app parses is unchanged; the rest is additive.
+
+        The legacy fields are compared with the body as it was before discounts
+        were allocated, field for field.
+        """
         with patch(
             "receipts.image_hosting.cloudinary_upload_file",
-            return_value="https://res.cloudinary.com/r.jpg",
+            return_value=HOSTED,
         ):
             response = client.post(RECEIPT_URL, {"file": _upload()}, **AUTH)
 
         assert response.status_code == 200
         body = response.json()
-        # The body as it was before discounts were allocated, field for field.
         legacy_item_fields = [
             "english_name",
             "japanese_name",
@@ -147,6 +156,7 @@ class TestReceiptEndpoint:
             if key not in LEGACY_RECEIPT_FIELDS and key != "receipt_items"
         } == {
             "decimal_places": 0,
+            "currency": "JPY",
             "adjustments": [],
             "tax_lines": [{"rate": 10.0, "taxable_amount": None, "tax_amount": 30.0}],
             "reconciliation": {"status": "reconciled", "difference": 0.0},
@@ -156,8 +166,8 @@ class TestReceiptEndpoint:
         with (
             patch(
                 "receipts.image_hosting.cloudinary_upload_file",
-                return_value="https://res.cloudinary.com/r.jpg",
-            ),
+                return_value=HOSTED,
+            ) as cloudinary,
             patch("receipts.image_hosting.catbox_upload_file") as catbox,
         ):
             response = client.post(RECEIPT_URL, {"file": _upload()}, **AUTH)
@@ -165,6 +175,7 @@ class TestReceiptEndpoint:
         assert response.status_code == 200
         data = response.json()
         assert data["receipt_image_url"] == "https://res.cloudinary.com/r.jpg"
+        cloudinary.assert_called_once_with(b"jpeg-bytes", "receipt.jpg")
         assert data["en_shop_name"] == "Sample Mart"
         assert data["total_amount"] == 330
         assert [item["english_name"] for item in data["receipt_items"]] == ["Onigiri"]
@@ -181,7 +192,9 @@ class TestReceiptEndpoint:
         )
         with patch(
             "receipts.image_hosting.cloudinary_upload_file",
-            return_value="https://res.cloudinary.com/r.png",
+            return_value=HostedPhoto(
+                url="https://res.cloudinary.com/r.png", public_id="r"
+            ),
         ):
             response = client.post(RECEIPT_URL, {"file": upload}, **AUTH)
 
@@ -194,6 +207,7 @@ class TestReceiptEndpoint:
     def test_falls_back_to_catbox_when_cloudinary_fails(
         self, client, ocr_agent, caplog
     ):
+        """The Cloudinary failure is logged with its traceback, not swallowed."""
         with (
             patch(
                 "receipts.image_hosting.cloudinary_upload_file",
@@ -209,7 +223,6 @@ class TestReceiptEndpoint:
 
         assert response.status_code == 200
         assert response.json()["receipt_image_url"] == "https://files.catbox.moe/r.jpg"
-        # The Cloudinary failure is logged with its traceback, not swallowed.
         (record,) = caplog.records
         assert "falling back to catbox" in record.getMessage()
         assert record.exc_info[1].args == ("cloudinary down",)
@@ -221,9 +234,9 @@ class TestReceiptEndpoint:
             threads["read"] = threading.get_ident()
             return SimpleNamespace(output=RECEIPT)
 
-        def upload_in_a_worker(file_obj):
+        def upload_in_a_worker(data, filename):
             threads["upload"] = threading.get_ident()
-            return "https://res.cloudinary.com/r.jpg"
+            return HOSTED
 
         ocr_agent.run.side_effect = read_on_the_loop
         with (
@@ -244,6 +257,7 @@ class TestReceiptEndpoint:
 
     @override_settings(RECEIPT_IMAGE_MAX_BYTES=len(b"jpeg-bytes") - 1)
     def test_refuses_a_photo_over_the_size_limit(self, client, ocr_agent):
+        """Refused before it is read, sent to the model or hosted anywhere."""
         with (
             patch("receipts.image_hosting.cloudinary_upload_file") as cloudinary,
             patch("receipts.image_hosting.catbox_upload_file") as catbox,
@@ -252,7 +266,6 @@ class TestReceiptEndpoint:
 
         assert response.status_code == 413
         assert "larger than" in response.json()["detail"]
-        # Refused before it is read, sent to the model or hosted anywhere.
         ocr_agent.run.assert_not_awaited()
         cloudinary.assert_not_called()
         catbox.assert_not_called()
@@ -262,7 +275,7 @@ class TestReceiptEndpoint:
         with (
             patch(
                 "receipts.image_hosting.cloudinary_upload_file",
-                return_value="https://res.cloudinary.com/r.jpg",
+                return_value=HOSTED,
             ),
             patch("receipts.image_hosting.catbox_upload_file") as catbox,
         ):
@@ -283,7 +296,7 @@ class TestReceiptEndpoint:
             client.post(RECEIPT_URL, {"file": _upload()}, **AUTH)
 
     def test_requires_a_file(self, client, ocr_agent):
-        response = client.post(RECEIPT_URL, {}, **AUTH)
+        response = client.post(RECEIPT_URL, **AUTH)
 
         assert response.status_code == 422
         ocr_agent.run.assert_not_awaited()
@@ -293,7 +306,7 @@ def _scan_response(client, ocr_agent, scan):
     ocr_agent.run.return_value = SimpleNamespace(output=scan)
     with patch(
         "receipts.image_hosting.cloudinary_upload_file",
-        return_value="https://res.cloudinary.com/r.jpg",
+        return_value=HOSTED,
     ):
         response = client.post(RECEIPT_URL, {"file": _upload()}, **AUTH)
     assert response.status_code == 200
@@ -334,6 +347,7 @@ class TestDiscountedReceipts:
         assert _accepted_by_installed_app(body)
 
     def test_a_receipt_a_person_must_review_allocates_nothing(self, client, ocr_agent):
+        """Fail closed: the installed app rejects it rather than file a guess."""
         ambiguous = scans.vector("sugi_both_item_discounts_read_under_one_item")
 
         body = _scan_response(client, ocr_agent, scans.scan(ambiguous))
@@ -349,7 +363,6 @@ class TestDiscountedReceipts:
             278.0,
         ]
         assert body["total_amount"] == 5809.0
-        # Fail closed: the installed app rejects it rather than file a guess.
         assert not _accepted_by_installed_app(body)
 
     def test_cents_are_returned_as_printed(self, client, ocr_agent):
@@ -362,14 +375,80 @@ class TestDiscountedReceipts:
         assert body["total_amount"] == 24.88
         assert _accepted_by_installed_app(body)
 
+    @pytest.mark.parametrize(
+        ("read", "currency"),
+        [
+            ("JPY", "JPY"),
+            (" usd ", "USD"),
+            ("twd", "TWD"),
+            ("XOF", "XOF"),
+            ("¥", None),
+            ("YEN!", None),
+            ("YEN", None),
+            ("RMB", None),
+            ("NTD", None),
+            ("XXX", None),
+            ("XAU", None),
+            ("", None),
+            (None, None),
+        ],
+    )
+    def test_the_currency_is_an_iso_code_or_null(
+        self, client, ocr_agent, read, currency
+    ):
+        """The app picks a group by it, so anything but a code reads as unknown.
+
+        A group records an ISO 4217 code, so any other code would match none and
+        warn on every receipt that the group records another currency. YEN, RMB,
+        NTD, XXX and XAU are three letters, but no ISO 4217 currency: names
+        people print or say (yen, renminbi, NT dollars), and codes for no money
+        at all.
+        """
+        scan = scans.scan(scans.vector("sugi"), currency=read)
+
+        body = _scan_response(client, ocr_agent, scan)
+
+        assert body["currency"] == currency
+
     def test_a_receipt_without_a_date_is_dated_now(self, client, ocr_agent):
         now = datetime(2026, 11, 23, 6, 16, tzinfo=UTC)
         undated = scans.scan(scans.vector("sugi"), receipt_date=None)
 
-        with patch("receipts.api.timezone.now", return_value=now):
+        with patch("receipts.services.timezone.now", return_value=now):
             body = _scan_response(client, ocr_agent, undated)
 
         assert body["receipt_date"] == "2026-11-23T06:16:00Z"
+
+    @pytest.mark.parametrize("printed", [None, "2026-11-23T15:16:00"])
+    def test_a_background_scan_is_dated_when_its_photo_was_taken(
+        self, ocr_agent, printed
+    ):
+        """A worker may read the photo long after it was taken, even days later.
+
+        The receipt's printed date still wins over the capture time, and the
+        photo the upload hosted is the receipt's image: nothing is uploaded.
+        """
+        captured = datetime.fromisoformat("2026-11-28T00:17:42+09:00")
+        ocr_agent.run.return_value = SimpleNamespace(
+            output=scans.scan(scans.vector("sugi"), receipt_date=printed)
+        )
+        with (
+            patch("receipts.image_hosting.cloudinary_upload_file") as cloudinary,
+            patch(
+                "receipts.services.timezone.now",
+                side_effect=AssertionError("dated when the worker read it"),
+            ),
+        ):
+            receipt = asyncio.run(
+                scan_hosted_receipt(
+                    b"jpeg-bytes", "https://res.cloudinary.com/r.jpg", captured
+                )
+            )
+
+        expected = captured if printed is None else datetime.fromisoformat(printed)
+        assert receipt.receipt_date == expected
+        assert receipt.receipt_image_url == "https://res.cloudinary.com/r.jpg"
+        cloudinary.assert_not_called()
 
 
 class TestSurcharges:
@@ -411,7 +490,7 @@ class TestFailedReads:
         with (
             patch(
                 "receipts.image_hosting.cloudinary_upload_file",
-                return_value="https://res.cloudinary.com/r.jpg",
+                return_value=HOSTED,
             ),
             caplog.at_level(logging.WARNING, logger="receipts.ocr"),
         ):
@@ -426,6 +505,7 @@ class TestFailedReads:
         assert isinstance(record.exc_info[1], UnexpectedModelBehavior)
 
     def test_a_read_with_no_usable_attempt_is_an_error(self, client, ocr_agent):
+        """The photo is hosted only after a read, so a failed scan uploads nothing."""
         ocr_agent.run.side_effect = UnexpectedModelBehavior("Exceeded retries")
 
         with (
@@ -435,7 +515,6 @@ class TestFailedReads:
         ):
             client.post(RECEIPT_URL, {"file": _upload()}, **AUTH)
 
-        # The photo is hosted only after a read, so a failed scan uploads nothing.
         cloudinary.assert_not_called()
         catbox.assert_not_called()
 
@@ -504,12 +583,15 @@ class TestCents:
             assert recalculated["reconciliation"] == body["reconciliation"]
 
     def test_shares_are_in_currency_units(self, client, ocr_agent):
+        """The coupon's shares come back in currency units.
+
+        2.50 over 12.99, 7.49 and 5.00 by largest remainder: 1.2745, 0.7349 and
+        0.4906, with the leftover cent to the largest remainder.
+        """
         body = _scan_response(
             client, ocr_agent, scans.scan(scans.vector("coupon_before_tax_in_cents"))
         )
 
-        # 2.50 over 12.99, 7.49 and 5.00 by largest remainder: 1.2745, 0.7349
-        # and 0.4906, with the leftover cent to the largest remainder.
         assert body["adjustments"][0]["allocations"] == [
             {"item_order": 1, "amount": 1.27},
             {"item_order": 2, "amount": 0.74},
@@ -672,8 +754,10 @@ class TestCorrections:
         )
 
     def test_review_shows_the_rate_the_receipt_reconciles_with(self, client, ocr_agent):
-        # The app checks the recalculated receipt with the rate the scan
-        # showed, so a 0% line must not stand in for the rate added on top.
+        """A 0% line must not stand in for the rate added on top.
+
+        The app checks the recalculated receipt with the rate the scan showed.
+        """
         body = self._review(
             client, ocr_agent, "zero_rate_line_beside_one_rate_added_on_top"
         )
@@ -692,14 +776,16 @@ class TestCorrections:
         )
 
     def test_a_line_that_repeats_the_tax_must_be_removed(self, client, ocr_agent):
+        """No choice of items can settle the tax read a second time.
+
+        The answer says what will, rather than asking for items again.
+        """
         body = self._review(client, ocr_agent, "tax_total_read_as_a_surcharge")
         adjustments = body["adjustments"]
         adjustments[0]["item_orders"] = [1, 2]
 
         response = self._post(client, _correction(body, adjustments=adjustments))
 
-        # No choice of items can settle the tax read a second time: the
-        # answer says what will, rather than asking for items again.
         assert response.status_code == 422
         assert response.json()["detail"] == (
             "'消費税' is the printed tax read a second time: remove it from the receipt."
@@ -711,8 +797,12 @@ class TestCorrections:
     def test_a_surcharge_the_receipt_needs_keeps_the_items_chosen(
         self, client, ocr_agent
     ):
-        # A fee left out of the tax base that happens to equal the tax: the
-        # receipt does not add up without it, so it is not the tax read twice.
+        """A fee left out of the tax base can happen to equal the tax.
+
+        The receipt does not add up without it, so it is not the tax read twice.
+        The choice stands instead of coming back unresolved. No reading covers a
+        fee outside the tax base, so the difference shows.
+        """
         fee = {
             "decimal_places": 0,
             "items": [1000],
@@ -737,8 +827,6 @@ class TestCorrections:
 
         assert response.status_code == 200
         result = response.json()
-        # The choice stands instead of coming back unresolved. No reading
-        # covers a fee outside the tax base, so the difference shows.
         assert [
             (entry["status"], entry["item_orders"]) for entry in result["adjustments"]
         ] == [("verified", [1])]
@@ -791,15 +879,19 @@ class TestCorrections:
     @pytest.mark.parametrize(
         ("name", "line", "chosen"),
         [
-            # 10% of 300 is not the printed 50.
             ("percent_discount_on_named_items", 0, [1]),
-            # 750 + 1,100 is not the printed base 1,250.
             ("base_recovered_by_subset_search", 0, [3, 4]),
         ],
     )
     def test_a_choice_the_printed_numbers_contradict_is_marked_for_checking(
         self, client, ocr_agent, name, line, chosen
     ):
+        """Each case chooses items its printed numbers contradict.
+
+        In ``percent_discount_on_named_items`` 10% of 300 is not the printed 50,
+        and in ``base_recovered_by_subset_search`` 750 + 1,100 is not the
+        printed base 1,250.
+        """
         body = self._review(client, ocr_agent, name)
         adjustments = body["adjustments"]
         adjustments[line]["item_orders"] = chosen
@@ -812,11 +904,13 @@ class TestCorrections:
     def test_a_choice_the_per_rate_bases_contradict_goes_back_to_review(
         self, client, ocr_agent
     ):
+        """The snack's share no longer matches its printed 8% base.
+
+        The 8% line goes on items whose costs do not make the printed 2,909, and
+        the 15% line on an item 15% of which is not 294.
+        """
         body = self._review(client, ocr_agent, "sugi")
         adjustments = body["adjustments"]
-        # The 8% line on items whose costs do not make the printed 2,909, and the
-        # 15% line on an item 15% of which is not 294: the snack's share then no
-        # longer matches its printed 8% base.
         adjustments[2]["item_orders"] = [1, 2, 5]
         adjustments[1]["item_orders"] = [5]
 
@@ -874,6 +968,6 @@ class TestCorrections:
         assert message in response.json()["detail"]
 
     def test_corrections_need_the_app_token(self, client):
-        response = client.post(ALLOCATIONS_URL, {}, content_type="application/json")
+        response = client.post(ALLOCATIONS_URL, content_type="application/json")
 
         assert response.status_code == 401

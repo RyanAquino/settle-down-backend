@@ -3,8 +3,13 @@
 A scripted ``FunctionModel`` stands in for the provider and returns one
 transcription per request, so these tests pin how many model requests a scan
 costs and which transcription the run ends with. No network is touched.
+
+``AMBIGUOUS`` needs review: both 15% lines read under one item.
+``POINTS_DROPPED`` does not add up: the points line is missing.
+``NEGATIVE_PRICE`` cannot be read as money at all.
 """
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -19,13 +24,10 @@ from receipts.tests import scans
 from receipts.transcription import ReceiptScan
 
 SUGI = scans.scan_payload(scans.vector("sugi"))
-# Needs review: both 15% lines read under one item.
 AMBIGUOUS = scans.scan_payload(
     scans.vector("sugi_both_item_discounts_read_under_one_item")
 )
-# Does not add up: the points line is missing.
 POINTS_DROPPED = scans.scan_payload(scans.vector("sugi_points_line_dropped"))
-# Cannot be read as money at all.
 NEGATIVE_PRICE = {
     **SUGI,
     "items": [{**SUGI["items"][0], "printed_price": -987}, *SUGI["items"][1:]],
@@ -58,8 +60,10 @@ class Script:
 
 def _run(script):
     attempts = ScanAttempts()
-    result = _build_agent(FunctionModel(script.respond)).run_sync(
-        "here is the image receipt:", deps=attempts
+    result = asyncio.run(
+        _build_agent(FunctionModel(script.respond)).run(
+            "here is the image receipt:", deps=attempts
+        )
     )
     return result.output, attempts
 
@@ -152,8 +156,10 @@ class TestUnreadableTranscriptions:
         attempts = ScanAttempts()
 
         with pytest.raises(UnexpectedModelBehavior):
-            _build_agent(FunctionModel(script.respond)).run_sync(
-                "receipt", deps=attempts
+            asyncio.run(
+                _build_agent(FunctionModel(script.respond)).run(
+                    "receipt", deps=attempts
+                )
             )
 
         assert len(script.requests) == 3
@@ -164,8 +170,10 @@ class TestUnreadableTranscriptions:
         attempts = ScanAttempts()
 
         with pytest.raises(UnexpectedModelBehavior):
-            _build_agent(FunctionModel(script.respond)).run_sync(
-                "receipt", deps=attempts
+            asyncio.run(
+                _build_agent(FunctionModel(script.respond)).run(
+                    "receipt", deps=attempts
+                )
             )
 
         best = attempts.best()
@@ -195,9 +203,12 @@ class TranslatingScript(Script):
 
 class TestTranslationFailures:
     def test_a_scan_finishes_when_translation_keeps_failing(self):
-        # googletrans scrapes an unofficial endpoint; a blocked connection is
-        # one way it fails. The model reads Japanese itself, so the scan must
-        # not depend on it.
+        """A scan finishes when every call to the translate tool fails.
+
+        googletrans scrapes an unofficial endpoint; a blocked connection is one
+        way it fails. The model reads Japanese itself, so the scan must not
+        depend on it.
+        """
         translator = MagicMock()
         translator.__aenter__.return_value = translator
         translator.translate = AsyncMock(side_effect=httpx.ConnectError("blocked"))

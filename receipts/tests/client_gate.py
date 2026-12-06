@@ -15,7 +15,10 @@ from collections.abc import Sequence
 
 
 def _fraction_digits(amount: float) -> int:
-    # JavaScript's Number#toString: integers print without a fraction.
+    """Digits after the point as JavaScript's Number#toString prints ``amount``.
+
+    Integers print without a fraction.
+    """
     text = repr(float(amount))
     if "e" in text or text.endswith(".0"):
         return 0

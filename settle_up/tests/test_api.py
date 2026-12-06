@@ -3,6 +3,10 @@
 Requests go through Django's test ``Client``, so they traverse the real URL
 conf, middleware stack and ninja's auth exactly as a deployed request does.
 Only Settle Up itself is mocked, via ``mock_settleup``.
+
+A group id goes into the Firebase REST path, and each of ``STEERING_IDS`` would
+point the service account's reads and writes at another node, add a query, or
+cut the path.
 """
 
 import pytest
@@ -27,9 +31,6 @@ LUNCH = {
     "group_id": "group-1",
 }
 
-# A group id goes into the Firebase REST path: these would point the
-# service account's reads and writes at another node, add a query, or
-# cut the path.
 STEERING_IDS = (
     "../userGroups/test-local-id",
     "group-1/x",
@@ -195,9 +196,7 @@ class TestSettleUpEndpoints:
         [
             {"user_receipt_items": []},
             {"user_receipt_items": [{"member_id": "Member 1", "cost": 0}]},
-            # Half a cent each for the two members: nothing at cent precision.
             {"user_receipt_items": [], "split_receipt_items": [0.01]},
-            # A negative tax that the tax check adds makes every share negative.
             {
                 "tax_percentage": -150,
                 "total_amount": -100,
@@ -211,6 +210,12 @@ class TestSettleUpEndpoints:
     def test_create_transaction_with_nothing_to_split_is_refused(
         self, client, mock_settleup, items
     ):
+        """A body that leaves no member owing anything is a 422 and files nothing.
+
+        A shared 0.01 is half a cent for each of the two members: nothing at
+        cent precision. A negative tax that the tax check adds makes every share
+        negative.
+        """
         response = client.post(
             TRANSACTIONS_URL,
             {**LUNCH, "tax_percentage": 10, "total_amount": 3, **items},
@@ -225,19 +230,22 @@ class TestSettleUpEndpoints:
     @pytest.mark.parametrize(
         ("answer", "status"),
         [
-            # Settle Up refused the write, so nothing was filed: the app keeps
-            # the draft and says Settle Up rejected it.
             (firebase_answer(401, {"error": "Auth token is expired"}), 424),
             (firebase_answer(403, {"error": "Permission denied"}), 424),
             (firebase_answer(400, {"error": "Invalid data"}), 424),
-            # Settle Up failed: it may have filed it, so the app must not resend
-            # it blindly (a 5xx is "unconfirmed" to the app).
             (firebase_answer(503, {"error": "Service unavailable"}), 502),
         ],
     )
     def test_create_transaction_reports_a_write_settle_up_did_not_accept(
         self, client, mock_settleup, answer, status
     ):
+        """A write Settle Up did not accept is never answered as filed.
+
+        After a 4xx Settle Up refused the write, so nothing was filed: the app
+        keeps the draft and says Settle Up rejected it. After a 5xx Settle Up
+        failed and may have filed it, so the app must not resend it blindly (a
+        5xx is "unconfirmed" to the app).
+        """
         mock_settleup.requests.post.return_value = answer
 
         response = client.post(

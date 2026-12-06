@@ -7,6 +7,8 @@ requires-python = ">=3.14"
 # transitive dependency changing upstream can never silently remove one.
 dependencies = [
     "asgiref>=3.13.0",
+    # The background scan worker; the redis extra is its Redis broker transport.
+    "celery[redis]>=5.7.0",
     "cloudinary>=1.44.1",
     # Django 5.2 is the current LTS (supported until April 2028).
     "django>=5.2.19,<6",
@@ -15,6 +17,8 @@ dependencies = [
     "django-redis>=6.0.0",
     "googletrans>=4.0.2",
     "hypercorn>=0.17.3",
+    # Celery's messaging library, which declares the worker's queues.
+    "kombu>=5.7.0",
     # Moves in lockstep with pydantic-ai: its 1.x line targets the openai 2.x SDK
     # (pydantic-ai 2.x is the one that requires openai>=3).
     "openai>=2.29.0,<3",
@@ -24,12 +28,15 @@ dependencies = [
     # pulls every provider SDK (bedrock, cohere, mcp, ...) into production.
     "pydantic-ai-slim[openai,openrouter]>=1.107.10,<2",
     "python-dotenv>=1.2.2",
+    "redis>=8.1.0",
     "requests>=2.33.0",
+    "urllib3>=2.8.0",
 ]
 
 [dependency-groups]
 dev = [
     "black>=26.10.1",
+    "celery-types>=0.26.0",
     "debugpy>=1.8.21",
     "deptry>=0.25.1",
     "django-stubs>=5.2.9,<6",
@@ -40,7 +47,10 @@ dev = [
     "pytest>=9.0.3",
     "pytest-cov>=7.1.0",
     "pytest-django>=4.12.0",
+    # Reads docker-compose.yml in the test that pins the worker's stop grace period.
+    "pyyaml>=6.0.3",
     "ruff>=0.17.4",
+    "types-pyyaml>=6.0.12.20261103",
     "types-requests>=2.33.0.20261030",
 ]
 
@@ -53,6 +63,7 @@ testpaths = ["receipts/tests", "settle_up/tests", "settledown/tests"]
 addopts = ["-m", "not live", "--strict-markers", "--strict-config", "-ra"]
 markers = [
     "live: hits real external APIs (network + credits); skipped unless keys/fixtures are present",
+    "redis: needs a real Redis server of its own at REDIS_TEST_URL; skipped when none is reachable, unless REQUIRE_REDIS=1",
 ]
 # Every warning is an error, so deprecations surface on the PR that introduces
 # them instead of on the upgrade that removes the API. Ignores must be specific.
@@ -102,7 +113,8 @@ ignore = [
     "E501",
 ]
 # Full-width digits are deliberate: the OCR prompt tells the model to expect them.
-allowed-confusables = ["１", "２", "３"]
+# The curly apostrophe is the push copy's, like the rest of the app's notifications.
+allowed-confusables = ["１", "２", "３", "’"]
 
 [tool.ruff.lint.per-file-ignores]
 # assert is how pytest asserts; fixtures use fake credentials.
@@ -125,11 +137,17 @@ warn_unreachable = true
 warn_return_any = true
 enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
 
-# The money math and the Settle Up client are fully typed: every function must
-# be annotated, so the types document what flows into a financial calculation.
+# The money math, the Settle Up client and the background scans are fully
+# typed: every function must be annotated, so the types document what flows
+# into a financial calculation or a scan's state.
 [[tool.mypy.overrides]]
 module = [
     "receipts.allocation",
+    "receipts.notifications",
+    "receipts.scan_store",
+    "receipts.scan_jobs",
+    "receipts.tasks",
+    "receipts.expo_push",
     "settle_up.splitting",
     "settle_up.services",
     "settle_up.firebase_auth",
@@ -140,7 +158,14 @@ disallow_any_generics = true
 
 [[tool.mypy.overrides]]
 # Third-party packages that ship no type information.
-module = ["cloudinary", "cloudinary.*", "googletrans", "googletrans.*"]
+module = [
+    "cloudinary",
+    "cloudinary.*",
+    "django_redis",
+    "django_redis.*",
+    "googletrans",
+    "googletrans.*",
+]
 ignore_missing_imports = true
 
 [tool.django-stubs]
@@ -176,9 +201,11 @@ type = "layers"
 containers = ["receipts"]
 layers = [
     "api",
+    "scan_jobs",
+    "tasks",
     "services",
-    "ocr | image_hosting | schemas",
-    "allocation | llm7",
+    "ocr | image_hosting | schemas | scan_store | expo_push",
+    "allocation | llm7 | notifications",
     "transcription",
 ]
 
@@ -195,9 +222,13 @@ layers = [
 ]
 
 [[tool.importlinter.contracts]]
-name = "Money math is pure: no web framework, HTTP, cache or SDK imports"
+name = "Money math and push copy are pure: no web framework, HTTP, cache, queue or SDK imports"
 type = "forbidden"
-source_modules = ["receipts.allocation", "settle_up.splitting"]
+source_modules = [
+    "receipts.allocation",
+    "receipts.notifications",
+    "settle_up.splitting",
+]
 forbidden_modules = [
     "django",
     "ninja",
@@ -206,6 +237,9 @@ forbidden_modules = [
     "googletrans",
     "openai",
     "pydantic_ai",
+    "celery",
+    "redis",
+    "django_redis",
 ]
 
 [tool.deptry]
@@ -214,7 +248,7 @@ known_first_party = ["receipts", "settle_up", "settledown"]
 extend_exclude = [".*/tests/"]
 
 [tool.deptry.per_rule_ignores]
-# Used, but never imported: wired in by string in settings.py (corsheaders app,
-# django_redis cache backend), launched as a CLI (hypercorn), or kept on purpose
-# for a future Postgres backend (psycopg2-binary).
-DEP002 = ["django-cors-headers", "django-redis", "hypercorn", "psycopg2-binary"]
+# Used, but never imported: wired in by string in settings.py (corsheaders app),
+# launched as a CLI (hypercorn), or kept on purpose for a future Postgres
+# backend (psycopg2-binary).
+DEP002 = ["django-cors-headers", "hypercorn", "psycopg2-binary"]

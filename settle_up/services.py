@@ -65,8 +65,21 @@ class SettleUpClient:
         )
 
     def get_groups(self) -> list[SettleUpGroup]:
-        # v2: the cached value's shape changed (currency field added); entries
-        # pickled under the old key predate the attribute.
+        """The user's Settle Up groups, newest first, cached for about a day.
+
+        The cache key is ``v2`` because the cached value's shape changed (the
+        ``currency`` field was added); entries pickled under the old key predate
+        the attribute.
+
+        Each group is fetched through ``get_group``, so each document is cached
+        too and a later ``create_transaction`` gets a warm hit for its currency.
+        A group's currency is read tolerantly: one malformed group must not
+        break the whole listing, and strictness lives at transaction time.
+
+        Firebase answers keys in order and push ids sort by creation time, so
+        the reversed listing is newest first; the app files a new receipt in
+        the first group listed.
+        """
         cache_key = "settle_up_groups_v2"
 
         cached: list[SettleUpGroup] | None = cache.get(cache_key)
@@ -79,20 +92,14 @@ class SettleUpClient:
         groups_map = []
 
         for group_id in user_groups:
-            # Via get_group so each document is individually cached too - a
-            # later create_transaction then gets a warm hit for its currency.
             group = self._require_group(group_id)
             groups_map.append(
                 SettleUpGroup(
                     name=group["name"],
                     id=group_id,
-                    # Tolerant .get(): one malformed group must not break the
-                    # whole listing. Strictness lives at transaction time.
                     currency=group.get("convertedToCurrency"),
                 )
             )
-        # Newest first: Firebase answers keys in order and push ids sort by
-        # creation time. The app files a new receipt in the first group listed.
         groups_map = groups_map[::-1]
         cache.set(cache_key, timeout=86500, value=groups_map)
 
@@ -104,6 +111,10 @@ class SettleUpClient:
         Carries ``convertedToCurrency`` - the currency the group is configured
         in, which every transaction filed against it must use. Returns None for
         a nonexistent group (Firebase answers with null).
+
+        Firebase returns a truthy error body (``{"error": ...}``) on auth or
+        permission failures, which is not cached: caching it would pin the
+        failure for ~24h.
         """
         cache_key = f"{group_id}_settle_up_group"
 
@@ -112,8 +123,6 @@ class SettleUpClient:
             return cached
 
         group: dict[str, Any] | None = self._get(f"groups/{group_id}.json").json()
-        # Firebase returns a truthy error body ({"error": ...}) on auth or
-        # permission failures; caching it would pin the failure for ~24h.
         if isinstance(group, dict) and "name" in group:
             cache.set(cache_key, timeout=86500, value=group)
 
@@ -133,8 +142,10 @@ class SettleUpClient:
         Settle Up keeps a member who left the group, marked ``active: false``,
         which it documents as not to be included in new transactions; a member
         without the flag is active.
+
+        The cache key is ``v2`` because entries cached under the old key still
+        list deactivated members.
         """
-        # v2: entries cached under the old key still list deactivated members.
         cache_key = f"{group_id}_settle_up_users_v2"
 
         cached: list[SettleUpMember] | None = cache.get(cache_key)
@@ -183,9 +194,24 @@ class SettleUpClient:
         )
 
     def create_transaction(self, payload: TransactionPostIn) -> dict[str, Any]:
+        """File the receipt as one Settle Up expense and return Firebase's answer.
+
+        A receipt date without an offset is read as UTC; one with an offset is
+        already an instant, which ``timestamp()`` converts.
+
+        Shares can all be negative (a negative tax the tax check adds), so an
+        expense that no one owes is never filed.
+
+        The currency is read strictly, so money is never filed under a guessed
+        one. The identity exchange rate is correct because the expense is
+        denominated in the group's currency (Settle Up exposes no exchange-rates
+        endpoint).
+
+        Firebase answers a refused write (an expired token, a lost group
+        membership, a payload its rules reject) with a JSON error body that
+        parses as cleanly as a success, so the status is what tells them apart.
+        """
         if receipt_date := payload.receipt_date:
-            # A date without an offset is read as UTC; one with an offset is
-            # already an instant, which timestamp() converts.
             if receipt_date.tzinfo is None:
                 receipt_date = receipt_date.replace(tzinfo=UTC)
             date_time_ms = int(receipt_date.timestamp() * 1000)
@@ -208,14 +234,9 @@ class SettleUpClient:
             )
             if total_amt > 0
         ]
-        # Shares can all be negative (a negative tax the tax check adds):
-        # never file an expense that no one owes.
         if not for_whom:
             raise NothingToSplitError("Nothing to split: no member owes anything.")
 
-        # Strict: never file money under a guessed currency. The identity
-        # exchange rate is correct because the expense IS denominated in the
-        # group's currency (Settle Up exposes no exchange-rates endpoint).
         currency = self._require_group(payload.group_id)["convertedToCurrency"]
 
         transaction_payload: dict[str, Any] = {
@@ -243,9 +264,6 @@ class SettleUpClient:
             params=self.auth_params,
             timeout=settings.UPSTREAM_HTTP_TIMEOUT,
         )
-        # Firebase answers a refused write (an expired token, a lost group
-        # membership, a payload its rules reject) with a JSON error body that
-        # parses as cleanly as a success, so the status is what tells them apart.
         if not response.ok:
             raise SettleUpWriteError(response.status_code, response.text)
 

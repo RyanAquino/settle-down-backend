@@ -24,3 +24,38 @@ services:
       REDIS_URL: redis://redis:6379/1
     depends_on:
       - redis
+  # Reads the photos the app accepted (background scans) and sends the pushes.
+  # Same image and settings as the app; the broker is REDIS_URL's server on
+  # database 2.
+  worker:
+    build: .
+    restart: always
+    # Celery answers SIGTERM with a warm shutdown: it takes no more messages,
+    # waits for the scans being read, and puts back the retries it holds for
+    # later. A scan ends within the hard time limit (CELERY_TASK_TIME_LIMIT,
+    # 300 s), so the grace period sits half a minute above it, and
+    # settledown/tests/test_celery.py pins the two together. With Docker's
+    # own grace period (10 s, or what the daemon is set to) every stop,
+    # restart and rebuild killed the scans being read, and the broker hands a
+    # killed worker's messages out again only after its visibility timeout
+    # (15 minutes).
+    stop_grace_period: 330s
+    command:
+      - uv
+      - run
+      - --no-sync
+      - celery
+      - -A
+      - settledown
+      - worker
+      - --concurrency
+      - "2"
+      - --loglevel
+      - INFO
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      REDIS_URL: redis://redis:6379/1
+    depends_on:
+      - redis

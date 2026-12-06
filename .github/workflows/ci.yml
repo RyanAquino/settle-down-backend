@@ -53,6 +53,24 @@ jobs:
   test:
     name: Test (100% coverage)
     runs-on: ubuntu-latest
+    # The tests marked redis run the scan store's Lua scripts and fencing
+    # against this Redis; REQUIRE_REDIS turns their skip into a failure.
+    # It is published on 6380, never the app's default 6379, so REDIS_URL and
+    # the broker stay unreachable here and a test that forgets to mock the
+    # cache or the broker fails, as it would without any Redis.
+    services:
+      redis:
+        image: redis:8@sha256:56a1737794e36c3ebe8a4544a8ab421af3ab1a6488fb2238aec228c404933fed
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 15
+    env:
+      REDIS_TEST_URL: redis://localhost:6380/15
+      REQUIRE_REDIS: "1"
     steps:
       - uses: actions/checkout@v7.0.1
         with:
