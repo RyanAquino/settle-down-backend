@@ -10,7 +10,8 @@ it watches the key, reads it, decides here, and writes what was decided only
 if the key did not change since the read. A decision is a pure function from
 what was read (a ``Scan``, or a push token) and the call's arguments to a
 ``Decided``: the call's answer and the ``Writes`` that go with it, or none.
-Nothing a decision does can reach Redis while the key is watched.
+Nothing a decision does can reach Redis while the key is watched. ``lookup``
+writes nothing, so it answers alone, on a scan read with no watch.
 """
 
 import math
@@ -244,6 +245,176 @@ def _disposable_photo(scan: ServedScan) -> str | None:
     return None
 
 
+def _scan_status(status: str | None) -> TypeIs[ScanStatus]:
+    """Whether ``status`` is one a scan the calls answer with can have."""
+    return status in SCAN_STATUSES
+
+
+def _record(fields: Mapping[str, str]) -> ScanRecord:
+    """A scan with a status, as the calls answer with it.
+
+    Raises ``ScanDeletedError`` for a tombstone, and ``ValueError`` for a
+    status no writer stores.
+    """
+    status = fields.get("status")
+    if status == "deleted":
+        raise ScanDeletedError
+    if not _scan_status(status):
+        raise ValueError(f"Unknown scan status {status!r}")
+    return ScanRecord(
+        status=status,
+        captured_at=_required(fields, "captured_at"),
+        receipt_json=fields.get("result"),
+    )
+
+
+def _past_deadline(scan: Scan) -> bool:
+    """Whether a ``processing`` scan's claim has ended: its deadline has come,
+    or it has none."""
+    deadline = scan.fields.get("deadline_ms")
+    return deadline is None or scan.now_ms >= int(deadline)
+
+
+def _stuck(scan: Scan, requeue_after_ms: int) -> bool:
+    """Whether the scan needs a new message to be read.
+
+    A ``queued`` scan does when no message was recorded for it in
+    ``requeue_after_ms``, or ever, and a ``processing`` one when its claim
+    has ended. No other scan does.
+    """
+    fields = scan.fields
+    status = fields.get("status")
+    if status == "queued":
+        enqueued = fields.get("enqueued_ms")
+        return enqueued is None or scan.now_ms - int(enqueued) >= requeue_after_ms
+    if status == "processing":
+        return _past_deadline(scan)
+    return False
+
+
+def _known(scan: Scan, *, digest: str, requeue_after_ms: int) -> Accepted | None:
+    """An upload under the scan's ID, when it is known; None for a new ID.
+
+    A scan with no status is new: unknown, expired, or only reserved. A
+    tombstone raises ``ScanDeletedError``, before the digest is compared,
+    since it has none, and a scan with another digest, or none, raises
+    ``ScanConflictError``. Any other scan is a replay, which asks for a
+    message when it is stuck.
+    """
+    fields = scan.fields
+    status = fields.get("status")
+    if status is None:
+        return None
+    if status == "deleted":
+        raise ScanDeletedError
+    if fields.get("digest") != digest:
+        raise ScanConflictError
+    return Accepted(
+        record=_record(fields),
+        created=False,
+        needs_message=_stuck(scan, requeue_after_ms),
+    )
+
+
+def recognise(
+    scan: Scan, *, digest: str, requeue_after_ms: int, reserve_ms: int
+) -> Decided[Accepted | None]:
+    """An upload under a known ID (see ``_known``), or a new ID reserved.
+
+    A new ID is reserved for ``reserve_ms``: a hash with no status, which
+    every call reads as unknown. Reserving one again starts its time again.
+    """
+    known = _known(scan, digest=digest, requeue_after_ms=requeue_after_ms)
+    if known is not None:
+        return Decided(known)
+    return Decided(None, Writes(put={"reserved_ms": scan.now_ms}, expire_ms=reserve_ms))
+
+
+def accept(
+    scan: ServedScan,
+    *,
+    digest: str,
+    photo_url: str,
+    photo_id: str,
+    captured_at: str,
+    captured_label: str | None,
+    ttl_ms: int,
+    requeue_after_ms: int,
+) -> Decided[Accepted]:
+    """Store a new scan, ``queued`` for ``ttl_ms``, or answer a known ID.
+
+    A known ID is answered as ``recognise`` answers it, and nothing is
+    written. Any other replaces what is at the key, a reservation or
+    nothing: the scan keeps its photo's reference, the capture time (and how
+    the phone shows it, when it sent that), no claim yet, and the run ID of
+    the Redis process serving the call, which alone may name its photo.
+    """
+    known = _known(scan, digest=digest, requeue_after_ms=requeue_after_ms)
+    if known is not None:
+        return Decided(known)
+    put: dict[str, str | int] = {
+        "status": "queued",
+        "digest": digest,
+        "photo_url": photo_url,
+        "photo_id": photo_id,
+        "captured_at": captured_at,
+        "attempts": 0,
+        "created_ms": scan.now_ms,
+        "redis_run_id": scan.run_id,
+    }
+    if captured_label:
+        put["captured_label"] = captured_label
+    return Decided(
+        Accepted(
+            record=ScanRecord(
+                status="queued", captured_at=captured_at, receipt_json=None
+            ),
+            created=True,
+            needs_message=True,
+        ),
+        Writes(drop=True, put=put, expire_ms=ttl_ms),
+    )
+
+
+def lookup(scan: Scan, *, requeue_after_ms: int) -> tuple[ScanRecord, bool] | None:
+    """A scan and whether it is stuck; None for one with no status.
+
+    It writes nothing. Raises ``ScanDeletedError`` for a tombstone.
+    """
+    if scan.fields.get("status") is None:
+        return None
+    return _record(scan.fields), _stuck(scan, requeue_after_ms)
+
+
+def confirm(scan: Scan) -> Decided[ScanRecord | None]:
+    """Record that a message for the scan was just published.
+
+    A ``queued`` scan records when, and a ``processing`` one whose claim has
+    ended goes back to ``queued`` first, losing its claim. Any other scan is
+    left as it is. None for a scan with no status, and ``ScanDeletedError``
+    for a tombstone.
+    """
+    fields = scan.fields
+    if fields.get("status") is None:
+        return Decided(None)
+    record = _record(fields)
+    if record.status == "processing" and _past_deadline(scan):
+        return Decided(
+            ScanRecord(
+                status="queued",
+                captured_at=record.captured_at,
+                receipt_json=record.receipt_json,
+            ),
+            Writes(
+                put={"status": "queued", "enqueued_ms": scan.now_ms},
+                remove=("fence", "deadline_ms", "task_id"),
+            ),
+        )
+    if record.status == "queued":
+        return Decided(record, Writes(put={"enqueued_ms": scan.now_ms}))
+    return Decided(record)
+
+
 def claim(
     scan: ServedScan, *, task_id: str, fence: str, hold_ms: int
 ) -> Decided[Claim | Held | AlreadyFinished | None]:
@@ -349,6 +520,23 @@ def commit(
         Writes(
             put=put,
             remove=("fence", "deadline_ms", "task_id"),
+            expire_ms=ttl_ms,
+        ),
+    )
+
+
+def delete(scan: ServedScan, *, ttl_ms: int) -> Decided[Discarded]:
+    """Leave a tombstone for ``ttl_ms`` in place of whatever is at the key.
+
+    The answer is the scan as it was: its status, None for one with no
+    status, and its photo as ``_disposable_photo`` names it. A tombstone is
+    written again, and its time starts again.
+    """
+    return Decided(
+        Discarded(status=scan.fields.get("status"), photo_id=_disposable_photo(scan)),
+        Writes(
+            drop=True,
+            put={"status": "deleted", "deleted_ms": scan.now_ms},
             expire_ms=ttl_ms,
         ),
     )

@@ -1,16 +1,18 @@
 """The scan store: its Python side with Redis mocked, then its calls on a real Redis.
 
-The mocked tests pin how replies are read and which keys and arguments each
-script gets, and what each transaction sends, on a scripted Redis that records
-it (``transacted``). The tests marked ``redis`` run the Lua scripts and the
+The mocked tests pin what each call reads, writes and answers, on a scripted
+Redis that records what its transactions send (``transacted``) and what
+``lookup`` reads (``read_at_once``). What each call decides, state by state,
+is in ``test_scan_decisions.py``. The tests marked ``redis`` run the
 transactions themselves: accepting, replays, conflicts, tombstones, fencing,
-lazy requeueing, and what another client, a dropped connection or a stalled
-Redis does to a transaction (see ``conftest.py`` for the Redis they need).
+lazy requeueing, and what another client, a dropped connection, a lost reply
+or a stalled Redis does to a transaction (see ``conftest.py`` for the Redis
+they need).
 """
 
 import time
 from contextlib import contextmanager
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 from urllib.parse import urlencode, urlsplit
 
 import pytest
@@ -52,38 +54,6 @@ STATE = f"scan:{OWNER}:{SCAN_ID}"
 PHOTO_URL = "https://res.cloudinary.com/demo/image/upload/v1/abc.jpg"
 PHOTO_ID = "abc"
 TOKEN = f"push-token:{OWNER}"
-
-
-class ScriptedRedis:
-    """A Redis client whose Lua scripts answer with canned replies, or raise
-    the canned error."""
-
-    def __init__(self, *replies):
-        self.replies = list(replies)
-        self.calls = []
-
-    def register_script(self, source):
-        def run(keys, args):
-            self.calls.append((source, keys, args))
-            reply = self.replies.pop(0)
-            if isinstance(reply, Exception):
-                raise reply
-            return reply
-
-        return run
-
-
-@pytest.fixture
-def scripted():
-    """Answers the next scripts in order; ``scripted(*replies)``."""
-    with patch("receipts.scan_store.get_redis_connection") as connection:
-
-        def answer(*replies):
-            client = ScriptedRedis(*replies)
-            connection.return_value = client
-            return client
-
-        yield answer
 
 
 class Dropped:
@@ -227,185 +197,6 @@ def _accept(digest="digest-1", captured_label=None):
     )
 
 
-class TestRecogniseReplies:
-    @override_settings(SCAN_REQUEUE_AFTER=600)
-    def test_a_new_id(self, scripted):
-        """It is reserved for the time its photo takes to be hosted."""
-        client = scripted([b"new"])
-
-        assert scan_store.recognise(OWNER, SCAN_ID, digest="digest-1") is None
-        ((source, keys, args),) = client.calls
-        assert source is scan_store._RECOGNISE
-        assert (keys, args) == (
-            [STATE],
-            ["digest-1", 600_000, scan_store.RESERVATION_SECONDS * 1000],
-        )
-
-    @pytest.mark.parametrize(
-        ("reply", "accepted"),
-        [
-            (
-                [b"replay", 0, b"ready", CAPTURED_AT.encode(), b"{}"],
-                Accepted(ScanRecord("ready", CAPTURED_AT, "{}"), False, False),
-            ),
-            (
-                [b"replay", 1, b"queued", CAPTURED_AT.encode(), None],
-                Accepted(ScanRecord("queued", CAPTURED_AT, None), False, True),
-            ),
-        ],
-    )
-    def test_a_replay(self, scripted, reply, accepted):
-        scripted(reply)
-
-        assert scan_store.recognise(OWNER, SCAN_ID, digest="digest-1") == accepted
-
-    @pytest.mark.parametrize(
-        ("reply", "error"),
-        [([b"deleted"], ScanDeletedError), ([b"conflict"], ScanConflictError)],
-    )
-    def test_refusals(self, scripted, reply, error):
-        scripted(reply)
-
-        with pytest.raises(error):
-            scan_store.recognise(OWNER, SCAN_ID, digest="digest-1")
-
-
-class TestAcceptReplies:
-    @override_settings(SCAN_RESULT_TTL=60, SCAN_REQUEUE_AFTER=600)
-    def test_a_new_scan(self, scripted):
-        client = scripted([b"accepted", 1, b"queued", CAPTURED_AT.encode(), None])
-
-        accepted = _accept()
-
-        assert accepted == Accepted(
-            record=ScanRecord(
-                status="queued", captured_at=CAPTURED_AT, receipt_json=None
-            ),
-            created=True,
-            needs_message=True,
-        )
-        ((source, keys, args),) = client.calls
-        assert source is scan_store._ACCEPT
-        assert keys == [STATE]
-        assert args == [
-            "digest-1",
-            PHOTO_URL,
-            PHOTO_ID,
-            CAPTURED_AT,
-            "",
-            60_000,
-            600_000,
-        ]
-
-    def test_a_new_scan_keeps_how_the_phone_shows_its_capture_time(self, scripted):
-        client = scripted([b"accepted", 1, b"queued", CAPTURED_AT.encode(), None])
-
-        _accept(captured_label="7:05 PM")
-
-        ((_, _, args),) = client.calls
-        assert args[4] == "7:05 PM"
-
-    def test_an_id_taken_in_the_meantime_is_a_replay(self, scripted):
-        scripted(
-            [b"replay", 0, b"ready", CAPTURED_AT.encode(), b'{"en_shop_name": "X"}']
-        )
-
-        accepted = _accept()
-
-        assert accepted == Accepted(
-            record=ScanRecord(
-                status="ready",
-                captured_at=CAPTURED_AT,
-                receipt_json='{"en_shop_name": "X"}',
-            ),
-            created=False,
-            needs_message=False,
-        )
-
-    @pytest.mark.parametrize(
-        ("reply", "error"),
-        [([b"deleted"], ScanDeletedError), ([b"conflict"], ScanConflictError)],
-    )
-    def test_refusals(self, scripted, reply, error):
-        scripted(reply)
-
-        with pytest.raises(error):
-            _accept()
-
-    def test_an_unknown_status_is_an_error(self, scripted):
-        scripted([b"replay", 0, b"archived", CAPTURED_AT.encode(), None])
-
-        with pytest.raises(ValueError, match="archived"):
-            _accept()
-
-
-class TestLookupAndConfirmReplies:
-    @override_settings(SCAN_REQUEUE_AFTER=600)
-    def test_lookup(self, scripted):
-        client = scripted([b"queued", CAPTURED_AT.encode(), None, 1])
-
-        record, stuck = scan_store.lookup(OWNER, SCAN_ID)
-
-        assert record == ScanRecord("queued", CAPTURED_AT, None)
-        assert stuck is True
-        ((source, keys, args),) = client.calls
-        assert source is scan_store._LOOKUP
-        assert (keys, args) == ([STATE], [600_000])
-
-    def test_lookup_of_an_unknown_scan(self, scripted):
-        scripted([None, None, None, 0])
-
-        with pytest.raises(KeyError):
-            scan_store.lookup(OWNER, SCAN_ID)
-
-    def test_lookup_of_a_deleted_scan(self, scripted):
-        scripted([b"deleted", None, None, 0])
-
-        with pytest.raises(ScanDeletedError):
-            scan_store.lookup(OWNER, SCAN_ID)
-
-    def test_confirm(self, scripted):
-        client = scripted([b"processing", CAPTURED_AT.encode(), None])
-
-        record = scan_store.confirm(OWNER, SCAN_ID)
-
-        assert record == ScanRecord("processing", CAPTURED_AT, None)
-        ((source, keys, args),) = client.calls
-        assert source is scan_store._CONFIRM
-        assert (keys, args) == ([STATE], [])
-
-    def test_confirm_of_a_scan_that_expired(self, scripted):
-        scripted([None, None, None])
-
-        with pytest.raises(KeyError):
-            scan_store.confirm(OWNER, SCAN_ID)
-
-    def test_confirm_of_a_deleted_scan(self, scripted):
-        scripted([b"deleted", None, None])
-
-        with pytest.raises(ScanDeletedError):
-            scan_store.confirm(OWNER, SCAN_ID)
-
-
-class TestDeleteReplies:
-    @override_settings(SCAN_RESULT_TTL=60)
-    @pytest.mark.parametrize(
-        ("reply", "discarded"),
-        [
-            ([b"queued", PHOTO_ID.encode()], Discarded("queued", PHOTO_ID)),
-            ([b"deleted", None], Discarded("deleted", None)),
-            ([None, None], Discarded(None, None)),
-        ],
-    )
-    def test_delete(self, scripted, reply, discarded):
-        client = scripted(reply)
-
-        assert scan_store.delete(OWNER, SCAN_ID) == discarded
-        ((source, keys, args),) = client.calls
-        assert source is scan_store._DELETE
-        assert (keys, args) == ([STATE], [60_000])
-
-
 def _hash(**fields):
     """A scan's hash as redis-py reads it, every name and value in bytes."""
     return {name.encode(): str(value).encode() for name, value in fields.items()}
@@ -446,6 +237,290 @@ CLAIMED_HASH = {
 }
 """``QUEUED_HASH`` claimed by ``task-1`` under ``fence-1``, with 359 001 ms of
 its claim left."""
+TOMBSTONE_HASH = _hash(status="deleted", deleted_ms=1)
+RESERVED_HASH = _hash(reserved_ms=1_779_999_990_123)
+"""An ID ``recognise`` reserved 10 s before ``NOW_MS``."""
+NEW_SCAN = {
+    "status": "queued",
+    "digest": "digest-1",
+    "photo_url": PHOTO_URL,
+    "photo_id": PHOTO_ID,
+    "captured_at": CAPTURED_AT,
+    "attempts": 0,
+    "created_ms": NOW_MS,
+    "redis_run_id": RUN_ID,
+}
+"""What ``_accept`` stores at ``NOW_MS``, on the Redis process ``RUN_ID``."""
+
+
+class TestUploadCalls:
+    """Recognising and accepting an upload, as transactions on a scripted
+    Redis: what each reads, writes and answers. What each decides, state by
+    state, is in ``test_scan_decisions.py``."""
+
+    def test_a_new_id_is_reserved_while_its_photo_is_hosted(self, transacted):
+        """For a minute, which bounds what a failed upload leaves."""
+        transaction = transacted({})
+
+        assert scan_store.recognise(OWNER, SCAN_ID, digest="digest-1") is None
+        assert transaction.sent == [
+            *READ_SCAN,
+            ("MULTI",),
+            ("HSET", STATE, {"reserved_ms": NOW_MS}),
+            ("PEXPIRE", STATE, 60_000),
+            ("EXEC",),
+        ]
+
+    @override_settings(SCAN_REQUEUE_AFTER=600)
+    @pytest.mark.parametrize(
+        ("enqueued_ms", "needs_message"),
+        [(1_779_999_400_123, True), (1_779_999_400_124, False)],
+    )
+    def test_a_known_id_is_a_replay_that_writes_nothing(
+        self, transacted, enqueued_ms, needs_message
+    ):
+        """It asks for a message once none was recorded for 600 s: 600 000 ms
+        before ``NOW_MS``, and not 599 999."""
+        transaction = transacted({**QUEUED_HASH, **_hash(enqueued_ms=enqueued_ms)})
+
+        replay = scan_store.recognise(OWNER, SCAN_ID, digest="digest-1")
+
+        assert replay == Accepted(
+            ScanRecord("queued", CAPTURED_AT, None),
+            created=False,
+            needs_message=needs_message,
+        )
+        assert transaction.sent == [*READ_SCAN, ("UNWATCH",)]
+
+    @pytest.mark.parametrize(
+        ("stored", "error"),
+        [
+            (TOMBSTONE_HASH, ScanDeletedError),
+            ({**QUEUED_HASH, **_hash(digest="digest-2")}, ScanConflictError),
+        ],
+    )
+    def test_a_deleted_id_or_another_photo_is_refused(self, transacted, stored, error):
+        """By either call, with nothing written."""
+        recognising = transacted(stored)
+        with pytest.raises(error):
+            scan_store.recognise(OWNER, SCAN_ID, digest="digest-1")
+
+        accepting = transacted(stored)
+        with pytest.raises(error):
+            _accept()
+
+        assert recognising.sent == READ_SCAN
+        assert accepting.sent == [*READ_SCAN, ("INFO", "server")]
+
+    @override_settings(SCAN_RESULT_TTL=60)
+    @pytest.mark.parametrize(
+        ("captured_label", "stored"),
+        [(None, {}), ("7:05 PM", {"captured_label": "7:05 PM"})],
+    )
+    def test_a_new_scan_takes_the_place_of_its_reservation(
+        self, transacted, captured_label, stored
+    ):
+        """It reads which Redis process serves it, and keeps that run ID, and
+        how the phone shows the capture time when it sent that. It is kept
+        for the result TTL and asks for its first message."""
+        transaction = transacted(RESERVED_HASH)
+
+        accepted = _accept(captured_label=captured_label)
+
+        assert accepted == Accepted(
+            ScanRecord("queued", CAPTURED_AT, None), created=True, needs_message=True
+        )
+        assert transaction.sent == [
+            *READ_SCAN,
+            ("INFO", "server"),
+            ("MULTI",),
+            ("DEL", STATE),
+            ("HSET", STATE, {**NEW_SCAN, **stored}),
+            ("PEXPIRE", STATE, 60_000),
+            ("EXEC",),
+        ]
+
+    def test_an_id_taken_meanwhile_is_a_replay(self, transacted):
+        """Another upload of the photo stored the scan between this one's read
+        and its write, so Redis applied nothing, and the second read finds
+        that scan: nothing is written, and the caller destroys its photo."""
+        transaction = transacted(
+            RESERVED_HASH, QUEUED_HASH, faults={"EXEC": [_changed()]}
+        )
+
+        replay = _accept()
+
+        assert replay == Accepted(
+            ScanRecord("queued", CAPTURED_AT, None), created=False, needs_message=True
+        )
+        assert transaction.sent[9:] == [*READ_SCAN, ("INFO", "server"), ("UNWATCH",)]
+
+    def test_an_accept_whose_reply_was_lost_is_not_decided_again(self, transacted):
+        """Redis may have stored the scan, and a second decision would read it
+        as another upload's and answer a replay: the caller would destroy the
+        photo of the scan it had just stored."""
+        error = redis.ConnectionError("Connection closed by server.")
+        transaction = transacted(RESERVED_HASH, faults={"EXEC": [Dropped(error)]})
+
+        with pytest.raises(redis.ConnectionError) as raised:
+            _accept()
+
+        assert raised.value is error
+        assert _reads(transaction) == 1
+
+    def test_an_unknown_status_is_an_error(self, transacted):
+        transacted({**QUEUED_HASH, **_hash(status="archived")})
+
+        with pytest.raises(ValueError, match="archived"):
+            _accept()
+
+
+@pytest.fixture
+def read_at_once():
+    """Answers ``lookup``'s reading on a scripted Redis: ``read_at_once(stored)``.
+
+    It gives the client, whose pipeline answers its ``EXEC`` with ``stored``
+    and ``CLOCK``, and records what it is given.
+    """
+    with patch("receipts.scan_store.get_redis_connection") as connection:
+
+        def script(stored):
+            client = connection.return_value
+            reading = client.pipeline.return_value.__enter__.return_value
+            reading.execute.return_value = [stored, CLOCK]
+            return client
+
+        yield script
+
+
+class TestLookupAndConfirmCalls:
+    """Looking a scan up, which only reads, and recording a message, as a
+    transaction, on a scripted Redis."""
+
+    @override_settings(SCAN_REQUEUE_AFTER=600)
+    @pytest.mark.parametrize(
+        ("enqueued_ms", "stuck"),
+        [(1_779_999_400_123, True), (1_779_999_400_124, False)],
+    )
+    def test_a_lookup_reads_the_scan_and_the_clock_in_one_round_trip(
+        self, read_at_once, enqueued_ms, stuck
+    ):
+        """One ``MULTI``/``EXEC``, which a pipeline made with no arguments
+        sends, and no ``WATCH``: it writes nothing."""
+        client = read_at_once({**QUEUED_HASH, **_hash(enqueued_ms=enqueued_ms)})
+
+        assert scan_store.lookup(OWNER, SCAN_ID) == (
+            ScanRecord("queued", CAPTURED_AT, None),
+            stuck,
+        )
+        client.pipeline.assert_called_once_with()
+        reading = client.pipeline.return_value.__enter__.return_value
+        assert reading.mock_calls == [call.hgetall(STATE), call.time(), call.execute()]
+
+    @pytest.mark.parametrize("stored", [{}, RESERVED_HASH])
+    def test_a_lookup_of_an_unknown_or_reserved_scan(self, read_at_once, stored):
+        read_at_once(stored)
+
+        with pytest.raises(KeyError):
+            scan_store.lookup(OWNER, SCAN_ID)
+
+    def test_a_lookup_of_a_deleted_scan(self, read_at_once):
+        read_at_once(TOMBSTONE_HASH)
+
+        with pytest.raises(ScanDeletedError):
+            scan_store.lookup(OWNER, SCAN_ID)
+
+    @pytest.mark.parametrize(
+        ("stored", "record", "written"),
+        [
+            (
+                QUEUED_HASH,
+                ScanRecord("queued", CAPTURED_AT, None),
+                [
+                    ("MULTI",),
+                    ("HSET", STATE, {"enqueued_ms": NOW_MS}),
+                    ("EXEC",),
+                ],
+            ),
+            (
+                {**CLAIMED_HASH, **_hash(deadline_ms=NOW_MS)},
+                ScanRecord("queued", CAPTURED_AT, None),
+                [
+                    ("MULTI",),
+                    ("HSET", STATE, {"status": "queued", "enqueued_ms": NOW_MS}),
+                    ("HDEL", STATE, "fence", "deadline_ms", "task_id"),
+                    ("EXEC",),
+                ],
+            ),
+            (
+                CLAIMED_HASH,
+                ScanRecord("processing", CAPTURED_AT, None),
+                [("UNWATCH",)],
+            ),
+        ],
+    )
+    def test_a_confirm_records_the_message_on_a_scan_waiting_for_one(
+        self, transacted, stored, record, written
+    ):
+        """A queued scan, and a processing one whose claim ended, which goes
+        back to the queue; a live claim is left alone."""
+        transaction = transacted(stored)
+
+        assert scan_store.confirm(OWNER, SCAN_ID) == record
+        assert transaction.sent == [*READ_SCAN, *written]
+
+    @pytest.mark.parametrize("stored", [{}, RESERVED_HASH])
+    def test_a_confirm_of_an_unknown_or_reserved_scan(self, transacted, stored):
+        """It expired before its message was recorded: nothing is written."""
+        transaction = transacted(stored)
+
+        with pytest.raises(KeyError):
+            scan_store.confirm(OWNER, SCAN_ID)
+
+        assert transaction.sent == [*READ_SCAN, ("UNWATCH",)]
+
+    def test_a_confirm_of_a_deleted_scan(self, transacted):
+        transaction = transacted(TOMBSTONE_HASH)
+
+        with pytest.raises(ScanDeletedError):
+            scan_store.confirm(OWNER, SCAN_ID)
+
+        assert transaction.sent == READ_SCAN
+
+
+class TestDeleteCalls:
+    """Deleting a scan, as a transaction on a scripted Redis."""
+
+    @override_settings(SCAN_RESULT_TTL=60)
+    @pytest.mark.parametrize(
+        ("stored", "discarded"),
+        [
+            (QUEUED_HASH, Discarded("queued", PHOTO_ID)),
+            (
+                {**QUEUED_HASH, **_hash(redis_run_id="0" * 40)},
+                Discarded("queued", None),
+            ),
+            (TOMBSTONE_HASH, Discarded("deleted", None)),
+            ({}, Discarded(None, None)),
+        ],
+    )
+    def test_a_delete_leaves_a_tombstone_for_the_result_ttl(
+        self, transacted, stored, discarded
+    ):
+        """It reads which Redis process serves it, so it names the photo only
+        of a scan that process stored."""
+        transaction = transacted(stored)
+
+        assert scan_store.delete(OWNER, SCAN_ID) == discarded
+        assert transaction.sent == [
+            *READ_SCAN,
+            ("INFO", "server"),
+            ("MULTI",),
+            ("DEL", STATE),
+            ("HSET", STATE, {"status": "deleted", "deleted_ms": NOW_MS}),
+            ("PEXPIRE", STATE, 60_000),
+            ("EXEC",),
+        ]
 
 
 class TestWorkerCalls:
@@ -745,47 +820,6 @@ MISCONF = (
     "writes if RDB snapshotting fails (stop-writes-on-bgsave-error option). "
     "Please check the Redis logs for details about the RDB error."
 )
-BY_SCRIPT = " script: e4228a82399894809b92e145aa5752a882d80e14, on @user_script:64."
-BY_SCRIPT_ON_REDIS_6 = (
-    "Error running script (call to f_86604c3fefb328f6174c861884a72d242935746f): "
-    "@user_script:1: @user_script: 1: -"
-)
-REFUSED_WRITES = [
-    redis.ResponseError(MISCONF),
-    redis.ResponseError(MISCONF + BY_SCRIPT),
-    redis.ResponseError("NOREPLICAS Not enough good replicas to write."),
-    redis.ResponseError("NOREPLICAS Not enough good replicas to write." + BY_SCRIPT),
-    redis.ReadOnlyError("You can't write against a read only replica."),
-    redis.ReadOnlyError("You can't write against a read only replica." + BY_SCRIPT),
-    redis.ResponseError(
-        BY_SCRIPT_ON_REDIS_6 + "READONLY You can't write against a read only replica."
-    ),
-    redis.ResponseError(
-        BY_SCRIPT_ON_REDIS_6 + "NOREPLICAS Not enough good replicas to write."
-    ),
-    redis.ResponseError(BY_SCRIPT_ON_REDIS_6 + MISCONF),
-]
-"""What redis-py raised for a refused write on a real Redis 6.2, 7.0, 7.2 and
-8, from a plain command and from a script. Redis 7 and later put the script
-after the error; Redis 6 wraps the error in the script's, which costs
-``READONLY`` its exception type."""
-FAULTS = [
-    redis.ResponseError(
-        "WRONGTYPE Operation against a key holding the wrong kind of value"
-    ),
-    redis.ResponseError(
-        "user_script:3: attempt to compare nil with number" + BY_SCRIPT
-    ),
-    redis.ResponseError(
-        "Error running script (call to f_86604c3fefb328f6174c861884a72d242935746f): "
-        "@user_script:3: user_script:3: attempt to compare nil with number"
-    ),
-    redis.ResponseError("unknown command 'MISCONF', with args beginning with: "),
-    redis.ResponseError("value is not an integer or out of range: -READONLY "),
-    redis.OutOfMemoryError("command not allowed when used memory > 'maxmemory'."),
-]
-"""Errors that are the call's own fault, or that no retry of it is known to
-get past, with two that only mention a refusal's code."""
 MISCONF_ON_REDIS_6 = (
     "MISCONF Redis is configured to save RDB snapshots, but it is currently "
     "not able to persist on disk. Commands that may modify the data set are "
@@ -795,6 +829,25 @@ MISCONF_ON_REDIS_6 = (
 )
 NOREPLICAS = "NOREPLICAS Not enough good replicas to write."
 READONLY = "You can't write against a read only replica."
+REFUSED_WRITES = [
+    redis.ResponseError(MISCONF),
+    redis.ResponseError(MISCONF_ON_REDIS_6),
+    redis.ResponseError(NOREPLICAS),
+    redis.ReadOnlyError(READONLY),
+]
+"""What redis-py raised for a write refused to a plain command, on a real Redis
+6 and 8: ``MISCONF`` in either one's words, ``NOREPLICAS``, and ``READONLY``,
+which keeps its code only as its exception type."""
+FAULTS = [
+    redis.ResponseError(
+        "WRONGTYPE Operation against a key holding the wrong kind of value"
+    ),
+    redis.ResponseError("unknown command 'MISCONF', with args beginning with: "),
+    redis.ResponseError("value is not an integer or out of range: -READONLY "),
+    redis.OutOfMemoryError("command not allowed when used memory > 'maxmemory'."),
+]
+"""Errors that are the call's own fault, or that no retry of it is known to
+get past, with two that only mention a refusal's code."""
 IN_A_TRANSACTION = (
     f"Command # 1 (HSET {STATE} status ready...) of pipeline caused error: "
 )
@@ -836,35 +889,31 @@ class TestRefusedWrites:
     """A write Redis refuses for now is told apart from a call that is at fault."""
 
     @pytest.mark.parametrize("error", REFUSED_WRITES)
-    def test_a_refused_write_is_raised_as_such_by_a_script(self, scripted, error):
-        scripted(error)
-
-        with pytest.raises(WritesRefusedError) as raised:
-            scan_store.delete(OWNER, SCAN_ID)
-
-        assert raised.value.__cause__ is error
-        assert str(raised.value) == str(error)
-
-    @pytest.mark.parametrize("error", REFUSED_WRITES)
     def test_a_refused_write_is_raised_as_such_by_a_command(self, error):
+        """In Redis's own words, which a plain command's error is."""
         client = MagicMock()
         client.set.side_effect = error
         client.delete.side_effect = error
         with patch("receipts.scan_store.get_redis_connection", return_value=client):
-            with pytest.raises(WritesRefusedError):
+            with pytest.raises(WritesRefusedError) as raised:
                 scan_store.set_push_token(OWNER, "ExponentPushToken[a]")
             with pytest.raises(WritesRefusedError):
                 scan_store.forget_push_token(OWNER)
 
-    @pytest.mark.parametrize("error", FAULTS)
-    def test_any_other_answer_is_raised_as_it_is(self, scripted, error):
-        scripted(error)
+        assert raised.value.__cause__ is error
+        assert str(raised.value) == str(error)
 
-        with pytest.raises(redis.ResponseError) as raised:
-            scan_store.delete(OWNER, SCAN_ID)
+    @pytest.mark.parametrize("error", FAULTS)
+    def test_any_other_answer_to_a_command_is_raised_as_it_is(self, error):
+        client = MagicMock()
+        client.set.side_effect = error
+        with (
+            patch("receipts.scan_store.get_redis_connection", return_value=client),
+            pytest.raises(redis.ResponseError) as raised,
+        ):
+            scan_store.set_push_token(OWNER, "ExponentPushToken[a]")
 
         assert raised.value is error
-        assert not isinstance(error, WritesRefusedError)
 
     @pytest.mark.parametrize(("error", "words"), REFUSED_TRANSACTIONS)
     def test_a_refused_write_is_raised_as_such_by_a_transaction(
@@ -897,11 +946,15 @@ class TestRefusedWrites:
     @pytest.mark.parametrize(
         "error", [redis.ConnectionError("reset"), redis.TimeoutError("slow")]
     )
-    def test_a_redis_that_cannot_be_reached_is_raised_as_it_is(self, scripted, error):
-        scripted(error)
-
-        with pytest.raises(type(error)) as raised:
-            scan_store.delete(OWNER, SCAN_ID)
+    def test_a_redis_that_cannot_be_reached_is_raised_as_it_is(self, error):
+        """By a command; a transaction's are in ``TestTransactions``."""
+        client = MagicMock()
+        client.set.side_effect = error
+        with (
+            patch("receipts.scan_store.get_redis_connection", return_value=client),
+            pytest.raises(type(error)) as raised,
+        ):
+            scan_store.set_push_token(OWNER, "ExponentPushToken[a]")
 
         assert raised.value is error
 
@@ -1739,10 +1792,9 @@ class TestRefusedWritesOnRedis:
     def test_every_write_is_refused_as_such_and_changes_nothing(
         self, redis_db, refusing_writes, code
     ):
-        """A script meets the refusal at its first write, after its reads, and
-        a transaction at its first queued write, which discards it, so neither
-        has changed anything by then. A call with nothing to write is answered
-        as ever."""
+        """A transaction meets the refusal at its first queued write, after
+        its reads, which discards it, so it has changed nothing by then. A
+        call with nothing to write is answered as ever."""
         _accept_real()
         _claim()
         scan_store.set_push_token(OWNER, "ExponentPushToken[a]")
@@ -1871,6 +1923,44 @@ def _on_read(before=None, after=None, read="_token"):
         yield values
 
 
+@contextmanager
+def _exec_reply_lost():
+    """Lose Redis's reply to the ``EXEC`` of a transaction that is about to
+    write, as a connection that fails while it reads that reply does.
+
+    Yields ``lose(transaction)``, to call on the transaction once it has
+    read, and the replies lost. The watching connection reads the reply
+    (so Redis has applied the transaction) and puts it aside, then waits on
+    the socket for it as for a reply that never came, which times out: the
+    error is redis-py's own, raised where it reads the reply, and handled by
+    redis-py as it handles any. The connection is given its reads back at
+    once, and in any case when the block ends, since the pool keeps it.
+    """
+    replies = []
+    patched = []
+
+    def lose(transaction):
+        connection = transaction.connection
+        read = connection.read_response
+
+        def reading(*args, **kwargs):
+            reply = read(*args, **kwargs)
+            if not isinstance(reply, list):
+                return reply
+            del connection.read_response
+            replies.append(reply)
+            return read(timeout=0.05)
+
+        connection.read_response = reading
+        patched.append(connection)
+
+    try:
+        yield lose, replies
+    finally:
+        for connection in patched:
+            vars(connection).pop("read_response", None)
+
+
 def _once(act):
     """``act`` around the first read only, also when ``act`` reads itself."""
     acted = False
@@ -1911,7 +2001,8 @@ def _cache_with(**options):
 class TestTransactionsOnRedis:
     """What can come between a transaction's read and its write: another
     client, a dropped connection, a Redis that stalls. The transaction is the
-    push token's compare-and-delete, whose read acts at that moment."""
+    push token's compare-and-delete, whose read acts at that moment. A stall
+    is also put in the way of ``lookup``'s one reading."""
 
     def test_a_token_registered_between_the_read_and_the_write_is_kept(self, redis_db):
         """The phone's new token changes the key, so Redis applies none of
@@ -2034,6 +2125,24 @@ class TestTransactionsOnRedis:
         assert len(tokens) == reads
         assert scan_store.push_token(OWNER) == stored
 
+    def test_a_redis_that_stalls_fails_a_lookup_in_one_socket_timeout(
+        self, redis_db, pause_redis
+    ):
+        """``lookup`` reads in one ``MULTI``/``EXEC`` and watches nothing, so
+        nothing is sent after its reply times out."""
+        timeout = 0.5
+        _accept_real()
+
+        with _cache_with(socket_timeout=timeout, socket_connect_timeout=timeout):
+            assert _lookup_real()[0].status == "queued"
+            pause_redis(3 * timeout)
+            paused_at = time.monotonic()
+            with pytest.raises(redis.TimeoutError):
+                _lookup_real()
+            waited = time.monotonic() - paused_at
+
+        assert timeout <= waited < 1.5 * timeout
+
     def test_a_connection_redis_py_may_replace_is_refused(self, redis_db):
         """A health check with a retry, as a ``REDIS_URL`` query can ask for:
         redis-py would answer a failed check by sending the transaction on a
@@ -2054,7 +2163,7 @@ class TestTransactionsOnRedis:
 @pytest.mark.redis
 class TestScanTransactionsOnRedis:
     """What comes between a scan call's read and its write on the real Redis:
-    another call on the same scan, or the scan's expiry."""
+    another call on the same scan, the scan's expiry, or a lost reply."""
 
     def test_a_scan_claimed_between_the_read_and_the_write_stays_claimed(
         self, redis_db
@@ -2098,9 +2207,10 @@ class TestScanTransactionsOnRedis:
     def test_a_scan_deleted_between_the_read_and_the_write_stays_deleted(
         self, redis_db
     ):
-        """The delete is still a Lua script, and a script's write changes the
-        watched key as any client's does: the commit applies nothing, reads
-        the tombstone, and loses."""
+        """The phone's delete changes the scan, so Redis applies none of the
+        commit, which reads the scan again, finds the tombstone, and loses.
+        The delete's own read, of the scan still processing, comes between
+        the commit's two."""
         _accept_real()
         _claim()
         meanwhile = []
@@ -2115,9 +2225,124 @@ class TestScanTransactionsOnRedis:
 
         assert meanwhile == [Discarded("processing", PHOTO_ID)]
         assert committed is False
-        assert [scan.fields["status"] for scan in scans] == ["processing", "deleted"]
+        assert [scan.fields["status"] for scan in scans] == [
+            "processing",
+            "processing",
+            "deleted",
+        ]
         assert redis_db.hgetall(STATE).keys() == {b"status", b"deleted_ms"}
         assert redis_db.pttl(STATE) > 0
+
+    def test_a_scan_committed_between_a_delete_s_read_and_its_write_keeps_its_photo(
+        self, redis_db
+    ):
+        """The worker's commit changes the scan, so Redis applies none of the
+        delete, which reads the scan again and says it was ready: the caller
+        keeps a receipt's photo, which the first read, of a scan still
+        processing, would have had it destroy."""
+        _accept_real()
+        _claim()
+        meanwhile = []
+
+        def the_worker_commits(_transaction):
+            meanwhile.append(
+                scan_store.commit(
+                    OWNER, SCAN_ID, fence="fence-1", status="ready", receipt_json="{}"
+                )
+            )
+
+        with _on_read(after=_once(the_worker_commits), read="_served_scan") as scans:
+            discarded = scan_store.delete(OWNER, SCAN_ID)
+
+        assert meanwhile == [True]
+        assert discarded == Discarded("ready", PHOTO_ID)
+        assert [scan.fields["status"] for scan in scans] == ["processing", "ready"]
+        assert redis_db.hgetall(STATE).keys() == {b"status", b"deleted_ms"}
+
+    def test_the_second_of_two_uploads_of_a_photo_is_a_replay(self, redis_db):
+        """Both found the ID new and hosted the photo. The first one's accept
+        changes the reservation between the second's read and its write, so
+        Redis applies none of the second's, which reads the scan again and
+        answers a replay: the scan keeps the first upload's photo, and the
+        second upload destroys its own."""
+        assert _recognise_real() is None
+        first_url = "https://res.cloudinary.com/demo/image/upload/v1/first.jpg"
+        meanwhile = []
+
+        def the_first_upload_accepts(_transaction):
+            meanwhile.append(
+                scan_store.accept(
+                    OWNER,
+                    SCAN_ID,
+                    digest="digest-1",
+                    photo_url=first_url,
+                    photo_id="first",
+                    captured_at=CAPTURED_AT,
+                    captured_label=None,
+                )
+            )
+
+        with _on_read(
+            after=_once(the_first_upload_accepts), read="_served_scan"
+        ) as scans:
+            second = _accept_real()
+
+        queued = ScanRecord("queued", CAPTURED_AT, None)
+        assert meanwhile == [Accepted(queued, created=True, needs_message=True)]
+        assert second == Accepted(queued, created=False, needs_message=True)
+        assert [scan.fields.get("status") for scan in scans] == [None, None, "queued"]
+        state = redis_db.hgetall(STATE)
+        assert (state[b"photo_url"], state[b"photo_id"]) == (
+            first_url.encode(),
+            b"first",
+        )
+
+    def test_an_accept_whose_reply_was_lost_stores_the_scan_once(self, redis_db):
+        """Redis applied it, and only the reply was lost, which redis-py
+        raises as a ``WatchError``. Decided again, the accept would read the
+        scan it stored as another upload's and answer a replay, and the
+        upload would destroy that scan's photo. The failure is raised
+        instead, after one decision, and the upload's retry is the replay.
+
+        This pins redis-py's own handling of a connection that fails while
+        it reads ``EXEC``'s reply, on every upgrade (``_exec_reply_lost``)."""
+        assert _recognise_real() is None
+
+        with (
+            _exec_reply_lost() as (lose_the_reply, replies),
+            _on_read(after=_once(lose_the_reply), read="_served_scan") as scans,
+            pytest.raises(redis.TimeoutError),
+        ):
+            _accept_real()
+
+        assert replies == [[1, 8, 1]], "Redis deleted the reservation, set 8 fields"
+        assert [scan.fields.get("status") for scan in scans] == [None]
+        state = redis_db.hgetall(STATE)
+        assert (state[b"status"], state[b"photo_id"]) == (b"queued", PHOTO_ID.encode())
+        assert _recognise_real() == Accepted(
+            ScanRecord("queued", CAPTURED_AT, None), created=False, needs_message=True
+        )
+
+    def test_a_scan_that_expires_before_its_message_is_recorded_stays_gone(
+        self, redis_db
+    ):
+        """Its expiry changes the watched key, so Redis applies none of the
+        confirm, which would have made a hash of ``enqueued_ms`` alone, with
+        no expiry, for good. Read again, the scan is unknown."""
+        _accept_real()
+        redis_db.pexpire(STATE, 100)
+
+        def outlive_the_scan(_transaction):
+            time.sleep(0.25)
+
+        with (
+            _on_read(after=_once(outlive_the_scan), read="_scan") as scans,
+            pytest.raises(KeyError),
+        ):
+            _confirm_real()
+
+        assert [scan.fields.get("status") for scan in scans] == ["queued", None]
+        assert redis_db.pttl(STATE) == -2
 
     def test_a_push_claimed_between_the_read_and_the_write_stays_claimed(
         self, finished_scan

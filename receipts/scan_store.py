@@ -8,16 +8,24 @@ message is only a hint to look at a scan; what happens to it is decided here.
 The types the calls answer with live in ``receipts.scan_decisions``, which
 talks to nothing, and are re-exported here.
 
-Every change is atomic. What the worker does to a scan (``claim``,
-``release``, ``commit``) and to its push (``claim_push``, ``commit_push``,
-``release_push``), and forgetting a push token only while it is unchanged,
-are each one transaction (``_transact``): the key is watched and read, the
-call is decided in ``receipts.scan_decisions``, and its writes are applied
-only if the key did not change, or expire, since the read. Every other change
-to a scan is one Lua script. Every timestamp comes from Redis's own clock
-(``TIME``), so the web service and the worker never compare clocks. A Redis
-that answers but takes no writes for now raises ``WritesRefusedError`` from
-any call with something to write, before the call has changed anything.
+Every change is atomic. Each call that may change a scan, and forgetting a
+push token only while it is unchanged, is one transaction (``_transact``):
+the key is watched and read, the call is decided in
+``receipts.scan_decisions``, and its writes are applied only if the key did
+not change, or expire, since the read. ``lookup`` only reads, and reads the
+scan and the clock together, in one ``MULTI``/``EXEC``. Every timestamp comes
+from Redis's own clock (``TIME``), so the web service and the worker never
+compare clocks. A Redis that answers but takes no writes for now raises
+``WritesRefusedError`` from any call with something to write, before the call
+has changed anything.
+
+A transaction costs a round trip for each command it sends before it decides
+(``WATCH``, then each read), and one more for its writes, which go out with
+``MULTI`` and ``EXEC`` together, or for the ``UNWATCH`` of a call with nothing
+to write: four for a scan call, five for one that also reads the Redis run ID
+(``accept``, ``claim``, ``delete``), and three for the push token. A Redis
+that stops answering still fails the call in one socket timeout (see
+``_transact``).
 
 A key that expires between a transaction's read and its write must make Redis
 refuse the write, or the write would make the key again, with no expiry.
@@ -76,7 +84,7 @@ and ``delete`` leave ``photo_id`` out for any other.
 """
 
 import re
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import cast
 
@@ -182,154 +190,18 @@ class ContendedError(redis.WatchError):
     """
 
 
-_LUA_HELPERS = """
-local function now()
-  local t = redis.call('TIME')
-  return tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
-end
-
-local function record(key)
-  return redis.call('HMGET', key, 'status', 'captured_at', 'result')
-end
-
-local function stuck(key, at, requeue_after)
-  local f = redis.call('HMGET', key, 'status', 'enqueued_ms', 'deadline_ms')
-  if f[1] == 'queued' then
-    return (not f[2]) or at - tonumber(f[2]) >= requeue_after
-  end
-  if f[1] == 'processing' then
-    return (not f[3]) or at >= tonumber(f[3])
-  end
-  return false
-end
-
-local function run_id()
-  return string.match(redis.call('INFO', 'server'), 'run_id:(%x+)')
-end
-
-local function disposable_photo(key)
-  local f = redis.call('HMGET', key, 'photo_id', 'redis_run_id')
-  if f[1] and f[2] == run_id() then
-    return f[1]
-  end
-  return false
-end
-
-local function known(key, digest, at, requeue_after)
-  local status = redis.call('HGET', key, 'status')
-  if not status then
-    return nil
-  end
-  if status == 'deleted' then
-    return {'deleted'}
-  end
-  if redis.call('HGET', key, 'digest') ~= digest then
-    return {'conflict'}
-  end
-  local again = stuck(key, at, requeue_after) and 1 or 0
-  local r = record(key)
-  return {'replay', again, r[1], r[2], r[3]}
-end
-"""
-"""Shared by the scripts below. ``now()`` is Redis's clock in milliseconds,
-``run_id()`` the running Redis process's ID, ``disposable_photo`` a scan's
-photo ID only when that process stored the scan, and ``known`` answers an
-upload under a known ID, or returns nil for a new one."""
-
-_RECOGNISE = _LUA_HELPERS + """
-local key = KEYS[1]
-local digest, requeue_after, reserve_ms = ARGV[1], tonumber(ARGV[2]), ARGV[3]
-local at = now()
-local found = known(key, digest, at, requeue_after)
-if found then
-  return found
-end
-redis.call('HSET', key, 'reserved_ms', at)
-redis.call('PEXPIRE', key, reserve_ms)
-return {'new'}
-"""
-"""Returns ``{'new'}`` for an unknown ID, after reserving it, and otherwise
-what ``known`` does: ``{'deleted'}``, ``{'conflict'}`` or ``{'replay',
-needs_message, status, captured_at, result}``."""
-
-_ACCEPT = _LUA_HELPERS + """
-local key = KEYS[1]
-local digest, photo_url, photo_id = ARGV[1], ARGV[2], ARGV[3]
-local captured_at, captured_label = ARGV[4], ARGV[5]
-local ttl_ms, requeue_after = ARGV[6], tonumber(ARGV[7])
-local at = now()
-local found = known(key, digest, at, requeue_after)
-if found then
-  return found
-end
-redis.call('DEL', key)
-redis.call('HSET', key,
-  'status', 'queued', 'digest', digest, 'photo_url', photo_url,
-  'photo_id', photo_id, 'captured_at', captured_at, 'attempts', 0,
-  'created_ms', at, 'redis_run_id', run_id())
-if captured_label ~= '' then
-  redis.call('HSET', key, 'captured_label', captured_label)
-end
-redis.call('PEXPIRE', key, ttl_ms)
-local r = record(key)
-return {'accepted', 1, r[1], r[2], r[3]}
-"""
-"""Returns ``{'accepted', 1, status, captured_at, result}`` for a new scan, and
-otherwise what ``_RECOGNISE`` returns for a known ID."""
-
-_LOOKUP = _LUA_HELPERS + """
-local r = record(KEYS[1])
-local again = stuck(KEYS[1], now(), tonumber(ARGV[1])) and 1 or 0
-return {r[1], r[2], r[3], again}
-"""
-
-_CONFIRM = _LUA_HELPERS + """
-local status = redis.call('HGET', KEYS[1], 'status')
-if not status or status == 'deleted' then
-  return {status, false, false}
-end
-local at = now()
-if status == 'processing' then
-  local deadline = redis.call('HGET', KEYS[1], 'deadline_ms')
-  if not deadline or at >= tonumber(deadline) then
-    redis.call('HSET', KEYS[1], 'status', 'queued')
-    redis.call('HDEL', KEYS[1], 'fence', 'deadline_ms', 'task_id')
-    status = 'queued'
-  end
-end
-if status == 'queued' then
-  redis.call('HSET', KEYS[1], 'enqueued_ms', at)
-end
-return record(KEYS[1])
-"""
-
-_DELETE = _LUA_HELPERS + """
-local key = KEYS[1]
-local ttl_ms = ARGV[1]
-local at = now()
-local before = {redis.call('HGET', key, 'status'), disposable_photo(key)}
-redis.call('DEL', key)
-redis.call('HSET', key, 'status', 'deleted', 'deleted_ms', at)
-redis.call('PEXPIRE', key, ttl_ms)
-return before
-"""
-"""Returns ``{status, photo_id}`` as the scan was before the delete, with no
-``photo_id`` for a scan an earlier Redis process stored."""
-
-
 _REFUSED_WRITE = re.compile(
-    r"(?:Error running script .*: -|Transaction discarded because of: )?"
-    r"(?:MISCONF|NOREPLICAS|READONLY) "
+    r"(?:Transaction discarded because of: )?(?:MISCONF|NOREPLICAS|READONLY) "
 )
 """How Redis words a write it refuses for now, where redis-py has no exception
 for it. ``MISCONF`` and ``NOREPLICAS`` have none, and their code starts the
-message. Redis 6 words what a script met as ``Error running script (...): ...:
--READONLY ...``, which hides the code redis-py goes by, so there a script on a
-replica raises a plain ``ResponseError`` as well. A transaction meets the
-refusal at its first queued write, and redis-py raises that write's error
-after its own ``_PIPELINE_ERROR``. One that starts refusing after the writes
-were queued discards the transaction at ``EXEC``, as ``Transaction discarded
-because of: <the refusal>`` (an ``ExecAbortError``, even for ``READONLY``)."""
+message; ``READONLY`` is a ``ReadOnlyError``. A transaction meets the refusal
+at its first queued write, which discards it, and redis-py raises that write's
+error after its own ``_PIPELINE_ERROR``, a ``ReadOnlyError`` still for
+``READONLY``. One that Redis starts refusing after its writes were queued is
+discarded at ``EXEC``, as ``Transaction discarded because of: <the refusal>``:
+an ``ExecAbortError`` whatever the refusal, which is why ``READONLY`` is
+worded here too."""
 _PIPELINE_ERROR = " of pipeline caused error: "
 """What redis-py puts between a transaction's failed command, ``Command # n
 (<the command>)``, and Redis's error. The command is echoed with the key and
@@ -438,13 +310,13 @@ def _transact[Read, Answer](
     again would read the call's own write and answer as if another call had
     made it: an upload's ``accept`` would answer a replay, and the upload
     would destroy the photo of the scan it had just stored. So that failure
-    is raised as it is, an outcome as unknown as a lost script reply's, and
-    never decided again. ``redis.Redis.transaction`` retries every
+    is raised as it is, an outcome as unknown as any lost reply's, and never
+    decided again. ``redis.Redis.transaction`` retries every
     ``WatchError``, and without end, which is why it is not used.
 
     A Redis that stops answering fails the call in one socket timeout, as a
-    script call does, because ``_Transaction`` never connects again only to
-    unwatch a connection that failed. The upload's time limit in the app
+    single command does, because ``_Transaction`` never connects again only
+    to unwatch a connection that failed. The upload's time limit in the app
     counts one timeout for a Redis call. A connection redis-py could replace
     while it watches is refused before anything is read
     (``_refuse_replaceable``).
@@ -492,11 +364,6 @@ def _push_token_key(owner: str) -> str:
     return f"push-token:{owner}"
 
 
-def _run(script: str, keys: Sequence[str], args: Sequence[str | int]) -> object:
-    with _redis() as connection:
-        return connection.register_script(script)(keys=list(keys), args=list(args))
-
-
 def _hold_ms() -> int:
     """How long a claim lasts: until the run that took it is certainly over."""
     return (settings.CELERY_TASK_TIME_LIMIT + CLAIM_GRACE_SECONDS) * 1000
@@ -504,41 +371,6 @@ def _hold_ms() -> int:
 
 def _text(value: object) -> str:
     return value.decode() if isinstance(value, bytes) else str(value)
-
-
-def _record(status: object, captured_at: object, result: object) -> ScanRecord:
-    """A scan as the scripts return it; ``ScanDeletedError`` for a tombstone."""
-    text = _text(status)
-    if text == "deleted":
-        raise ScanDeletedError
-    if text not in SCAN_STATUSES:
-        raise ValueError(f"Unknown scan status {text!r}")
-    return ScanRecord(
-        status=text,
-        captured_at=_text(captured_at),
-        receipt_json=None if result is None else _text(result),
-    )
-
-
-def _reply(value: object) -> list[object]:
-    return list(cast(list[object], value))
-
-
-def _known(reply: list[object]) -> Accepted:
-    """A known ID as ``recognise`` and ``accept`` answer it, or a new scan.
-
-    Raises ``ScanDeletedError`` or ``ScanConflictError``.
-    """
-    outcome = _text(reply[0])
-    if outcome == "deleted":
-        raise ScanDeletedError
-    if outcome == "conflict":
-        raise ScanConflictError
-    return Accepted(
-        record=_record(*reply[2:5]),
-        created=outcome == "accepted",
-        needs_message=reply[1] == 1,
-    )
 
 
 def recognise(owner: str, scan_id: str, *, digest: str) -> Accepted | None:
@@ -553,20 +385,17 @@ def recognise(owner: str, scan_id: str, *, digest: str) -> Accepted | None:
     Raises ``ScanDeletedError`` or ``ScanConflictError`` (another photo under
     this ID).
     """
-    reply = _reply(
-        _run(
-            _RECOGNISE,
-            (_state_key(owner, scan_id),),
-            (
-                digest,
-                settings.SCAN_REQUEUE_AFTER * 1000,
-                RESERVATION_SECONDS * 1000,
-            ),
-        )
+    requeue_after_ms = settings.SCAN_REQUEUE_AFTER * 1000
+    return _transact(
+        _state_key(owner, scan_id),
+        _scan,
+        lambda scan: scan_decisions.recognise(
+            scan,
+            digest=digest,
+            requeue_after_ms=requeue_after_ms,
+            reserve_ms=RESERVATION_SECONDS * 1000,
+        ),
     )
-    if _text(reply[0]) == "new":
-        return None
-    return _known(reply)
 
 
 def accept(
@@ -588,22 +417,21 @@ def accept(
     Raises ``ScanDeletedError`` or ``ScanConflictError`` (another photo under
     this ID).
     """
-    return _known(
-        _reply(
-            _run(
-                _ACCEPT,
-                (_state_key(owner, scan_id),),
-                (
-                    digest,
-                    photo_url,
-                    photo_id,
-                    captured_at,
-                    captured_label or "",
-                    settings.SCAN_RESULT_TTL * 1000,
-                    settings.SCAN_REQUEUE_AFTER * 1000,
-                ),
-            )
-        )
+    ttl_ms = settings.SCAN_RESULT_TTL * 1000
+    requeue_after_ms = settings.SCAN_REQUEUE_AFTER * 1000
+    return _transact(
+        _state_key(owner, scan_id),
+        _served_scan,
+        lambda scan: scan_decisions.accept(
+            scan,
+            digest=digest,
+            photo_url=photo_url,
+            photo_id=photo_id,
+            captured_at=captured_at,
+            captured_label=captured_label,
+            ttl_ms=ttl_ms,
+            requeue_after_ms=requeue_after_ms,
+        ),
     )
 
 
@@ -613,16 +441,14 @@ def lookup(owner: str, scan_id: str) -> tuple[ScanRecord, bool]:
     Raises ``KeyError`` for an unknown or expired scan and ``ScanDeletedError``
     for a deleted one.
     """
-    status, captured_at, result, stuck = _reply(
-        _run(
-            _LOOKUP,
-            (_state_key(owner, scan_id),),
-            (settings.SCAN_REQUEUE_AFTER * 1000,),
-        )
+    with _redis() as client:
+        scan = _scan_at_once(client, _state_key(owner, scan_id))
+    found = scan_decisions.lookup(
+        scan, requeue_after_ms=settings.SCAN_REQUEUE_AFTER * 1000
     )
-    if status is None:
+    if found is None:
         raise KeyError(scan_id)
-    return _record(status, captured_at, result), stuck == 1
+    return found
 
 
 def confirm(owner: str, scan_id: str) -> ScanRecord:
@@ -632,12 +458,10 @@ def confirm(owner: str, scan_id: str) -> ScanRecord:
     Raises ``KeyError`` for an unknown or expired scan and ``ScanDeletedError``
     for a deleted one.
     """
-    status, captured_at, result = _reply(
-        _run(_CONFIRM, (_state_key(owner, scan_id),), ())
-    )
-    if status is None:
+    record = _transact(_state_key(owner, scan_id), _scan, scan_decisions.confirm)
+    if record is None:
         raise KeyError(scan_id)
-    return _record(status, captured_at, result)
+    return record
 
 
 def claim(
@@ -700,12 +524,11 @@ def delete(owner: str, scan_id: str) -> Discarded:
 
     The photo stays hosted: whether it goes is the caller's decision.
     """
-    status, photo_id = _reply(
-        _run(_DELETE, (_state_key(owner, scan_id),), (settings.SCAN_RESULT_TTL * 1000,))
-    )
-    return Discarded(
-        status=None if status is None else _text(status),
-        photo_id=None if photo_id is None else _text(photo_id),
+    ttl_ms = settings.SCAN_RESULT_TTL * 1000
+    return _transact(
+        _state_key(owner, scan_id),
+        _served_scan,
+        lambda scan: scan_decisions.delete(scan, ttl_ms=ttl_ms),
     )
 
 
@@ -753,7 +576,28 @@ def _scan(client: redis.Redis, key: str) -> Scan:
     them is applied only if the scan did not change, or expire, since.
     """
     fields = client.hgetall(key)
-    seconds, microseconds = client.time()
+    return _as_scan(fields, client.time())
+
+
+def _scan_at_once(client: redis.Redis, key: str) -> Scan:
+    """The scan at ``key`` and Redis's clock, read together in one round trip.
+
+    The two reads go in one ``MULTI``/``EXEC``, so no other client's command
+    comes between them, and with no ``WATCH``: a call that only reads has no
+    write to guard. Watching nothing, it fails in one socket timeout when
+    Redis stops answering, with nothing to unwatch.
+    """
+    with client.pipeline() as reading:
+        reading.hgetall(key)
+        reading.time()
+        fields, clock = reading.execute()
+    return _as_scan(fields, clock)
+
+
+def _as_scan(fields: Mapping[bytes | str, bytes | str], clock: tuple[int, int]) -> Scan:
+    """A scan's hash and Redis's ``TIME`` as the decisions read them: text,
+    and milliseconds."""
+    seconds, microseconds = clock
     return Scan(
         fields={_text(name): _text(value) for name, value in fields.items()},
         now_ms=seconds * 1000 + microseconds // 1000,
@@ -768,8 +612,8 @@ def _served_scan(client: redis.Redis, key: str) -> ServedScan:
     process that would apply the write: a restart or a failover in between
     closes the connection, and the call fails. redis-py reads an ID made of
     decimal digits alone as an int, which ``str`` gives back without its
-    leading zeros; a scan a Lua script stored under such an ID then names no
-    photo, which keeps the photo.
+    leading zeros. A scan an earlier version of the store kept that ID for in
+    full then names no photo, which keeps the photo.
     """
     scan = _scan(client, key)
     return ServedScan(

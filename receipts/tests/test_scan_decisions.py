@@ -8,20 +8,30 @@ meanwhile, a failed connection) is tested in ``test_scan_store.py``.
 import pytest
 
 from receipts.scan_decisions import (
+    Accepted,
     AlreadyFinished,
     Claim,
     Decided,
+    Discarded,
     FinishedScan,
     Held,
     PushHeld,
     Scan,
+    ScanConflictError,
+    ScanDeletedError,
+    ScanRecord,
     ServedScan,
     Writes,
+    accept,
     claim,
     claim_push,
     commit,
     commit_push,
+    confirm,
+    delete,
     forget_token,
+    lookup,
+    recognise,
     release,
     release_push,
 )
@@ -104,6 +114,344 @@ def _claimed(attempts, photo_id="abc"):
             }
         ),
     )
+
+
+REQUEUE_AFTER = 600_000
+"""How long a queued scan waits for its message before it is stuck (600 s)."""
+TOMBSTONE = {"status": "deleted", "deleted_ms": "999000"}
+NEW = [{}, {"reserved_ms": "999000"}]
+"""An unknown or expired scan, and a reservation: no status."""
+STUCK = [
+    (QUEUED, True),
+    ({**QUEUED, "enqueued_ms": "400000"}, True),
+    ({**QUEUED, "enqueued_ms": "400001"}, False),
+    (CLAIMED, False),
+    ({**CLAIMED, "deadline_ms": "1000001"}, False),
+    ({**CLAIMED, "deadline_ms": "1000000"}, True),
+    ({**CLAIMED, "deadline_ms": "999999"}, True),
+    ({k: v for k, v in CLAIMED.items() if k != "deadline_ms"}, True),
+    ({**QUEUED, "status": "ready", "enqueued_ms": "0", "deadline_ms": "0"}, False),
+    ({**QUEUED, "status": "needs_review"}, False),
+    ({**QUEUED, "status": "unreadable"}, False),
+    ({**QUEUED, "status": "failed"}, False),
+]
+"""Scans with a status, and whether each is stuck at ``NOW``: queued with no
+message recorded, or none for ``REQUEUE_AFTER`` or longer (600 000 ms at
+400 000, 599 999 at 400 001), or processing with its deadline come, or none.
+A finished scan never is, whatever it holds."""
+
+
+def _recognise(scan):
+    return recognise(
+        scan, digest="digest-1", requeue_after_ms=REQUEUE_AFTER, reserve_ms=60_000
+    )
+
+
+def _accept(scan, captured_label=None):
+    return accept(
+        scan,
+        digest="digest-1",
+        photo_url="https://res.cloudinary.com/demo/image/upload/v1/xyz.jpg",
+        photo_id="xyz",
+        captured_at="2026-11-29T08:00:00.000+09:00",
+        captured_label=captured_label,
+        ttl_ms=60_000,
+        requeue_after_ms=REQUEUE_AFTER,
+    )
+
+
+class TestRecognise:
+    """An upload under a known ID is answered from the scan; a new ID is
+    reserved."""
+
+    @pytest.mark.parametrize("fields", NEW)
+    def test_a_new_id_is_reserved(self, fields):
+        """A hash with no status, for 60 000 ms from now; a reservation is
+        reserved again, and its time starts again."""
+        assert _recognise(_scan(**fields)) == Decided(
+            None, Writes(put={"reserved_ms": 1_000_000}, expire_ms=60_000)
+        )
+
+    @pytest.mark.parametrize(("fields", "stuck"), STUCK)
+    def test_a_known_id_is_a_replay_that_asks_for_a_message_when_stuck(
+        self, fields, stuck
+    ):
+        """And nothing is written."""
+        assert _recognise(_scan(**fields)) == Decided(
+            Accepted(
+                ScanRecord(fields["status"], CAPTURED_AT, None),
+                created=False,
+                needs_message=stuck,
+            )
+        )
+
+    def test_a_replay_carries_the_receipt(self):
+        fields = {**QUEUED, "status": "ready", "result": '{"a": 1}'}
+
+        assert _recognise(_scan(**fields)).answer == Accepted(
+            ScanRecord("ready", CAPTURED_AT, '{"a": 1}'),
+            created=False,
+            needs_message=False,
+        )
+
+    @pytest.mark.parametrize(
+        "fields",
+        [TOMBSTONE, {**TOMBSTONE, "digest": "digest-2"}],
+    )
+    def test_a_deleted_id_stays_deleted(self, fields):
+        """Before the digest is compared: a tombstone has none, and is no
+        conflict."""
+        with pytest.raises(ScanDeletedError):
+            _recognise(_scan(**fields))
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {**QUEUED, "digest": "digest-2"},
+            {k: v for k, v in QUEUED.items() if k != "digest"},
+        ],
+    )
+    def test_another_photo_under_a_known_id_conflicts(self, fields):
+        with pytest.raises(ScanConflictError):
+            _recognise(_scan(**fields))
+
+    def test_a_status_nothing_writes_is_an_error(self):
+        with pytest.raises(ValueError, match="archived"):
+            _recognise(_scan(**{**QUEUED, "status": "archived"}))
+
+    def test_a_scan_without_its_capture_time_is_an_error(self):
+        """No writer stores one, and ``KeyError`` would read as an unknown scan."""
+        fields = {k: v for k, v in QUEUED.items() if k != "captured_at"}
+
+        with pytest.raises(ValueError, match="captured_at") as raised:
+            _recognise(_scan(**fields))
+
+        assert not isinstance(raised.value, KeyError)
+
+
+NEW_SCAN: dict[str, str | int] = {
+    "status": "queued",
+    "digest": "digest-1",
+    "photo_url": "https://res.cloudinary.com/demo/image/upload/v1/xyz.jpg",
+    "photo_id": "xyz",
+    "captured_at": "2026-11-29T08:00:00.000+09:00",
+    "attempts": 0,
+    "created_ms": 1_000_000,
+    "redis_run_id": RUN_ID,
+}
+"""What accepting the photo ``xyz`` stores, at ``NOW``, on the Redis process
+``RUN_ID``."""
+
+
+class TestAccept:
+    """A new scan is stored in place of what is at its key; a known ID is
+    answered as ``recognise`` answers it."""
+
+    @pytest.mark.parametrize(
+        "fields", [*NEW, {"reserved_ms": "999000", "redis_run_id": "run-0"}]
+    )
+    def test_a_new_scan_is_queued_for_the_result_ttl(self, fields):
+        """Whatever was at the key goes first, a reservation's time included,
+        and the scan asks for its first message. It keeps the run ID of the
+        Redis process serving the call, whatever the hash held."""
+        assert _accept(_served(**fields)) == Decided(
+            Accepted(
+                ScanRecord("queued", "2026-11-29T08:00:00.000+09:00", None),
+                created=True,
+                needs_message=True,
+            ),
+            Writes(drop=True, put=NEW_SCAN, expire_ms=60_000),
+        )
+
+    @pytest.mark.parametrize(
+        ("captured_label", "stored"),
+        [("7:05 PM", {"captured_label": "7:05 PM"}), (None, {}), ("", {})],
+    )
+    def test_the_capture_time_as_the_phone_shows_it_is_kept_when_sent(
+        self, captured_label, stored
+    ):
+        decided = _accept(_served(), captured_label=captured_label)
+
+        assert decided.writes == Writes(
+            drop=True, put={**NEW_SCAN, **stored}, expire_ms=60_000
+        )
+
+    @pytest.mark.parametrize(("fields", "stuck"), STUCK)
+    def test_an_id_known_since_the_recognise_is_a_replay(self, fields, stuck):
+        """Another upload took it first: nothing is written, and the answer is
+        that scan's, not this photo's."""
+        assert _accept(_served(**fields)) == Decided(
+            Accepted(
+                ScanRecord(fields["status"], CAPTURED_AT, None),
+                created=False,
+                needs_message=stuck,
+            )
+        )
+
+    def test_an_id_deleted_since_the_recognise_stays_deleted(self):
+        with pytest.raises(ScanDeletedError):
+            _accept(_served(**TOMBSTONE))
+
+    def test_another_photo_under_the_id_conflicts(self):
+        with pytest.raises(ScanConflictError):
+            _accept(_served(**{**QUEUED, "digest": "digest-2"}))
+
+
+class TestLookup:
+    """A scan and whether it is stuck, with nothing written."""
+
+    @pytest.mark.parametrize("fields", NEW)
+    def test_a_scan_with_no_status_is_not_found(self, fields):
+        assert lookup(_scan(**fields), requeue_after_ms=REQUEUE_AFTER) is None
+
+    @pytest.mark.parametrize(("fields", "stuck"), STUCK)
+    def test_a_scan_is_answered_with_whether_it_is_stuck(self, fields, stuck):
+        assert lookup(_scan(**fields), requeue_after_ms=REQUEUE_AFTER) == (
+            ScanRecord(fields["status"], CAPTURED_AT, None),
+            stuck,
+        )
+
+    @pytest.mark.parametrize("receipt", ['{"a": 1}', ""])
+    def test_a_scan_is_answered_with_its_receipt(self, receipt):
+        """As it is stored, even empty."""
+        fields = {**QUEUED, "status": "needs_review", "result": receipt}
+
+        assert lookup(_scan(**fields), requeue_after_ms=REQUEUE_AFTER) == (
+            ScanRecord("needs_review", CAPTURED_AT, receipt),
+            False,
+        )
+
+    def test_a_deleted_scan_is_an_error(self):
+        with pytest.raises(ScanDeletedError):
+            lookup(_scan(**TOMBSTONE), requeue_after_ms=REQUEUE_AFTER)
+
+    def test_a_status_nothing_writes_is_an_error(self):
+        with pytest.raises(ValueError, match="archived"):
+            lookup(
+                _scan(**{**QUEUED, "status": "archived"}),
+                requeue_after_ms=REQUEUE_AFTER,
+            )
+
+
+QUEUED_AGAIN = Writes(
+    put={"status": "queued", "enqueued_ms": 1_000_000},
+    remove=("fence", "deadline_ms", "task_id"),
+)
+"""What taking a claim that ended back writes, at ``NOW``."""
+
+
+class TestConfirm:
+    """A message just published is recorded on a scan waiting for one."""
+
+    @pytest.mark.parametrize("fields", [QUEUED, {**QUEUED, "enqueued_ms": "1"}])
+    def test_a_queued_scan_records_when(self, fields):
+        assert confirm(_scan(**fields)) == Decided(
+            ScanRecord("queued", CAPTURED_AT, None),
+            Writes(put={"enqueued_ms": 1_000_000}),
+        )
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {**CLAIMED, "deadline_ms": "1000000"},
+            {**CLAIMED, "deadline_ms": "999999"},
+            {k: v for k, v in CLAIMED.items() if k != "deadline_ms"},
+        ],
+    )
+    def test_a_claim_that_ended_goes_back_to_the_queue(self, fields):
+        """At or past its deadline, or with none: its fence can no longer
+        commit, and the scan is answered ``queued``. Its count of claims and
+        when it was taken stay."""
+        assert confirm(_scan(**fields)) == Decided(
+            ScanRecord("queued", CAPTURED_AT, None), QUEUED_AGAIN
+        )
+
+    @pytest.mark.parametrize(
+        ("fields", "record"),
+        [
+            (CLAIMED, ScanRecord("processing", CAPTURED_AT, None)),
+            (
+                {**CLAIMED, "deadline_ms": "1000001"},
+                ScanRecord("processing", CAPTURED_AT, None),
+            ),
+            (
+                {**QUEUED, "status": "ready", "result": '{"a": 1}'},
+                ScanRecord("ready", CAPTURED_AT, '{"a": 1}'),
+            ),
+            (
+                {**QUEUED, "status": "unreadable"},
+                ScanRecord("unreadable", CAPTURED_AT, None),
+            ),
+        ],
+    )
+    def test_any_other_scan_is_left_as_it_is(self, fields, record):
+        """A live claim, and a finished scan."""
+        assert confirm(_scan(**fields)) == Decided(record)
+
+    @pytest.mark.parametrize("fields", NEW)
+    def test_a_scan_with_no_status_is_not_found(self, fields):
+        assert confirm(_scan(**fields)) == Decided(None)
+
+    def test_a_deleted_scan_is_an_error(self):
+        with pytest.raises(ScanDeletedError):
+            confirm(_scan(**TOMBSTONE))
+
+    @pytest.mark.parametrize(
+        ("fields", "missing"),
+        [
+            ({**QUEUED, "status": "archived"}, "archived"),
+            (
+                {k: v for k, v in CLAIMED.items() if k != "captured_at"}
+                | {"deadline_ms": "1"},
+                "captured_at",
+            ),
+        ],
+    )
+    def test_a_scan_no_writer_makes_is_an_error_before_anything_is_written(
+        self, fields, missing
+    ):
+        with pytest.raises(ValueError, match=missing):
+            confirm(_scan(**fields))
+
+
+class TestDelete:
+    """Whatever is at the key becomes a tombstone, and the answer says what it
+    was."""
+
+    @pytest.mark.parametrize(
+        ("fields", "discarded"),
+        [
+            ({}, Discarded(None, None)),
+            ({"reserved_ms": "999000"}, Discarded(None, None)),
+            (TOMBSTONE, Discarded("deleted", None)),
+            (QUEUED, Discarded("queued", "abc")),
+            (CLAIMED, Discarded("processing", "abc")),
+            ({**QUEUED, "status": "ready"}, Discarded("ready", "abc")),
+            ({**QUEUED, "status": "archived"}, Discarded("archived", "abc")),
+            ({**QUEUED, "photo_id": ""}, Discarded("queued", "")),
+            ({**QUEUED, "redis_run_id": "run-0"}, Discarded("queued", None)),
+            (
+                {k: v for k, v in QUEUED.items() if k != "redis_run_id"},
+                Discarded("queued", None),
+            ),
+            (
+                {k: v for k, v in QUEUED.items() if k != "photo_id"},
+                Discarded("queued", None),
+            ),
+        ],
+    )
+    def test_a_tombstone_is_left_for_the_result_ttl(self, fields, discarded):
+        """The status as it was, whatever it was, and the photo only of a
+        scan the Redis process serving the call stored (an empty ID is still
+        one). A tombstone is written again."""
+        assert delete(_served(**fields), ttl_ms=60_000) == Decided(
+            discarded,
+            Writes(
+                drop=True,
+                put={"status": "deleted", "deleted_ms": 1_000_000},
+                expire_ms=60_000,
+            ),
+        )
 
 
 class TestForgetToken:
