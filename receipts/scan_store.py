@@ -8,11 +8,14 @@ message is only a hint to look at a scan; what happens to it is decided here.
 The types the calls answer with live in ``receipts.scan_decisions``, which
 talks to nothing, and are re-exported here.
 
-Every change is one Lua script, so it is atomic, and every timestamp comes
-from Redis's own clock (``TIME``), so the web service and the worker never
-compare clocks. A Redis that answers but takes no writes for now raises
-``WritesRefusedError`` from any call with something to write, before the call
-has changed anything.
+Every change is atomic. A change to a scan is one Lua script, and a push
+token that is forgotten only while it is unchanged is one transaction
+(``_transact``): the key is watched and read, the call is decided in
+``receipts.scan_decisions``, and its writes are applied only if the key did
+not change since the read. Every timestamp comes from Redis's own clock
+(``TIME``), so the web service and the worker never compare clocks. A Redis
+that answers but takes no writes for now raises ``WritesRefusedError`` from
+any call with something to write, before the call has changed anything.
 
 A scan keeps the run ID of the Redis process that stored it. Redis restarts
 from its last snapshot, which can hold a scan that finished since as still
@@ -66,20 +69,26 @@ and ``delete`` leave ``photo_id`` out for any other.
 
 import math
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import cast
 
 import redis
 from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
 from django_redis import get_redis_connection
+from redis.client import Pipeline
+from redis.connection import Connection
+from redis.typing import EncodableT, FieldT
 
+from receipts import scan_decisions
 from receipts.scan_decisions import (
     FINISHED_STATUSES,
     SCAN_STATUSES,
     Accepted,
     AlreadyFinished,
     Claim,
+    Decided,
     Discarded,
     FinishedScan,
     FinishedStatus,
@@ -89,6 +98,7 @@ from receipts.scan_decisions import (
     ScanDeletedError,
     ScanRecord,
     ScanStatus,
+    Writes,
 )
 
 __all__ = [
@@ -97,9 +107,11 @@ __all__ = [
     "PUSH_TOKEN_TTL_SECONDS",
     "RESERVATION_SECONDS",
     "SCAN_STATUSES",
+    "TRANSACTION_TRIES",
     "Accepted",
     "AlreadyFinished",
     "Claim",
+    "ContendedError",
     "Discarded",
     "FinishedScan",
     "FinishedStatus",
@@ -131,6 +143,12 @@ RESERVATION_SECONDS = 60
 """How long ``recognise`` reserves a new ID; a scan accepted after it expired
 is stored all the same, so it only bounds what a failed upload leaves."""
 CLAIM_GRACE_SECONDS = 60
+TRANSACTION_TRIES = 5
+"""How many times a transaction reads, decides and writes before it gives up on
+a key that keeps changing under it (``ContendedError``). More than the clients
+that ever write one scan at once: its upload, a status check, a delete, the
+worker reading it and the one sending its push. On Redis 6 a key that expired
+just before the read costs one try."""
 
 
 class WritesRefusedError(redis.ResponseError):
@@ -143,6 +161,15 @@ class WritesRefusedError(redis.ResponseError):
     met it, and it passes when Redis takes writes again, so a caller can treat
     it as a Redis it cannot reach. Any other ``ResponseError`` is a fault in
     the call itself.
+    """
+
+
+class ContendedError(redis.WatchError):
+    """The key changed between the read and the write, on every try.
+
+    Other clients wrote it ``TRANSACTION_TRIES`` times in a row, and nothing of
+    the call was written, so the call can be made again. It passes, as a Redis
+    that cannot be reached does: few clients ever write one key at once.
     """
 
 
@@ -383,37 +410,172 @@ return before
 """Returns ``{status, photo_id}`` as the scan was before the delete, with no
 ``photo_id`` for a scan an earlier Redis process stored."""
 
-_DELETE_IF_UNCHANGED = """
-if redis.call('GET', KEYS[1]) == ARGV[1] then
-  return redis.call('DEL', KEYS[1])
-end
-return 0
-"""
-
 
 _REFUSED_WRITE = re.compile(
-    r"(?:Error running script .*: -)?(?:MISCONF|NOREPLICAS|READONLY) "
+    r"(?:Error running script .*: -|Transaction discarded because of: )?"
+    r"(?:MISCONF|NOREPLICAS|READONLY) "
 )
 """How Redis words a write it refuses for now, where redis-py has no exception
 for it. ``MISCONF`` and ``NOREPLICAS`` have none, and their code starts the
 message. Redis 6 words what a script met as ``Error running script (...): ...:
 -READONLY ...``, which hides the code redis-py goes by, so there a script on a
-replica raises a plain ``ResponseError`` as well."""
+replica raises a plain ``ResponseError`` as well. A transaction meets the
+refusal at its first queued write, and redis-py raises that write's error
+after its own ``_PIPELINE_ERROR``. One that starts refusing after the writes
+were queued discards the transaction at ``EXEC``, as ``Transaction discarded
+because of: <the refusal>`` (an ``ExecAbortError``, even for ``READONLY``)."""
+_PIPELINE_ERROR = " of pipeline caused error: "
+"""What redis-py puts between a transaction's failed command, ``Command # n
+(<the command>)``, and Redis's error. The command is echoed with the key and
+up to 100 characters of what it writes, so the last occurrence is the one
+before Redis's own words."""
 
 
 @contextmanager
 def _redis() -> Iterator[redis.Redis]:
     """The Redis connection, for one scan store call.
 
-    A write Redis refuses for now is raised as ``WritesRefusedError``, and
-    every other error as it is.
+    A write Redis refuses for now is raised as ``WritesRefusedError``, in
+    Redis's own words: the command redis-py echoes before a transaction's
+    error is left out, since it holds the key, with the owner and the scan
+    ID, and what was written, and the error is logged. Every other error is
+    raised as it is.
     """
     try:
         yield cast(redis.Redis, get_redis_connection())
     except redis.ResponseError as error:
-        if isinstance(error, redis.ReadOnlyError) or _REFUSED_WRITE.match(str(error)):
-            raise WritesRefusedError(str(error)) from error
+        said = str(error).rpartition(_PIPELINE_ERROR)[2]
+        if isinstance(error, redis.ReadOnlyError) or _REFUSED_WRITE.match(said):
+            raise WritesRefusedError(said) from error
         raise
+
+
+class _Transaction(Pipeline):
+    """A transaction on the scan store's Redis that never waits on it twice.
+
+    redis-py's ``reset`` sends ``UNWATCH`` whenever the pipeline still
+    watches, and it resets the pipeline after a command fails, again when
+    ``execute`` ends and again when the ``with`` block does. A connection that
+    failed is already closed, so each of those connects to a Redis that
+    stopped answering and waits another socket timeout for it: measured, a
+    stalled Redis held a call three timeouts, and the connection was never
+    given back to the pool. A closed connection has no watch left to end, and
+    closing one ends its watch, so this ``reset`` closes a connection that
+    still watches instead of unwatching it, and never talks to Redis.
+    """
+
+    def __init__(self, client: redis.Redis) -> None:
+        super().__init__(
+            client.connection_pool,
+            client.response_callbacks,
+            transaction=True,
+            shard_hint=None,
+        )
+
+    def reset(self) -> None:  # type: ignore[override]
+        """Close a connection that still watches, then give it back to the pool.
+
+        mypy holds this to the ``RESET`` command of redis-py's command mixins,
+        which ``Pipeline.reset`` already shadows.
+        """
+        if self.watching and self.connection is not None:
+            self.connection.disconnect()
+            self.watching = False
+        super().reset()
+
+
+def _refuse_replaceable(connection: Connection) -> None:
+    """Refuse a watching connection that redis-py may replace with another.
+
+    With a health check (``health_check_interval``) and a retry, redis-py
+    answers a failed check by sending the next command on a new connection,
+    which watches nothing, and says nothing of it: the transaction would
+    write on a stale read. The project's cache turns on neither, but
+    ``REDIS_URL`` can turn on both, so the connection that watches is checked
+    as redis-py built it.
+    """
+    interval = connection.health_check_interval
+    retries = connection.retry.get_retries()
+    if interval and retries:
+        raise ImproperlyConfigured(
+            "The scan store needs Redis connections that are never replaced "
+            "while they watch a key, but these check their health "
+            f"(health_check_interval={interval}) and retry ({retries} "
+            "retries), so redis-py answers a failed check by sending the "
+            "transaction on a new connection that watches nothing. Set "
+            "health_check_interval to 0, or drop the retries (retry_on_timeout, "
+            "retry_on_error, retry), in REDIS_URL or the cache's "
+            "CONNECTION_POOL_KWARGS."
+        )
+
+
+def _transact[Read, Answer](
+    key: str,
+    read: Callable[[redis.Redis, str], Read],
+    decide: Callable[[Read], Decided[Answer]],
+) -> Answer:
+    """Decide a call on what ``read`` finds at ``key``, and write it atomically.
+
+    Each try watches the key, reads it on the watching connection, decides,
+    and sends the decision's writes in one ``MULTI``/``EXEC``, which Redis
+    applies only if the key did not change since the watch. When it did
+    (another client wrote it, or it expired), ``EXEC`` answers nil and
+    nothing was applied, so the call reads and decides again, at most
+    ``TRANSACTION_TRIES`` times, and then raises ``ContendedError``. A
+    decision with nothing to write sends no ``EXEC``: the watch is ended and
+    the connection given back, so a Redis that refuses writes still answers
+    such a call.
+
+    A ``WatchError`` is not always a lost watch. redis-py raises one, with the
+    failure as its context, when the connection fails while it watches, also
+    after Redis applied the ``EXEC`` and only its reply was lost. Deciding
+    again would read the call's own write and answer as if another call had
+    made it: an upload's ``accept`` would answer a replay, and the upload
+    would destroy the photo of the scan it had just stored. So that failure
+    is raised as it is, an outcome as unknown as a lost script reply's, and
+    never decided again. ``redis.Redis.transaction`` retries every
+    ``WatchError``, and without end, which is why it is not used.
+
+    A Redis that stops answering fails the call in one socket timeout, as a
+    script call does, because ``_Transaction`` never connects again only to
+    unwatch a connection that failed. The upload's time limit in the app
+    counts one timeout for a Redis call. A connection redis-py could replace
+    while it watches is refused before anything is read
+    (``_refuse_replaceable``).
+    """
+    with _redis() as client, _Transaction(client) as transaction:
+        for _ in range(TRANSACTION_TRIES):
+            try:
+                transaction.watch(key)
+                _refuse_replaceable(cast(Connection, transaction.connection))
+                decided = decide(read(transaction, key))
+                if decided.writes is None:
+                    transaction.unwatch()
+                else:
+                    transaction.multi()
+                    _queue(transaction, key, decided.writes)
+                    transaction.execute()
+            except redis.WatchError as lost:
+                failure = lost.__context__
+                if isinstance(failure, redis.ConnectionError | redis.TimeoutError):
+                    raise failure from None
+            else:
+                return decided.answer
+    raise ContendedError(
+        f"Another client changed the key on each of {TRANSACTION_TRIES} tries"
+    )
+
+
+def _queue(transaction: redis.Redis, key: str, writes: Writes) -> None:
+    """Queue ``writes`` to ``key`` in the transaction, in the order ``Writes`` gives."""
+    if writes.drop:
+        transaction.delete(key)
+    if writes.put:
+        transaction.hset(key, mapping=cast(Mapping[FieldT, EncodableT], writes.put))
+    if writes.remove:
+        transaction.hdel(key, *writes.remove)
+    if writes.expire_ms is not None:
+        transaction.pexpire(key, writes.expire_ms)
 
 
 def _state_key(owner: str, scan_id: str) -> str:
@@ -687,6 +849,12 @@ def release_push(owner: str, scan_id: str, *, fence: str) -> None:
     _run(_RELEASE_PUSH, (_state_key(owner, scan_id),), (fence,))
 
 
+def _token(client: redis.Redis, key: str) -> str | None:
+    """The push token stored at ``key``, or None."""
+    token = client.get(key)
+    return None if token is None else _text(token)
+
+
 def set_push_token(owner: str, token: str) -> None:
     with _redis() as connection:
         connection.set(_push_token_key(owner), token, ex=PUSH_TOKEN_TTL_SECONDS)
@@ -694,14 +862,20 @@ def set_push_token(owner: str, token: str) -> None:
 
 def push_token(owner: str) -> str | None:
     with _redis() as connection:
-        token = connection.get(_push_token_key(owner))
-    return None if token is None else _text(token)
+        return _token(connection, _push_token_key(owner))
 
 
 def forget_push_token(owner: str, token: str | None = None) -> None:
-    """Forget the owner's push token; with ``token``, only while it is that one."""
+    """Forget the owner's push token; with ``token``, only while it is that one.
+
+    A token the phone registers between the read and the write makes the
+    transaction read again, and is kept.
+    """
+    key = _push_token_key(owner)
     if token is None:
         with _redis() as connection:
-            connection.delete(_push_token_key(owner))
+            connection.delete(key)
     else:
-        _run(_DELETE_IF_UNCHANGED, (_push_token_key(owner),), (token,))
+        _transact(
+            key, _token, lambda stored: scan_decisions.forget_token(stored, token)
+        )

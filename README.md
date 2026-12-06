@@ -213,7 +213,7 @@ All variables are optional and default to an empty value unless noted otherwise.
 | `SETTLE_UP_PASSWORD` | No | Password for Settle Up API authentication | _(empty)_ |
 | `UPSTREAM_HTTP_TIMEOUT` | No | Seconds any single upstream HTTP call (Firebase, Settle Up, image hosts) may take; the app's own time limits are sized from the default (see below) | `30` |
 | `RECEIPT_IMAGE_MAX_BYTES` | No | Largest receipt photo the scan reads, in bytes; a larger one is refused with `413`. The Cloudinary plan has a limit of its own (see below) | `20971520` (20 MiB) |
-| `REDIS_URL` | No | Connection string for the Redis cache backend (django_redis), which also holds the background scans | `redis://localhost:6379/1` |
+| `REDIS_URL` | No | Connection string for the Redis cache backend (django_redis), which also holds the background scans. Its query must not turn on both a health check and retries (`health_check_interval` with `retry_on_timeout`): redis-py then replaces a connection in the middle of a transaction, so the scan store refuses it | `redis://localhost:6379/1` |
 | `CELERY_BROKER_URL` | No | Broker of the background scan worker; set it when `REDIS_URL` is not a `redis://` or `rediss://` URL | `REDIS_URL` with database `2` |
 | `SCAN_RESULT_TTL` | No | Seconds a finished scan's result, and a deleted scan's tombstone, are kept | `604800` (7 days) |
 | `SCAN_REQUEUE_AFTER` | No | Seconds after which a status check or upload replay queues a `queued` scan again | `600` |

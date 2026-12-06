@@ -1,23 +1,38 @@
-"""The scan store: its Python side with Redis mocked, then its scripts on a real Redis.
+"""The scan store: its Python side with Redis mocked, then its calls on a real Redis.
 
 The mocked tests pin how replies are read and which keys and arguments each
-script gets. The tests marked ``redis`` run the Lua scripts themselves:
-accepting, replays, conflicts, tombstones, fencing and lazy requeueing (see
-``conftest.py`` for the Redis they need).
+script gets, and what each transaction sends, on a scripted Redis that records
+it (``transacted``). The tests marked ``redis`` run the Lua scripts and the
+transactions themselves: accepting, replays, conflicts, tombstones, fencing,
+lazy requeueing, and what another client, a dropped connection or a stalled
+Redis does to a transaction (see ``conftest.py`` for the Redis they need).
 """
 
+import time
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
+from urllib.parse import urlencode, urlsplit
 
 import pytest
 import redis
+from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
 from django.test import override_settings
+from django_redis import get_redis_connection
+from redis.backoff import NoBackoff
+from redis.connection import Connection
+from redis.exceptions import ExecAbortError
+from redis.retry import Retry
 
 from receipts import scan_store
+from receipts.scan_decisions import Decided, Writes
 from receipts.scan_store import (
     PUSH_TOKEN_TTL_SECONDS,
+    TRANSACTION_TRIES,
     Accepted,
     AlreadyFinished,
     Claim,
+    ContendedError,
     Discarded,
     FinishedScan,
     Held,
@@ -27,7 +42,7 @@ from receipts.scan_store import (
     ScanRecord,
     WritesRefusedError,
 )
-from receipts.tests.conftest import REFUSALS
+from receipts.tests.conftest import REDIS_TEST_URL, REFUSALS
 
 OWNER = "8d1f2b8e-5f6a-4c47-9a39-0d6a3f0b7c11"
 OTHER_OWNER = "3b4c5d6e-7f80-4912-a3b4-c5d6e7f80912"
@@ -36,6 +51,7 @@ CAPTURED_AT = "2026-11-28T19:05:42.123+09:00"
 STATE = f"scan:{OWNER}:{SCAN_ID}"
 PHOTO_URL = "https://res.cloudinary.com/demo/image/upload/v1/abc.jpg"
 PHOTO_ID = "abc"
+TOKEN = f"push-token:{OWNER}"
 
 
 class ScriptedRedis:
@@ -68,6 +84,107 @@ def scripted():
             return client
 
         yield answer
+
+
+class Dropped:
+    """A connection that fails with ``error`` while it watches the key."""
+
+    def __init__(self, error):
+        self.error = error
+
+
+class ScriptedTransaction:
+    """The scan store's transaction on a scripted Redis, which records it.
+
+    ``GET`` answers ``values`` in turn, and the last one again for every later
+    read. ``faults`` maps a command to what it meets on each of its turns: an
+    error to raise, None to go through, or ``Dropped(error)``, which is raised
+    as redis-py raises it, a ``WatchError`` with the failure as its context.
+    ``sent`` lists every command, with its arguments, in the order the scan
+    store gave them; the ones between ``MULTI`` and ``EXEC`` are queued, and
+    redis-py sends them with the ``EXEC``.
+    """
+
+    def __init__(self, values, faults, connection):
+        self.values = list(values)
+        self.faults = {command: list(turns) for command, turns in faults.items()}
+        self.connection = connection
+        self.sent = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return None
+
+    def _send(self, *command):
+        self.sent.append(command)
+        turns = self.faults.get(command[0])
+        fault = turns.pop(0) if turns else None
+        if isinstance(fault, Dropped):
+            lost = redis.WatchError(
+                f"A {type(fault.error).__name__} occurred while watching one or "
+                "more keys"
+            )
+            lost.__context__ = fault.error
+            raise lost
+        if fault is not None:
+            raise fault
+
+    def watch(self, key):
+        self._send("WATCH", key)
+
+    def get(self, key):
+        self._send("GET", key)
+        return self.values.pop(0) if len(self.values) > 1 else self.values[0]
+
+    def unwatch(self):
+        self._send("UNWATCH")
+
+    def multi(self):
+        self._send("MULTI")
+
+    def delete(self, key):
+        self._send("DEL", key)
+
+    def hset(self, key, mapping):
+        self._send("HSET", key, mapping)
+
+    def hdel(self, key, *fields):
+        self._send("HDEL", key, *fields)
+
+    def pexpire(self, key, ms):
+        self._send("PEXPIRE", key, ms)
+
+    def execute(self):
+        self._send("EXEC")
+
+
+def _reads(transaction):
+    return sum(command[0] == "GET" for command in transaction.sent)
+
+
+@pytest.fixture
+def transacted():
+    """Runs the next transaction on a scripted Redis:
+    ``transacted(*values, faults=..., connection=...)``.
+
+    ``connection`` is the one that watches, by default as the project's cache
+    builds it: no health check, no retries.
+    """
+    with (
+        patch("receipts.scan_store.get_redis_connection"),
+        patch("receipts.scan_store._Transaction") as opened,
+    ):
+
+        def script(*values, faults=None, connection=None):
+            transaction = ScriptedTransaction(
+                values, faults or {}, connection or Connection()
+            )
+            opened.return_value = transaction
+            return transaction
+
+        yield script
 
 
 def _accept(digest="digest-1", captured_label=None):
@@ -463,6 +580,50 @@ FAULTS = [
 ]
 """Errors that are the call's own fault, or that no retry of it is known to
 get past, with two that only mention a refusal's code."""
+MISCONF_ON_REDIS_6 = (
+    "MISCONF Redis is configured to save RDB snapshots, but it is currently "
+    "not able to persist on disk. Commands that may modify the data set are "
+    "disabled, because this instance is configured to report errors during "
+    "writes if RDB snapshotting fails (stop-writes-on-bgsave-error option). "
+    "Please check the Redis logs for details about the RDB error."
+)
+NOREPLICAS = "NOREPLICAS Not enough good replicas to write."
+READONLY = "You can't write against a read only replica."
+IN_A_TRANSACTION = (
+    f"Command # 1 (HSET {STATE} status ready...) of pipeline caused error: "
+)
+DISCARDED = "Transaction discarded because of: "
+REFUSED_TRANSACTIONS = [
+    (redis.ResponseError(IN_A_TRANSACTION + MISCONF), MISCONF),
+    (redis.ResponseError(IN_A_TRANSACTION + MISCONF_ON_REDIS_6), MISCONF_ON_REDIS_6),
+    (redis.ResponseError(IN_A_TRANSACTION + NOREPLICAS), NOREPLICAS),
+    (redis.ReadOnlyError(IN_A_TRANSACTION + READONLY), READONLY),
+    (ExecAbortError(DISCARDED + MISCONF), DISCARDED + MISCONF),
+    (ExecAbortError(DISCARDED + NOREPLICAS), DISCARDED + NOREPLICAS),
+    (
+        ExecAbortError(DISCARDED + "READONLY " + READONLY),
+        DISCARDED + "READONLY " + READONLY,
+    ),
+]
+"""What redis-py raised for a write a transaction met refused, on a real Redis
+6.0 and 8, and the words a ``WritesRefusedError`` keeps of it. Redis refuses
+the first queued write and discards the transaction, and redis-py raises that
+write's error after the command it echoes, cut at 100 characters: the key,
+with the owner and the scan ID, and as much of what it writes as fits. A
+refusal that starts after the writes were queued discards the transaction at
+EXEC instead, an ``ExecAbortError`` whatever the refusal, ``READONLY``
+included."""
+TRANSACTION_FAULTS = [
+    redis.ResponseError(
+        "Command # 1 (HSET a-string f x of pipeline caused error: MISCONF y) of "
+        "pipeline caused error: WRONGTYPE Operation against a key holding the "
+        "wrong kind of value"
+    ),
+    ExecAbortError("Transaction discarded because of previous errors."),
+]
+"""A transaction's own faults: a command whose echo, which holds what it
+writes, only quotes a refusal's code, and a discarded transaction that names no
+refusal."""
 
 
 class TestRefusedWrites:
@@ -500,6 +661,34 @@ class TestRefusedWrites:
 
         assert raised.value is error
         assert not isinstance(error, WritesRefusedError)
+
+    @pytest.mark.parametrize(("error", "words"), REFUSED_TRANSACTIONS)
+    def test_a_refused_write_is_raised_as_such_by_a_transaction(
+        self, transacted, error, words
+    ):
+        """In Redis's own words: the command redis-py echoes before them is
+        left out, and with it the owner, the scan ID and what was written,
+        since the error is logged."""
+        transacted(b"ExponentPushToken[a]", faults={"EXEC": [error]})
+
+        with pytest.raises(WritesRefusedError) as raised:
+            scan_store.forget_push_token(OWNER, "ExponentPushToken[a]")
+
+        assert raised.value.__cause__ is error
+        assert str(raised.value) == words
+        assert OWNER not in str(raised.value)
+        assert SCAN_ID not in str(raised.value)
+
+    @pytest.mark.parametrize("error", FAULTS + TRANSACTION_FAULTS)
+    def test_any_other_answer_to_a_transaction_is_raised_as_it_is(
+        self, transacted, error
+    ):
+        transacted(b"ExponentPushToken[a]", faults={"EXEC": [error]})
+
+        with pytest.raises(redis.ResponseError) as raised:
+            scan_store.forget_push_token(OWNER, "ExponentPushToken[a]")
+
+        assert raised.value is error
 
     @pytest.mark.parametrize(
         "error", [redis.ConnectionError("reset"), redis.TimeoutError("slow")]
@@ -540,14 +729,276 @@ class TestPushTokenCommands:
         with patch("receipts.scan_store.get_redis_connection", return_value=client):
             assert scan_store.push_token(OWNER) is None
 
-    def test_forget_only_while_unchanged(self, scripted):
-        client = scripted(1)
+    def test_a_dead_token_is_forgotten_in_a_transaction(self, transacted):
+        transaction = transacted(b"ExponentPushToken[a]")
 
         scan_store.forget_push_token(OWNER, "ExponentPushToken[a]")
 
-        ((source, keys, args),) = client.calls
-        assert source is scan_store._DELETE_IF_UNCHANGED
-        assert (keys, args) == ([f"push-token:{OWNER}"], ["ExponentPushToken[a]"])
+        assert transaction.sent == [
+            ("WATCH", TOKEN),
+            ("GET", TOKEN),
+            ("MULTI",),
+            ("DEL", TOKEN),
+            ("EXEC",),
+        ]
+
+    @pytest.mark.parametrize("stored", [b"ExponentPushToken[b]", None])
+    def test_another_token_or_none_is_left_alone(self, transacted, stored):
+        """The phone registered another token since, or forgot it: nothing is
+        written, and no EXEC is sent."""
+        transaction = transacted(stored)
+
+        scan_store.forget_push_token(OWNER, "ExponentPushToken[a]")
+
+        assert transaction.sent == [("WATCH", TOKEN), ("GET", TOKEN), ("UNWATCH",)]
+
+
+def _get(client, key):
+    return client.get(key)
+
+
+def _changed():
+    """What redis-py raises when EXEC answers nil: the key changed since the
+    watch, and nothing was applied."""
+    return redis.WatchError("Watched variable changed.")
+
+
+class TestTransactions:
+    """What ``_transact`` sends, and what it does about another client, a
+    failed connection and a connection redis-py could replace."""
+
+    @pytest.mark.parametrize(
+        ("writes", "queued"),
+        [
+            (Writes(drop=True), [("DEL", STATE)]),
+            (
+                Writes(put={"status": "queued", "attempts": 0}),
+                [("HSET", STATE, {"status": "queued", "attempts": 0})],
+            ),
+            (
+                Writes(remove=("fence", "task_id")),
+                [("HDEL", STATE, "fence", "task_id")],
+            ),
+            (Writes(expire_ms=60_000), [("PEXPIRE", STATE, 60_000)]),
+            (
+                Writes(
+                    drop=True,
+                    put={"status": "deleted", "deleted_ms": 7},
+                    remove=("fence",),
+                    expire_ms=60_000,
+                ),
+                [
+                    ("DEL", STATE),
+                    ("HSET", STATE, {"status": "deleted", "deleted_ms": 7}),
+                    ("HDEL", STATE, "fence"),
+                    ("PEXPIRE", STATE, 60_000),
+                ],
+            ),
+        ],
+    )
+    def test_writes_are_queued_between_multi_and_exec_in_order(
+        self, transacted, writes, queued
+    ):
+        """DEL, HSET, HDEL, PEXPIRE: a decision's writes are applied in this
+        order, all of them or none."""
+        transaction = transacted(b"read")
+
+        answer = scan_store._transact(
+            STATE, _get, lambda read: Decided(("answer", read), writes)
+        )
+
+        assert answer == ("answer", b"read")
+        assert transaction.sent == [
+            ("WATCH", STATE),
+            ("GET", STATE),
+            ("MULTI",),
+            *queued,
+            ("EXEC",),
+        ]
+
+    def test_a_decision_with_nothing_to_write_ends_the_watch(self, transacted):
+        transaction = transacted(b"read")
+
+        assert scan_store._transact(STATE, _get, lambda read: Decided(read)) == b"read"
+        assert transaction.sent == [("WATCH", STATE), ("GET", STATE), ("UNWATCH",)]
+
+    def test_a_key_changed_after_the_read_is_read_and_decided_again(self, transacted):
+        """Nothing was applied, so the second decision, on what the key holds
+        now, is the call's."""
+        transaction = transacted(
+            b"ExponentPushToken[a]",
+            b"ExponentPushToken[b]",
+            faults={"EXEC": [_changed()]},
+        )
+
+        scan_store.forget_push_token(OWNER, "ExponentPushToken[a]")
+
+        assert transaction.sent == [
+            ("WATCH", TOKEN),
+            ("GET", TOKEN),
+            ("MULTI",),
+            ("DEL", TOKEN),
+            ("EXEC",),
+            ("WATCH", TOKEN),
+            ("GET", TOKEN),
+            ("UNWATCH",),
+        ]
+
+    def test_a_key_that_keeps_changing_is_given_up(self, transacted):
+        """After five tries, with nothing written; the error names no key,
+        which holds the owner's installation ID."""
+        transaction = transacted(
+            b"ExponentPushToken[a]", faults={"EXEC": [_changed() for _ in range(5)]}
+        )
+
+        with pytest.raises(ContendedError) as raised:
+            scan_store.forget_push_token(OWNER, "ExponentPushToken[a]")
+
+        assert TRANSACTION_TRIES == 5
+        assert _reads(transaction) == 5
+        assert OWNER not in str(raised.value)
+
+    def test_contention_passes_as_a_redis_that_cannot_be_reached_does(self):
+        """The routes answer any ``RedisError`` with "try again later", and
+        the tasks retry it (``tasks._STORE_UNAVAILABLE``)."""
+        assert issubclass(ContendedError, redis.WatchError)
+        assert issubclass(ContendedError, redis.RedisError)
+
+    @pytest.mark.parametrize(
+        ("command", "stored"),
+        [
+            ("GET", b"ExponentPushToken[a]"),
+            ("EXEC", b"ExponentPushToken[a]"),
+            ("UNWATCH", b"ExponentPushToken[b]"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "error",
+        [
+            redis.ConnectionError("Connection closed by server."),
+            redis.TimeoutError("Timeout reading from socket"),
+        ],
+    )
+    def test_a_connection_that_fails_while_it_watches_is_raised_as_it_is(
+        self, transacted, command, stored, error
+    ):
+        """And never decided again: Redis may have applied the EXEC whose
+        reply was lost, and a second decision would read the call's own write
+        as another's."""
+        transaction = transacted(stored, faults={command: [Dropped(error)]})
+
+        with pytest.raises(type(error)) as raised:
+            scan_store.forget_push_token(OWNER, "ExponentPushToken[a]")
+
+        assert raised.value is error
+        assert _reads(transaction) == 1
+        assert transaction.sent[-1][0] == command
+
+    def test_a_connection_that_fails_at_the_watch_is_raised_as_it_is(self, transacted):
+        error = redis.ConnectionError("Connection refused.")
+        transaction = transacted(None, faults={"WATCH": [error]})
+
+        with pytest.raises(redis.ConnectionError) as raised:
+            scan_store.forget_push_token(OWNER, "ExponentPushToken[a]")
+
+        assert raised.value is error
+        assert transaction.sent == [("WATCH", TOKEN)]
+
+    def test_a_changed_key_is_decided_again_while_the_caller_handles_an_error(
+        self, transacted
+    ):
+        """``tasks._send_scan_push`` gives a push back while it handles Expo's
+        ``PushTemporaryError``, which a lost watch then carries as its
+        context: only a connection error there means the connection failed."""
+        transaction = transacted(
+            b"ExponentPushToken[a]",
+            b"ExponentPushToken[b]",
+            faults={"EXEC": [_changed()]},
+        )
+
+        try:
+            raise RuntimeError("Expo could not take the push yet")
+        except RuntimeError:
+            scan_store.forget_push_token(OWNER, "ExponentPushToken[a]")
+
+        assert _reads(transaction) == 2
+
+    @pytest.mark.parametrize(
+        "connection",
+        [
+            Connection(health_check_interval=1, retry_on_timeout=True),
+            Connection(health_check_interval=30, retry=Retry(NoBackoff(), -1)),
+        ],
+    )
+    def test_a_connection_redis_py_may_replace_is_refused(self, transacted, connection):
+        """It checks its health and retries, so redis-py answers a failed
+        check by sending the next command on a new connection, which watches
+        nothing. Nothing is read, and the error says what to change."""
+        transaction = transacted(b"ExponentPushToken[a]", connection=connection)
+
+        with pytest.raises(ImproperlyConfigured) as raised:
+            scan_store.forget_push_token(OWNER, "ExponentPushToken[a]")
+
+        assert transaction.sent == [("WATCH", TOKEN)]
+        assert "health_check_interval" in str(raised.value)
+        assert "retry_on_timeout" in str(raised.value)
+        assert "REDIS_URL" in str(raised.value)
+
+    @pytest.mark.parametrize(
+        "connection",
+        [Connection(health_check_interval=1), Connection(retry_on_timeout=True)],
+    )
+    def test_a_health_check_or_a_retry_alone_is_kept(self, transacted, connection):
+        """Either way a failed connection is raised while it watches."""
+        transaction = transacted(b"ExponentPushToken[a]", connection=connection)
+
+        scan_store.forget_push_token(OWNER, "ExponentPushToken[a]")
+
+        assert ("EXEC",) in transaction.sent
+
+    def test_the_projects_cache_builds_connections_that_stay_watched(self):
+        """As the settings build them, ``REDIS_URL`` included. Making a
+        connection reaches no Redis."""
+        connection = get_redis_connection().connection_pool.make_connection()
+
+        scan_store._refuse_replaceable(connection)
+
+
+def _opened(watching):
+    """A transaction holding a pooled connection, still watching or not."""
+    pool = MagicMock()
+    transaction = scan_store._Transaction(
+        MagicMock(connection_pool=pool, response_callbacks={})
+    )
+    connection = MagicMock()
+    transaction.connection = connection
+    transaction.watching = watching
+    return transaction, pool, connection
+
+
+class TestTransactionReset:
+    """Ending a transaction never talks to Redis, so a Redis that stalled is
+    not waited for again (see ``test_a_redis_that_stalls_...``)."""
+
+    def test_a_connection_that_still_watches_is_closed_not_unwatched(self):
+        """Closing it ends its watch on the server."""
+        transaction, pool, connection = _opened(watching=True)
+
+        transaction.reset()
+
+        connection.disconnect.assert_called_once_with()
+        connection.send_command.assert_not_called()
+        pool.release.assert_called_once_with(connection)
+        assert (transaction.connection, transaction.watching) == (None, False)
+
+    def test_a_connection_done_watching_goes_back_to_the_pool_open(self):
+        transaction, pool, connection = _opened(watching=False)
+
+        transaction.reset()
+
+        connection.disconnect.assert_not_called()
+        connection.send_command.assert_not_called()
+        pool.release.assert_called_once_with(connection)
 
 
 def _accept_real(owner=OWNER, scan_id=SCAN_ID, digest="digest-1", label=None):
@@ -1084,9 +1535,10 @@ class TestRefusedWritesOnRedis:
     def test_every_write_is_refused_as_such_and_changes_nothing(
         self, redis_db, refusing_writes, code
     ):
-        """A script meets the refusal at its first write, after its reads, so
-        it has changed nothing by then. A call with nothing to write is
-        answered as ever."""
+        """A script meets the refusal at its first write, after its reads, and
+        a transaction at its first queued write, which discards it, so neither
+        has changed anything by then. A call with nothing to write is answered
+        as ever."""
         _accept_real()
         _claim()
         scan_store.set_push_token(OWNER, "ExponentPushToken[a]")
@@ -1188,6 +1640,197 @@ class TestDeleteAndTokensOnRedis:
         scan_store.forget_push_token(OWNER)
 
         assert scan_store.push_token(OWNER) is None
+
+
+@contextmanager
+def _on_read(before=None, after=None):
+    """Act around every read of the push token in a transaction.
+
+    ``before`` and ``after`` get the transaction, whose commands go out on its
+    own watching connection, and run around the real read. Yields the tokens
+    read, one per try.
+    """
+    read = scan_store._token
+    tokens = []
+
+    def reading(client, key):
+        if before is not None:
+            before(client)
+        token = read(client, key)
+        tokens.append(token)
+        if after is not None:
+            after(client)
+        return token
+
+    with patch.object(scan_store, "_token", reading):
+        yield tokens
+
+
+def _transactions_run(server):
+    """How many MULTI and EXEC commands the server took or rejected so far."""
+    stats = server.info("commandstats")
+    return {
+        command: stats.get(f"cmdstat_{command}", {}).get("calls", 0)
+        + stats.get(f"cmdstat_{command}", {}).get("rejected_calls", 0)
+        for command in ("multi", "exec")
+    }
+
+
+@contextmanager
+def _cache_with(**options):
+    """The scan store on the test Redis, through connections built with
+    ``options``, as ``REDIS_URL``'s query can give them. The URL differs from
+    every other test's, so django-redis builds it a pool of its own."""
+    parts = urlsplit(REDIS_TEST_URL)
+    query = "&".join(filter(None, [parts.query, urlencode(options)]))
+    location = parts._replace(query=query).geturl()
+    caches = {"default": {**settings.CACHES["default"], "LOCATION": location}}
+    with override_settings(CACHES=caches):
+        yield
+
+
+@pytest.mark.redis
+class TestTransactionsOnRedis:
+    """What can come between a transaction's read and its write: another
+    client, a dropped connection, a Redis that stalls. The transaction is the
+    push token's compare-and-delete, whose read acts at that moment."""
+
+    def test_a_token_registered_between_the_read_and_the_write_is_kept(self, redis_db):
+        """The phone's new token changes the key, so Redis applies none of
+        the delete, and the call reads the new token and keeps it."""
+        scan_store.set_push_token(OWNER, "ExponentPushToken[old]")
+        registered = False
+
+        def register_once(_transaction):
+            nonlocal registered
+            if not registered:
+                registered = True
+                scan_store.set_push_token(OWNER, "ExponentPushToken[new]")
+
+        with _on_read(after=register_once) as tokens:
+            scan_store.forget_push_token(OWNER, "ExponentPushToken[old]")
+
+        assert tokens == ["ExponentPushToken[old]", "ExponentPushToken[new]"]
+        assert scan_store.push_token(OWNER) == "ExponentPushToken[new]"
+
+    def test_a_watching_connection_killed_after_the_read_writes_nothing(self, redis_db):
+        """Only that connection is killed. The failure is raised, and the call
+        is not decided again: for all it knows, its EXEC was applied and only
+        the reply was lost."""
+        scan_store.set_push_token(OWNER, "ExponentPushToken[a]")
+
+        def kill(transaction):
+            redis_db.client_kill_filter(_id=transaction.client_id())
+
+        with _on_read(after=kill) as tokens, pytest.raises(redis.ConnectionError):
+            scan_store.forget_push_token(OWNER, "ExponentPushToken[a]")
+
+        assert tokens == ["ExponentPushToken[a]"]
+        assert scan_store.push_token(OWNER) == "ExponentPushToken[a]"
+
+    def test_a_token_that_keeps_changing_is_given_up_with_nothing_written(
+        self, redis_db
+    ):
+        """Another client sets it again after every read: the same token,
+        which still changes the key."""
+        scan_store.set_push_token(OWNER, "ExponentPushToken[a]")
+
+        def set_again(_transaction):
+            scan_store.set_push_token(OWNER, "ExponentPushToken[a]")
+
+        with _on_read(after=set_again) as tokens, pytest.raises(ContendedError):
+            scan_store.forget_push_token(OWNER, "ExponentPushToken[a]")
+
+        assert tokens == ["ExponentPushToken[a]"] * 5
+        assert scan_store.push_token(OWNER) == "ExponentPushToken[a]"
+
+    @pytest.mark.parametrize("code", REFUSALS)
+    def test_nothing_to_write_is_answered_while_redis_refuses_writes(
+        self, redis_db, refusing_writes, code
+    ):
+        """The call sends no MULTI and no EXEC, which Redis counts, so it
+        meets no refusal."""
+        scan_store.set_push_token(OWNER, "ExponentPushToken[new]")
+        before = _transactions_run(redis_db)
+
+        with refusing_writes(code):
+            scan_store.forget_push_token(OWNER, "ExponentPushToken[old]")
+
+        assert _transactions_run(redis_db) == before
+        assert scan_store.push_token(OWNER) == "ExponentPushToken[new]"
+
+    @pytest.mark.parametrize(
+        ("code", "words"),
+        [
+            ("NOREPLICAS", "NOREPLICAS Not enough good replicas to write."),
+            ("READONLY", "You can't write against a read only replica."),
+        ],
+    )
+    def test_a_refused_write_keeps_only_redis_s_own_words(
+        self, redis_db, refusing_writes, code, words
+    ):
+        """redis-py's error echoes the refused command, the key with the
+        owner's installation ID in it, and keeps ``READONLY`` only as its
+        type."""
+        scan_store.set_push_token(OWNER, "ExponentPushToken[a]")
+
+        with refusing_writes(code), pytest.raises(WritesRefusedError) as raised:
+            scan_store.forget_push_token(OWNER, "ExponentPushToken[a]")
+
+        assert str(raised.value) == words
+        assert OWNER in str(raised.value.__cause__)
+
+    @pytest.mark.parametrize(
+        ("stalls", "stored", "reads"),
+        [
+            ("at the read", "ExponentPushToken[a]", 0),
+            ("at the EXEC", "ExponentPushToken[a]", 1),
+            ("at the UNWATCH", "ExponentPushToken[b]", 1),
+        ],
+    )
+    def test_a_redis_that_stalls_fails_the_call_in_one_socket_timeout(
+        self, redis_db, pause_redis, stalls, stored, reads
+    ):
+        """As a script call does, and as the app's upload time limit counts.
+        redis-py's own pipeline waited three timeouts here, connecting again
+        after the first only to unwatch a connection that had failed. The
+        pause lasts three timeouts, so a second wait would show."""
+        timeout = 0.5
+        scan_store.set_push_token(OWNER, stored)
+        paused_at = []
+
+        def stall(_transaction):
+            pause_redis(3 * timeout)
+            paused_at.append(time.monotonic())
+
+        around = {"before": stall} if stalls == "at the read" else {"after": stall}
+        with (
+            _cache_with(socket_timeout=timeout, socket_connect_timeout=timeout),
+            _on_read(**around) as tokens,
+        ):
+            with pytest.raises(redis.TimeoutError):
+                scan_store.forget_push_token(OWNER, "ExponentPushToken[a]")
+            waited = time.monotonic() - paused_at[0]
+
+        assert timeout <= waited < 1.5 * timeout
+        assert len(tokens) == reads
+        assert scan_store.push_token(OWNER) == stored
+
+    def test_a_connection_redis_py_may_replace_is_refused(self, redis_db):
+        """A health check with a retry, as a ``REDIS_URL`` query can ask for:
+        redis-py would answer a failed check by sending the transaction on a
+        new connection that watches nothing."""
+        scan_store.set_push_token(OWNER, "ExponentPushToken[a]")
+
+        with (
+            _cache_with(health_check_interval=1, retry_on_timeout="true"),
+            _on_read() as tokens,
+            pytest.raises(ImproperlyConfigured),
+        ):
+            scan_store.forget_push_token(OWNER, "ExponentPushToken[a]")
+
+        assert tokens == []
+        assert scan_store.push_token(OWNER) == "ExponentPushToken[a]"
 
 
 @pytest.mark.redis

@@ -1,13 +1,13 @@
 """A real Redis for the tests marked ``redis``.
 
-They exercise what a mock cannot: the scan store's Lua scripts, replays,
-tombstones and fencing. They use the Redis at ``REDIS_TEST_URL``
-(default ``redis://127.0.0.1:6380/15``, a port the app never uses), which must
-be a server of their own. They flush their database before and after each
-test, and ``refusing_writes`` changes the whole server for a moment (a
-setting of it, or what it is a replica of), which every client of every
-database on it feels: on the app's server, its cache and its broker. Start a
-throwaway one::
+They exercise what a mock cannot: the scan store's Lua scripts and
+transactions, replays, tombstones and fencing. They use the Redis at
+``REDIS_TEST_URL`` (default ``redis://127.0.0.1:6380/15``, a port the app never
+uses), which must be a server of their own. They flush their database before
+and after each test, and ``refusing_writes`` and ``pause_redis`` change the
+whole server for a moment (a setting of it, what it is a replica of, or
+whether it answers at all), which every client of every database on it feels:
+on the app's server, its cache and its broker. Start a throwaway one::
 
     docker run -d --rm --name settledown-test-redis -p 127.0.0.1:6380:6379 redis:8
 
@@ -298,6 +298,29 @@ def refusing_writes(
         return REFUSALS[code](redis_db)
 
     return refuse
+
+
+@pytest.fixture
+def pause_redis(redis_db: redis.Redis) -> Iterator[Callable[[float], None]]:
+    """``pause_redis(seconds)`` has the test Redis answer no command for that long.
+
+    It is ``CLIENT PAUSE``, a Redis that stalls: every client of every
+    database on the server waits meanwhile, which is why it is only reached
+    through ``redis_db``, on a server of the tests' own. A pause ends by
+    itself, so even a run killed during one leaves the server as it found it.
+    The test ends only once the server answers again: its ``CLIENT UNPAUSE``
+    waits like any other command until the pause is over.
+    """
+    paused = False
+
+    def pause(seconds: float) -> None:
+        nonlocal paused
+        redis_db.client_pause(round(seconds * 1000))
+        paused = True
+
+    yield pause
+    if paused:
+        redis_db.client_unpause()
 
 
 @pytest.fixture

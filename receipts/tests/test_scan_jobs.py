@@ -32,6 +32,7 @@ from receipts.scan_jobs import (
 )
 from receipts.scan_store import (
     Accepted,
+    ContendedError,
     Discarded,
     ScanConflictError,
     ScanDeletedError,
@@ -240,8 +241,10 @@ class TestSubmitScan:
             ("recognise", redis.ConnectionError("refused")),
             ("accept", redis.ConnectionError("refused")),
             ("accept", redis.ResponseError("OOM command not allowed")),
+            ("accept", ContendedError("Another client changed the key")),
             ("publish", OperationalError("broker down")),
             ("confirm", redis.TimeoutError("slow")),
+            ("confirm", ContendedError("Another client changed the key")),
             ("confirm", KeyError(SCAN_ID)),
         ],
     )

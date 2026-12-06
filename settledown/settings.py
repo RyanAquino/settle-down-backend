@@ -48,7 +48,9 @@ Storage:
 - ``CACHES``: the cache's Redis also holds the background scans (``scan:``
   keys). Bounded socket timeouts (seconds) make a Redis that is down or hung
   answer a scan request with a 503 instead of holding it (the broker has its
-  own).
+  own). Its connections never both check their health and retry, here or in
+  ``REDIS_URL``'s query: redis-py would replace one in the middle of a scan
+  store transaction, which refuses such a connection.
 
 Upstreams:
 
