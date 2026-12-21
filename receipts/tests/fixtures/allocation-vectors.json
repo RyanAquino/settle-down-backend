@@ -1855,5 +1855,83 @@
       "difference": 0,
       "scopes": [["assumed", [1, 2, 3, 4, 5]]]
     }
+  },
+  {
+    "name": "philippine_vat_inside_the_prices",
+    "why": "A Philippine receipt with no service charge: the prices include 12% VAT and add up to the 1,700.00 due, and the VAT summary prints VATable sales of 1,517.86 and the 182.14 VAT on top of them. Each price already carries its VAT, so the costs are the printed prices.",
+    "decimal_places": 2,
+    "items": [430.0, 655.0, 210.0, 290.0, 115.0],
+    "adjustments": [],
+    "tax_lines": [[12, 1517.86, 182.14]],
+    "amount_due": 1700.0,
+    "expected": {
+      "status": "reconciled",
+      "costs": [430.0, 655.0, 210.0, 290.0, 115.0],
+      "total": 1700.0,
+      "tax_percentage": 12,
+      "tax_added": false,
+      "difference": 0,
+      "scopes": []
+    }
+  },
+  {
+    "name": "philippine_service_charge_with_vat_exempt_and_zero_rated_lines",
+    "why": "The Philippine receipt of service_charge_outside_vat_inclusive_prices with its whole VAT summary read: VATable sales and VAT, then VAT-exempt and zero-rated sales of 0.00. A base of 0.00 is no base, so those lines leave the bases unchecked, and the 0% line is never the displayed rate. The 129.02 service charge is spread over the 1,700.00 of items as before.",
+    "decimal_places": 2,
+    "items": [430.0, 655.0, 210.0, 290.0, 115.0],
+    "adjustments": [
+      {"label": "Service Charge", "kind": "surcharge", "amount": 129.02, "percentage": null, "item_orders": [], "eligible_subtotal": null}
+    ],
+    "tax_lines": [[12, 1517.86, 182.14], [null, 0.0, 0.0], [0, 0.0, 0.0]],
+    "amount_due": 1829.02,
+    "expected": {
+      "status": "reconciled",
+      "costs": [462.63, 704.71, 225.94, 312.01, 123.73],
+      "total": 1829.02,
+      "tax_percentage": 12,
+      "tax_added": false,
+      "difference": 0,
+      "scopes": [["assumed", [1, 2, 3, 4, 5]]]
+    }
+  },
+  {
+    "name": "philippine_vatable_sales_misread_beside_a_service_charge",
+    "why": "The Philippine receipt with a service charge, its VATable sales of 1,517.86 read as 1,571.86. The 182.14 VAT is no longer 12% of the base, so the service charge allowance does not apply, and the base with its VAT (1,754.00) is neither the amount due nor the amount due less the service charge (1,700.00): the bases are 1,571.86 - 1,829.02 = -257.16 off.",
+    "decimal_places": 2,
+    "items": [430.0, 655.0, 210.0, 290.0, 115.0],
+    "adjustments": [
+      {"label": "Service Charge", "kind": "surcharge", "amount": 129.02, "percentage": null, "item_orders": [], "eligible_subtotal": null}
+    ],
+    "tax_lines": [[12, 1571.86, 182.14]],
+    "amount_due": 1829.02,
+    "expected": {
+      "status": "mismatch",
+      "costs": [0.0, 0.0, 0.0, 0.0, 0.0],
+      "total": 1829.02,
+      "tax_percentage": 12,
+      "tax_added": false,
+      "difference": -257.16,
+      "scopes": [["assumed", [1, 2, 3, 4, 5]]]
+    }
+  },
+  {
+    "name": "japanese_service_charge_inside_the_taxed_amount",
+    "why": "内税 prices of 2,200 and 1,100, a 10% サービス料 of 330 on them, and 10% tax of 330 inside the 3,630 paid, service charge included. The tax sits inside its base, so the surcharge equal to it is not tax read twice; 10% fits only both items, which take 220 and 110.",
+    "decimal_places": 0,
+    "items": [2200, 1100],
+    "adjustments": [
+      {"label": "サービス料", "kind": "surcharge", "amount": 330, "percentage": 10, "item_orders": [], "eligible_subtotal": null}
+    ],
+    "tax_lines": [[10, 3630, 330]],
+    "amount_due": 3630,
+    "expected": {
+      "status": "reconciled",
+      "costs": [2420, 1210],
+      "total": 3630,
+      "tax_percentage": 10,
+      "tax_added": false,
+      "difference": 0,
+      "scopes": [["verified", [1, 2]]]
+    }
   }
 ]

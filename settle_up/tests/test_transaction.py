@@ -238,6 +238,34 @@ class TestTransaction:
         )
         assert result == {"Member 1": 275.0, "Member 2": 165.0}
 
+    def test_vat_inside_the_prices_is_not_added_again(self, settle_up_client):
+        """
+        Test 12% VAT already inside the costs is not added on top of them.
+
+        Scenario (a Philippine receipt: 1,700.00 of VAT-inclusive prices and a
+        129.02 service charge, which the costs carry in proportion):
+            Member 1 - paid items costing 462.63 and 123.73
+            Member 2 - paid an item costing 704.71
+            Two items, 225.94 and 312.01, which are shared among 2 members
+            total of 1,829.02, which the costs already add up to, so the 12%
+            is not added: 586.36 + 268.975 and 704.71 + 268.975
+        """
+        result = settle_up_client._compute_transaction(
+            receipt_items=[
+                UserTransactionSchema(member_id="Member 1", cost=462.63),
+                UserTransactionSchema(member_id="Member 1", cost=123.73),
+                UserTransactionSchema(member_id="Member 2", cost=704.71),
+            ],
+            tax_percentage=12,
+            total_amount=1829.02,
+            split_receipt_items=[225.94, 312.01],
+            group_id="Group A",
+        )
+        assert result == {
+            "Member 1": pytest.approx(855.335, abs=1e-9),
+            "Member 2": pytest.approx(973.685, abs=1e-9),
+        }
+
     def test_compute_weights_reduces_to_smallest_integer_ratio(self, settle_up_client):
         """_compute_weights divides scaled shares by their GCD."""
         assert settle_up_client._compute_weights((150.0, 50.0)) == [3, 1]
