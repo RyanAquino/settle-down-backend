@@ -473,10 +473,11 @@ class TestCents:
         assert [item["list_price"] for item in body["receipt_items"]] == (
             vector["items"]
         )
+        # A printed base of 0 is no base, so it comes back as none.
         assert [
             [line["rate"], line["taxable_amount"], line["tax_amount"]]
             for line in body["tax_lines"]
-        ] == vector["tax_lines"]
+        ] == [[rate, base or None, tax] for rate, base, tax in vector["tax_lines"]]
         assert [
             [entry["amount"], entry["percentage"], entry["eligible_subtotal"]]
             for entry in body["adjustments"]
