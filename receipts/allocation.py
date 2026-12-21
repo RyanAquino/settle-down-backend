@@ -789,7 +789,11 @@ def _tax_by_items(
 
 
 def _bases_disagree(
-    tax_lines: Sequence[TaxLine], subtotal: int, total: int, points: int
+    tax_lines: Sequence[TaxLine],
+    subtotal: int,
+    total: int,
+    points: int,
+    surcharges: int,
 ) -> int:
     """How far the printed taxable bases are from this receipt's totals, or 0.
 
@@ -797,6 +801,10 @@ def _bases_disagree(
     print a base without a rate (when no rated line prints one). Tax-inclusive
     bases add up to the amount paid, or to the amount before points when points
     were a payment; tax-exclusive bases add up to the items before tax.
+    ``surcharges`` is what the surcharges add. When every rated line prints its
+    tax on top of its base, as a Philippine receipt prints its VATable sales and
+    VAT, the bases and their tax may also add up to either amount less the
+    surcharges: a service charge added after the VAT is in neither.
     """
     rated = [line for line in tax_lines if line.rate is not None]
     if rated and all(line.taxable_amount is not None for line in rated):
@@ -812,7 +820,17 @@ def _bases_disagree(
         return 0
     if all(line.tax_amount is not None for line in lines):
         tax = sum(line.tax_amount or 0 for line in lines)
-        if bases + tax in (total, total + points):
+        paid = [total, total + points]
+        forms = {
+            _tax_form(
+                line.rate or Fraction(0), line.taxable_amount or 0, line.tax_amount or 0
+            )
+            for line in lines
+            if line.rate
+        }
+        if forms == {"on top"}:
+            paid += [total - surcharges, total + points - surcharges]
+        if bases + tax in paid:
             return 0
     return bases - total
 
@@ -1021,6 +1039,11 @@ def _reconcile(
         for adjustment in receipt.adjustments
         if adjustment.kind == "points"
     )
+    surcharges = sum(
+        adjustment.amount
+        for adjustment in receipt.adjustments
+        if adjustment.kind == "surcharge"
+    )
     if any(entry.status == "unresolved" for entry in allocated):
         # Whichever items the unsettled lines cover, the items come to the same
         # subtotal. If even that cannot add up, the receipt was misread.
@@ -1082,7 +1105,9 @@ def _reconcile(
     elif reading == "before points":
         total = due - points
 
-    if difference := _bases_disagree(receipt.tax_lines, subtotal, total, points):
+    if difference := _bases_disagree(
+        receipt.tax_lines, subtotal, total, points, surcharges
+    ):
         return outcome("mismatch", difference=difference)
     if reading in ("included", "before points"):
         nets_before_points = dict(nets)

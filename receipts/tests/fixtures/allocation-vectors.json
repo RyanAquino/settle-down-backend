@@ -1835,5 +1835,25 @@
       "difference": 100,
       "scopes": [["verified", [1]]]
     }
+  },
+  {
+    "name": "service_charge_outside_vat_inclusive_prices",
+    "why": "A Philippine receipt: prices include 12% VAT (1,700.00 gross, VATable sales 1,517.86 and VAT 182.14), and a service charge of 129.02 is added after the VAT (8.5% of the VATable sales), for 1,829.02 due. The bases and their tax add up to the amount due less the service charge, which the whole receipt carries in proportion: 129.02 of 1,700.00 leaves 0.929, 0.782 and 0.776 for items 4, 5 and 3.",
+    "decimal_places": 2,
+    "items": [430.0, 655.0, 210.0, 290.0, 115.0],
+    "adjustments": [
+      {"label": "Service Charge", "kind": "surcharge", "amount": 129.02, "percentage": null, "item_orders": [], "eligible_subtotal": null}
+    ],
+    "tax_lines": [[12, 1517.86, 182.14]],
+    "amount_due": 1829.02,
+    "expected": {
+      "status": "reconciled",
+      "costs": [462.63, 704.71, 225.94, 312.01, 123.73],
+      "total": 1829.02,
+      "tax_percentage": 12,
+      "tax_added": false,
+      "difference": 0,
+      "scopes": [["assumed", [1, 2, 3, 4, 5]]]
+    }
   }
 ]
