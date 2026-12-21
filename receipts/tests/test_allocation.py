@@ -351,6 +351,80 @@ class TestPerRateBases:
         assert peak < 8 * 1024 * 1024
 
 
+class TestSalesBeforeTax:
+    """A surcharge's percent may be of the sales the tax lines print before tax.
+
+    Items of 784 and 336 include 12% VAT: the tax lines print sales of 1000
+    and the 120 VAT on top of them, and a 10% service charge of 100 is 10% of
+    the sales, not of the 1120 of prices.
+    """
+
+    VAT = TaxLine(rate=Fraction(12), taxable_amount=1000, tax_amount=120)
+    SERVICE = Adjustment(
+        label="Service Charge 10%",
+        kind="surcharge",
+        amount=100,
+        percentage=Fraction(10),
+    )
+
+    def test_the_items_of_the_sales_take_the_surcharge(self):
+        result = allocate(_receipt([784, 336], [self.SERVICE], 1220, [self.VAT]))
+
+        assert result.status == "reconciled"
+        assert result.costs == {1: 854, 2: 366}
+        assert [(entry.status, entry.item_orders) for entry in result.adjustments] == [
+            ("verified", (1, 2))
+        ]
+
+    def test_a_person_choosing_the_items_of_the_sales_is_verified(self):
+        receipt = _receipt([784, 336], [self.SERVICE], 1220, [self.VAT])
+
+        chosen = allocate(receipt, scopes=[(1, 2)])
+        other = allocate(receipt, scopes=[(1,)])
+
+        assert [entry.status for entry in chosen.adjustments] == ["verified"]
+        assert [entry.status for entry in other.adjustments] == ["assumed"]
+        assert (chosen.status, other.status) == ("reconciled", "reconciled")
+
+    def test_a_discount_is_never_a_percent_of_the_sales_before_tax(self):
+        """The printed sales are what is left after a discount, so its percent
+        cannot be of them."""
+        discount = Adjustment(
+            label="Discount 10%", kind="discount", amount=100, percentage=Fraction(10)
+        )
+
+        result = allocate(_receipt([784, 336], [discount], 1020, [self.VAT]))
+
+        assert result.status == "needs_review"
+        assert [entry.status for entry in result.adjustments] == ["unresolved"]
+
+    def test_a_percent_that_also_fits_one_item_is_left_to_a_person(self):
+        """10% of the 1000 item is 100 too, so the percent does not single out
+        the items."""
+        result = allocate(_receipt([1000, 120], [self.SERVICE], 1220, [self.VAT]))
+
+        assert result.status == "needs_review"
+        assert [entry.status for entry in result.adjustments] == ["unresolved"]
+
+    def test_readings_that_name_the_same_items_are_one_reading(self):
+        """One item of 93 holds 10 of 12% VAT on top of 83 of sales, and its 5%
+        service charge of 4 fits both its price and its sales."""
+        vat = TaxLine(rate=Fraction(12), taxable_amount=83, tax_amount=10)
+        fee = Adjustment(
+            label="Service Charge 5%",
+            kind="surcharge",
+            amount=4,
+            percentage=Fraction(5),
+        )
+
+        result = allocate(_receipt([93], [fee], 97, [vat]))
+
+        assert result.status == "reconciled"
+        assert [(entry.status, entry.item_orders) for entry in result.adjustments] == [
+            ("verified", (1,))
+        ]
+
+
 class TestCorrectedReceipt:
     def test_more_lines_than_any_receipt_are_refused(self):
         with pytest.raises(ValueError, match="Too many lines"):
