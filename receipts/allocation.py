@@ -6,7 +6,9 @@ money math, in integer minor units, and never relies on the model's arithmetic.
 
 1. Scope. Each adjustment applies to some of the items. Where the receipt prints
    a base amount (対象金額) or a percentage, the scope is resolved from those
-   numbers; the items the model names are only a hint.
+   numbers; the items the model names are only a hint. A surcharge's percent
+   may be of the sales the tax lines print before tax, as a Philippine
+   service charge is of the VATable sales.
 2. Allocation. Adjustments are applied in printed order. Each one is split over
    its items in proportion to what they cost at that point, by largest
    remainder in the currency's minor unit, ties to the lower item_order.
@@ -494,7 +496,13 @@ def _scope_from_percentage(
     nets: Mapping[int, int],
     prices: Mapping[int, int],
     item_specific: set[int],
+    on_sales: tuple[int, ...] | None,
 ) -> tuple[int, ...] | None:
+    """The items the percent is of, if only one reading of it fits.
+
+    ``on_sales`` are the items of a surcharge whose percent is of the printed
+    sales before tax (``_taxed_sales``), if it is.
+    """
     if len(hint) == 1:
         (named,) = hint
         on_price = _percent_fits(percentage, prices[named], amount)
@@ -517,7 +525,8 @@ def _scope_from_percentage(
     ):
         return hint
     # With no usable hint, settle the line only when exactly one reading fits:
-    # one item, every item, or every item without a discount of its own.
+    # one item, every item, every item without a discount of its own, or the
+    # items of the sales before tax.
     readings: list[tuple[int, ...]] = []
     if (single := _single_item_fit(percentage, amount, live, nets, prices)) is not None:
         readings.append(single)
@@ -530,7 +539,9 @@ def _scope_from_percentage(
             )
         ):
             readings.append(candidate)
-    return readings[0] if len(readings) == 1 else None
+    if on_sales is not None:
+        readings.append(on_sales)
+    return readings[0] if len(set(readings)) == 1 else None
 
 
 def _resolve_scope(
@@ -538,6 +549,7 @@ def _resolve_scope(
     nets: Mapping[int, int],
     prices: Mapping[int, int],
     item_specific: set[int],
+    sales: tuple[int, int] | None,
     budget: _Budget,
 ) -> tuple[ScopeStatus, tuple[int, ...]]:
     live = tuple(order for order, net in nets.items() if net > 0)
@@ -556,6 +568,13 @@ def _resolve_scope(
             # them was misread, whichever items happen to add up to the base.
             scope = None
     elif adjustment.percentage is not None:
+        on_sales = None
+        if (
+            taxed := _taxed_sales(adjustment, adjustment.percentage, sales)
+        ) is not None:
+            on_sales = _scope_from_base(
+                taxed, (hint, live, unspecific), live, nets, budget
+            )
         scope = _scope_from_percentage(
             adjustment.percentage,
             adjustment.amount,
@@ -565,6 +584,7 @@ def _resolve_scope(
             nets,
             prices,
             item_specific,
+            on_sales,
         )
     else:
         scope = hint or live
@@ -632,6 +652,41 @@ def _tax_form(rate: Fraction, base: int, tax: int) -> str | None:
     if inside == on_top:
         return None
     return "inside" if inside else "on top"
+
+
+def _sales_before_tax(tax_lines: Sequence[TaxLine]) -> tuple[int, int] | None:
+    """The sales the tax lines print before tax, and the same sales with their tax.
+
+    A Philippine receipt prints its VATable sales with the VAT on top of them,
+    and its VAT-exempt and zero-rated sales, which carry none. None unless every
+    line with a positive rate prints its base with its tax on top of it.
+    """
+    positive = [line for line in tax_lines if line.rate]
+    if not positive or any(
+        _tax_form(
+            line.rate or Fraction(0), line.taxable_amount or 0, line.tax_amount or 0
+        )
+        != "on top"
+        for line in positive
+    ):
+        return None
+    sales = sum(line.taxable_amount or 0 for line in tax_lines)
+    return sales, sales + sum(line.tax_amount or 0 for line in tax_lines)
+
+
+def _taxed_sales(
+    adjustment: Adjustment, percentage: Fraction, sales: tuple[int, int] | None
+) -> int | None:
+    """What a surcharge's items cost with their tax, when its percent is of the sales before tax.
+
+    A Philippine service charge printed with only its percent is that percent
+    of the printed sales before VAT, and is added after the VAT: its items are
+    the ones that cost those sales with their VAT.
+    """
+    if adjustment.kind != "surcharge" or sales is None:
+        return None
+    before, taxed = sales
+    return taxed if _percent_fits(percentage, before, adjustment.amount) else None
 
 
 def _prices_include_tax(
@@ -941,6 +996,7 @@ def _chosen_status(
     scope: tuple[int, ...],
     nets: Mapping[int, int],
     prices: Mapping[int, int],
+    sales: tuple[int, int] | None,
 ) -> ScopeStatus:
     """A chosen scope is verified, unless the printed base or percent disagrees with it."""
     if (
@@ -948,11 +1004,17 @@ def _chosen_status(
         and adjustment.eligible_subtotal != sum(nets[order] for order in scope)
     ):
         return "assumed"
-    if adjustment.percentage is not None and not any(
-        _percent_fits_lines(
-            adjustment.percentage, [basis[order] for order in scope], adjustment.amount
+    if adjustment.percentage is not None and not (
+        any(
+            _percent_fits_lines(
+                adjustment.percentage,
+                [basis[order] for order in scope],
+                adjustment.amount,
+            )
+            for basis in (prices, nets)
         )
-        for basis in (prices, nets)
+        or _taxed_sales(adjustment, adjustment.percentage, sales)
+        == sum(nets[order] for order in scope)
     ):
         return "assumed"
     return "verified"
@@ -971,6 +1033,7 @@ def allocate(
     if scopes is not None and len(scopes) != len(receipt.adjustments):
         raise ValueError("Choose exactly one scope for every adjustment.")
     budget = _Budget()
+    sales = _sales_before_tax(receipt.tax_lines)
     prices = {item.item_order: item.price for item in receipt.items}
     nets = dict(prices)
     item_specific: set[int] = set()
@@ -980,11 +1043,11 @@ def allocate(
         status: ScopeStatus
         if scopes is None:
             status, scope = _resolve_scope(
-                adjustment, nets, prices, item_specific, budget
+                adjustment, nets, prices, item_specific, sales, budget
             )
         else:
             scope = _chosen_scope(adjustment, scopes[index], nets)
-            status = _chosen_status(adjustment, scope, nets, prices)
+            status = _chosen_status(adjustment, scope, nets, prices, sales)
         if status == "unresolved":
             allocated.append(AllocatedAdjustment(adjustment, status, scope, {}))
             continue

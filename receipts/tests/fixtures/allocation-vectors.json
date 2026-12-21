@@ -1933,5 +1933,45 @@
       "difference": 0,
       "scopes": [["verified", [1, 2]]]
     }
+  },
+  {
+    "name": "philippine_service_charge_percent_of_vatable_sales",
+    "why": "A Philippine receipt as the model read it: VAT-inclusive prices of 1,700.00, a SERVICE CHARGE 10% of 151.79 that names no items, and VATable sales of 1,517.86 with the 182.14 VAT on top of them. 10% of the 1,700.00 of prices would be 170.00, but 10% of the VATable sales is 151.786, so the service charge is that percent of the sales before VAT, added after the VAT; the items that cost those sales with their VAT (1,700.00) are every item, which take 38.40, 58.48, 18.75, 25.89 and 10.27 of it by largest remainder.",
+    "decimal_places": 2,
+    "items": [430.0, 655.0, 210.0, 290.0, 115.0],
+    "adjustments": [
+      {"label": "SERVICE CHARGE 10%", "kind": "surcharge", "amount": 151.79, "percentage": 10, "item_orders": [], "eligible_subtotal": null}
+    ],
+    "tax_lines": [[12, 1517.86, 182.14]],
+    "amount_due": 1851.79,
+    "expected": {
+      "status": "reconciled",
+      "costs": [468.4, 713.48, 228.75, 315.89, 125.27],
+      "total": 1851.79,
+      "tax_percentage": 12,
+      "tax_added": false,
+      "difference": 0,
+      "scopes": [["verified", [1, 2, 3, 4, 5]]]
+    }
+  },
+  {
+    "name": "philippine_service_charge_percent_of_vatable_and_vat_exempt_sales",
+    "why": "The Philippine receipt of philippine_service_charge_percent_of_vatable_sales with a VAT-exempt item of 100.00 added, and its whole VAT summary read: VATable sales of 1,517.86 and 182.14 VAT, VAT-exempt sales of 100.00 and zero-rated sales of 0.00. The 10% service charge of 161.79 is of every sale before VAT, 1,617.86, and those sales with their VAT are all 1,800.00 of items, which take 38.65, 58.87, 18.87, 26.07, 10.34 and 8.99 of it by largest remainder.",
+    "decimal_places": 2,
+    "items": [430.0, 655.0, 210.0, 290.0, 115.0, 100.0],
+    "adjustments": [
+      {"label": "Service Charge 10%", "kind": "surcharge", "amount": 161.79, "percentage": 10, "item_orders": [], "eligible_subtotal": null}
+    ],
+    "tax_lines": [[12, 1517.86, 182.14], [null, 100.0, 0.0], [0, 0.0, 0.0]],
+    "amount_due": 1961.79,
+    "expected": {
+      "status": "reconciled",
+      "costs": [468.65, 713.87, 228.87, 316.07, 125.34, 108.99],
+      "total": 1961.79,
+      "tax_percentage": 12,
+      "tax_added": false,
+      "difference": 0,
+      "scopes": [["verified", [1, 2, 3, 4, 5, 6]]]
+    }
   }
 ]

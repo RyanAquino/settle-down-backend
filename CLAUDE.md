@@ -86,6 +86,7 @@ Pure, integer minor units, and the only place receipt discounts are computed.
 The normative rules are in its module docstring and pinned by `receipts/tests/fixtures/allocation-vectors.json`; read both before changing anything.
 
 - **Scope** of each adjustment is resolved from printed numbers: a printed base (`対象金額`) must equal what its items cost at that point in the receipt, and a printed percent must fit its items within one unit.
+  A surcharge's percent may instead be of the sales the tax lines print before tax, as a Philippine service charge is of the VATable sales: its items are then the ones that cost those sales with their VAT.
   The items the model names are only a hint, which is what recovers the misreads seen live (a discount attached to the line above it).
   No printed evidence means the named items or the whole receipt, marked `assumed`; evidence that fits nothing or several things is `unresolved`.
 - **Allocation** is in printed order, by largest remainder with exact integer remainders, ties to the lower `item_order`.
